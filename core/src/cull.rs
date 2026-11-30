@@ -504,6 +504,10 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
         notes.push("Người phát biểu đang cúi đầu hoặc nhìn xuống: để bạn xem lại (ảnh có người khác cùng khung thì cúi đầu vẫn giữ)".into());
         return Decision::Review;
     }
+    if score >= s.threshold && s.options.mouth_mid_word && lead_mid_word(a) {
+        notes.push("Nhân vật chính đang nói dở hoặc miệng méo: để bạn xem lại".into());
+        return Decision::Review;
+    }
     if score >= s.threshold && s.options.centre_facing {
         if let Some(why) = centre_fault(a) {
             notes.push(format!("Ảnh hàng người đứng: {why}, để bạn xem lại"));
@@ -656,7 +660,15 @@ const MEANT_GROUP: usize = 2;
 /// The rules want this photo looked at by Sơn rather than picked (mouth wide open, a speaker
 /// looking down).
 fn flagged(a: &Analysis, s: &Settings) -> bool {
-    (s.options.review_open_mouth && lead_mouth_open(a)) || (s.options.speaker_head_up && speaker_head_down(a)) || (s.options.centre_facing && centre_fault(a).is_some())
+    (s.options.review_open_mouth && lead_mouth_open(a)) || (s.options.speaker_head_up && speaker_head_down(a)) || (s.options.centre_facing && centre_fault(a).is_some()) || (s.options.mouth_mid_word && lead_mid_word(a))
+}
+
+/// One of the two largest main faces caught mid-word or with a twisted mouth (face mesh), and
+/// Sơn did not say the mouth is fine.
+fn lead_mid_word(a: &Analysis) -> bool {
+    let mut main: Vec<_> = a.people.faces.iter().filter(|f| f.main && !f.small && !f.hand_marks.contains(&crate::eyes::Mark::Mouth)).collect();
+    main.sort_by(|x, y| (y.bbox[2] * y.bbox[3]).total_cmp(&(x.bbox[2] * x.bbox[3])));
+    main.iter().take(2).any(|f| f.talking() || f.lopsided())
 }
 
 /// The person alone in the frame bows the head or looks down (reading notes).
@@ -1558,6 +1570,26 @@ mod tests {
         let sofa = picked.iter().filter(|n| n.starts_with("sofa")).count();
         assert!((1..=2).contains(&sofa), "{picked:?}");
         assert_eq!(picked.iter().filter(|n| n.starts_with("other")).count(), 1, "{picked:?}");
+    }
+
+    #[test]
+    fn the_main_person_caught_mid_word_is_for_review_a_smile_is_not() {
+        let mut shape = vec![0u8; 52];
+        let mut a = shot("talk", 0.0, 9.0, 4, 1.0, 1, 1);
+        a.people.faces[0].shape = shape.clone();
+        a.people.faces[0].lips = 0.09;
+        let mut b = shot("smile", 500.0, 9.0, 5, 1.0, 2, 1);
+        shape[crate::mesh::MOUTH_SMILE[0]] = 230;
+        shape[crate::mesh::MOUTH_SMILE[1]] = 230;
+        b.people.faces[0].shape = shape;
+        b.people.faces[0].lips = 0.17;
+        let refs = vec![Some(&a), Some(&b)];
+        let v = cull(&refs, &Settings::default(), None);
+        assert_eq!(v[0].decision, Decision::Review, "{:?}", v[0].notes);
+        assert_eq!(v[1].decision, Decision::Selected);
+        let mut s = Settings::default();
+        s.options.mouth_mid_word = false;
+        assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
     }
 
     #[test]

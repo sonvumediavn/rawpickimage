@@ -20,3 +20,7 @@ mặt, tay đang diễn tả, khoanh tay, xoay người khỏi máy, hai ngườ
 `nima_mobilenet_aesthetic.onnx` (NIMA MobileNet của idealo/image-quality-assessment, Apache-2.0, 13 MB) chấm
 "đẹp tổng thể" của cả bức ảnh như số đông người xem (huấn luyện trên 250 000 ảnh AVA). File này được
 chuyển từ Keras sang ONNX một lần và lưu thẳng trong git (không có bản ONNX công khai để tải).
+
+`face_mesh_mediapipe.onnx` (lưới 478 điểm mặt) và `face_blendshapes_mediapipe.onnx` (52 số đo nét mặt) của MediaPipe
+Face Landmarker (Google, Apache-2.0), đổi từ `face_landmarker.task` (float16, bản 1) bằng tf2onnx 1.17, opset 13,
+có sẵn trong git. Dùng để thấy miệng đang nói dở hoặc méo và mắt nhìn xuống, khoảng 20 ms mỗi khuôn mặt.
