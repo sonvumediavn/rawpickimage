@@ -244,7 +244,7 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
             break;
         }
         on_step(k, n, "Đang chỉnh và lưu ảnh");
-        let one = || -> Result<(), String> {
+        let mut one = || -> Result<(), String> {
             let img = rawpick_core::convert::decode_full(p).map_err(|e| format!("{e:#}"))?;
             let faces = if s.needs_faces() { faces_of(app, &img) } else { vec![] };
             let person = if wants_person(&s) { person_mask(app, &img) } else { None };
