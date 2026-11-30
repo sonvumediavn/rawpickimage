@@ -218,6 +218,13 @@ impl FaceInfo {
         self.expression(crate::faceid::HAPPY)
     }
 
+    /// Eyelids lowered without the eyes shut: reading notes, looking at a phone or the floor.
+    /// The head may stay upright, so the head angle misses it; the eye model, half sure the eyes
+    /// are closed, does not. Only eyes seen well enough, and not where Sơn said they are open.
+    pub fn eyes_down(&self) -> bool {
+        self.eye_seen && !self.closed && !self.by_hand && (self.p_closed >= 0.2 || self.eye_p.is_some_and(|p| p >= 0.3))
+    }
+
     /// Angry, disgusted, afraid or sad (0–1): the faces nobody wants in an event photo.
     pub fn negative(&self) -> Option<f32> {
         (self.expr.len() == crate::faceid::EXPRESSIONS.len()).then(|| crate::faceid::NEGATIVE.iter().map(|&k| self.expr[k] as f32).sum::<f32>() / 255.0)
@@ -499,7 +506,7 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
         return People { notes: vec!["Không thấy khuôn mặt nào, tiêu chí này không tính vào điểm".into()], ..Default::default() };
     }
     for (i, f) in faces.iter_mut().enumerate() {
-        f.issues.retain(|x| !matches!(x.as_str(), "nhắm mắt" | "mắt lim dim" | "khẩu hình chưa đẹp" | "đang há miệng" | "mặt nghiêng" | "cúi đầu" | "nét mặt khó chịu" | "nét mặt hơi căng" | "nét mặt đờ" | "tay che mặt"));
+        f.issues.retain(|x| !matches!(x.as_str(), "nhắm mắt" | "mắt lim dim" | "mắt nhìn xuống" | "khẩu hình chưa đẹp" | "đang há miệng" | "mặt nghiêng" | "cúi đầu" | "nét mặt khó chịu" | "nét mặt hơi căng" | "nét mặt đờ" | "tay che mặt"));
         let mut s = f.base;
         f.hand_marks.clear();
         let mut marks = [false; 3];
@@ -562,6 +569,9 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
         } else if hand.is_none() && f.p_closed >= 0.3 {
             s -= 2.0;
             f.issues.insert(0, "mắt lim dim".to_string());
+        } else if f.eyes_down() {
+            s -= 0.5;
+            f.issues.insert(0, "mắt nhìn xuống".to_string());
         }
         f.score = s.clamp(0.0, 10.0);
     }
@@ -677,6 +687,15 @@ impl People {
             return 1.0;
         }
         seen.iter().filter(|f| !f.closed).count() as f32 / seen.len() as f32
+    }
+
+    /// Share of the main faces looking at the camera (not turned away).
+    pub fn facing_share(&self) -> f32 {
+        let m: Vec<&FaceInfo> = self.faces.iter().filter(|f| f.main && !f.small).collect();
+        if m.is_empty() {
+            return 1.0;
+        }
+        m.iter().filter(|f| !f.turned).count() as f32 / m.len() as f32
     }
 
     /// Share of the main faces looking up (not bowed).

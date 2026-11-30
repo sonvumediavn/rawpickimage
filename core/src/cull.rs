@@ -501,12 +501,12 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
         return Decision::Review;
     }
     if score >= s.threshold && s.options.speaker_head_up && speaker_head_down(a) {
-        notes.push("Người phát biểu đang cúi đầu: để bạn xem lại (ảnh có người khác cùng khung thì cúi đầu vẫn giữ)".into());
+        notes.push("Người phát biểu đang cúi đầu hoặc nhìn xuống: để bạn xem lại (ảnh có người khác cùng khung thì cúi đầu vẫn giữ)".into());
         return Decision::Review;
     }
     if score >= s.threshold && s.options.centre_facing {
         if let Some(why) = centre_fault(a) {
-            notes.push(format!("Người đứng giữa hàng (nhân vật chính) {why}: để bạn xem lại"));
+            notes.push(format!("Ảnh hàng người đứng: {why}, để bạn xem lại"));
             return Decision::Review;
         }
     }
@@ -576,7 +576,8 @@ fn same_people_layout(a: &Analysis, b: &Analysis) -> bool {
     if hi <= 1 {
         return true;
     }
-    if lo == 0 || hi - lo >= 2 {
+    // A big group: the detector finds a few faces more or less from frame to frame.
+    if lo == 0 || hi - lo > (hi / 5).max(1) {
         return false;
     }
     let (small, big) = if ca.len() <= cb.len() { (&ca, &cb) } else { (&cb, &ca) };
@@ -658,8 +659,9 @@ fn flagged(a: &Analysis, s: &Settings) -> bool {
     (s.options.review_open_mouth && lead_mouth_open(a)) || (s.options.speaker_head_up && speaker_head_down(a)) || (s.options.centre_facing && centre_fault(a).is_some())
 }
 
+/// The person alone in the frame bows the head or looks down (reading notes).
 fn speaker_head_down(a: &Analysis) -> bool {
-    a.people.solo().is_some_and(|f| f.down)
+    a.people.solo().is_some_and(|f| f.down || f.eyes_down())
 }
 
 fn centre_of(f: &crate::faces::FaceInfo) -> (f32, f32) {
@@ -714,16 +716,19 @@ pub fn posed_row(a: &Analysis) -> Option<Vec<&crate::faces::FaceInfo>> {
     ((rx - 0.5).abs() < 0.2 && front).then_some(best)
 }
 
-/// What is wrong with the person in the middle of a posed row, the one the photo is about:
-/// face turned away, eyes closed.
+/// What is wrong with a posed row: the person in the middle (the one the photo is about) has
+/// the face turned away or the eyes closed, or many in the row are not looking at the camera.
 fn centre_fault(a: &Analysis) -> Option<&'static str> {
     let row = posed_row(a)?;
     let rx = row.iter().map(|f| centre_of(f).0).sum::<f32>() / row.len() as f32;
     let mid = row.iter().min_by(|x, y| (centre_of(x).0 - rx).abs().total_cmp(&(centre_of(y).0 - rx).abs()))?;
+    let away = row.iter().filter(|f| f.turned).count();
     if mid.closed {
-        Some("đang nhắm mắt")
+        Some("người đứng giữa đang nhắm mắt")
     } else if mid.turned {
-        Some("đang quay mặt đi")
+        Some("người đứng giữa đang quay mặt đi")
+    } else if away * 5 >= row.len() * 2 {
+        Some("nhiều người trong hàng không nhìn máy")
     } else {
         None
     }
@@ -738,7 +743,7 @@ fn frame_rank(a: Option<&Analysis>, v: &Verdict, s: &Settings, learned: Option<f
     }
     if let Some(a) = a {
         if a.people.faces.iter().filter(|f| f.main).count() >= 2 {
-            k += 2.0 * (a.people.open_share() - 1.0) + 0.6 * (a.people.up_share() - 1.0);
+            k += 2.0 * (a.people.open_share() - 1.0) + 0.6 * (a.people.up_share() - 1.0) + 3.0 * (a.people.facing_share() - 1.0);
         }
         if flagged(a, s) {
             k -= 1.5;
@@ -925,8 +930,11 @@ const SUBJECT_NEXT: f64 = 30.0;
 /// The same people caught unposed (a couple talking in their seats, guests at a table): frames
 /// this close (seconds) to the last one are the same scene.
 const CANDID_GAP: f64 = 180.0;
-/// Photos kept of one such scene: it is not a subject Sơn delivers many of.
-const CANDID_MAX: usize = 2;
+/// Photos kept of one such scene (someone speaking from the floor, a couple talking): Sơn keeps
+/// the best one.
+const CANDID_MAX: usize = 1;
+/// A scene of the same people this long (seconds) counts again: they are doing something else.
+const CANDID_SPAN: f64 = 120.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1009,6 +1017,7 @@ pub fn subjects(items: &[Option<&Analysis>], out: &[Verdict], order: &[usize]) -
         let found = subjects.iter_mut().rev().find(|g| {
             (g.kind == kind || (together(g.kind) && together(kind)))
                 && g.members.last().is_some_and(|&l| near(l, gap))
+                && (kind != SubjectKind::Candid || g.members.first().is_some_and(|&f| near(f, CANDID_SPAN)))
                 && g.members.iter().rev().take(12).any(|&k| {
                     let Some(b) = items[k] else { return false };
                     if same_subject(kind, a, &out[i], b, &out[k]) {
@@ -1444,10 +1453,19 @@ mod tests {
         a.people.faces[0].down = true;
         let mut b = shot("moment", 500.0, 9.0, 5, 1.0, 2, 3);
         b.people.faces[0].down = true;
-        let refs = vec![Some(&a), Some(&b)];
+        // Head upright, eyelids lowered on the notes (the eye model half sure they are closed).
+        let mut c = shot("reading", 1000.0, 9.0, 6, 1.0, 3, 1);
+        c.people.faces[0].eye_p = Some(0.5);
+        c.people.faces[0].p_closed = 0.26;
+        let mut d = shot("eyes up", 1500.0, 9.0, 7, 1.0, 4, 1);
+        d.people.faces[0].eye_p = Some(1e-6);
+        d.people.faces[0].p_closed = 0.01;
+        let refs = vec![Some(&a), Some(&b), Some(&c), Some(&d)];
         let v = cull(&refs, &Settings::default(), None);
         assert_eq!(v[0].decision, Decision::Review);
         assert_eq!(v[1].decision, Decision::Selected, "looking down in a moment with others is fine");
+        assert_eq!(v[2].decision, Decision::Review, "{:?}", v[2].notes);
+        assert_eq!(v[3].decision, Decision::Selected);
         let mut s = Settings::default();
         s.options.speaker_head_up = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
@@ -1543,6 +1561,50 @@ mod tests {
     }
 
     #[test]
+    fn a_big_group_is_one_shot_though_the_faces_found_vary() {
+        // 20 people posing, 4 frames 4 s apart: the detector finds 17 to 20 of them.
+        let ids: Vec<Vec<i8>> = (60..66).map(person).collect();
+        let g: Vec<Analysis> = (0..4)
+            .map(|k| {
+                let mut a = shot(&format!("lop-{k}"), 100.0 + k as f64 * 4.0, 8.5 + k as f32 * 0.1, 11, 0.97, k as u32, 0);
+                a.signature.bits = (k as u64 + 7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let n = 20 - k as usize;
+                a.people.faces = (0..n).map(|j| crate::faces::FaceInfo { bbox: [0.05 + (j % 10) as f32 * 0.09, 0.3 + (j / 10) as f32 * 0.12, 0.03, 0.05], main: true, eye_seen: true, ..Default::default() }).collect();
+                for (f, id) in a.people.faces.iter_mut().zip(ids.iter()) {
+                    f.id = id.clone();
+                }
+                a
+            })
+            .collect();
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &Settings::default(), None);
+        let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
+        assert_eq!(picked.len(), 1, "{picked:?}");
+    }
+
+    #[test]
+    fn in_a_group_the_frame_where_everyone_looks_at_the_camera_wins() {
+        let ids: Vec<Vec<i8>> = (70..74).map(person).collect();
+        let g: Vec<Analysis> = (0..3)
+            .map(|k| {
+                // The best-scored frame has someone looking away.
+                let mut a = shot(&format!("nhom-{k}"), 100.0 + k as f64, 8.0 + if k == 1 { 0.6 } else { 0.0 }, 12, 0.97, k as u32, 4);
+                for (f, id) in a.people.faces.iter_mut().zip(ids.iter()) {
+                    f.id = id.clone();
+                }
+                if k != 2 {
+                    a.people.faces[3].turned = true;
+                }
+                a
+            })
+            .collect();
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &Settings::default(), None);
+        let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
+        assert_eq!(picked, vec!["nhom-2"]);
+    }
+
+    #[test]
     fn a_row_on_stage_with_the_middle_person_turned_away_is_for_review() {
         let mut a = photo("row", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 1);
         let at = |x: f32, y: f32, w: f32, h: f32, main: bool| crate::faces::FaceInfo { bbox: [x - w / 2.0, y - h / 2.0, w, h], main, main_size: main, eye_seen: true, ..Default::default() };
@@ -1562,6 +1624,14 @@ mod tests {
         let v = cull(&[Some(&a)], &s, None);
         assert_eq!(v[0].decision, Decision::Review);
         assert!(v[0].notes.iter().any(|n| n.contains("quay mặt đi")), "{:?}", v[0].notes);
+        // The middle one looks at the camera again, two others in the row do not.
+        a.people.faces[2].turned = false;
+        a.people.faces[0].turned = true;
+        let v = cull(&[Some(&a)], &s, None);
+        assert_eq!(v[0].decision, Decision::Review);
+        assert!(v[0].notes.iter().any(|n| n.contains("không nhìn máy")), "{:?}", v[0].notes);
+        a.people.faces[0].turned = false;
+        a.people.faces[2].turned = true;
         let mut off = s.clone();
         off.options.centre_facing = false;
         assert_eq!(cull(&[Some(&a)], &off, None)[0].decision, Decision::Selected);
