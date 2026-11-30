@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod web;
+mod retouch_ui;
 
 /// Long side of the preview shown at fit size.
 const BIG_LONG: u32 = 2560;
@@ -2405,6 +2406,8 @@ struct Args {
     yes_live: Option<bool>,
     auto: Option<bool>,
     long_side: Option<u32>,
+    settings: Option<rawpick_core::retouch::Settings>,
+    presets: Option<serde_json::Value>,
 }
 
 fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
@@ -2460,6 +2463,11 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "set_mark" => json(op_set_mark(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, &need(a.mark, "mark")?, a.yes)?),
         "set_eyes" => json(op_set_eyes(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, a.open)?),
         "big_preview" => json(op_big_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.full)?),
+        "retouch_info" => json(retouch_ui::op_info(app)),
+        "retouch_preview" => json(retouch_ui::op_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default())?),
+        "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
+        "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95))?),
+        "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
         "list_dir" => json(web::list_dir(a.path.as_deref())?),
         "open_path" => {
             let p = need(a.path, "path")?;

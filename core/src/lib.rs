@@ -22,5 +22,6 @@ pub mod lesson;
 pub mod selftune;
 pub mod webref;
 pub mod convert;
+pub mod retouch;
 pub mod post;
 pub mod chat;

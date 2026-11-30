@@ -175,6 +175,7 @@
             <option value="score">Điểm cao trước</option>
             <option value="name">Theo tên file</option>
           </select>
+          <button class="btn" id="btnRetouch" title="Làm đẹp da, ngũ quan, thon mặt, chỉnh màu, tách nền cho ảnh đang tích (hoặc ảnh đã chọn)">✨ Chỉnh ảnh</button>
           <button class="btn" id="btnExportOther" title="Chép ảnh đã chọn ra một thư mục bạn chọn">Xuất ra thư mục khác…</button>
           <button class="btn primary" id="btnExport" title="Lưu ảnh đã chọn vào thư mục «…_anh chon» trong thư mục gốc, rồi chép lên Google Drive">Xuất ảnh chọn</button>
         </div>
@@ -267,6 +268,7 @@
         <button class="btn" data-d="rejected" title="Phím X">Loại <kbd>X</kbd></button>
         <button class="btn" data-d="ai" title="Phím U">Theo AI <kbd>U</kbd></button>
       </div>
+      <button class="btn wide" id="dRetouch" title="Làm đẹp da, ngũ quan, thon mặt, màu, nền">✨ Chỉnh ảnh này</button>
       <div class="dcrop" id="dcrop">
         <div class="row" id="cropIdle">
           <button class="btn sm" id="cropStart" title="Cắt bớt phần thừa khi xuất (phím C)">✂ Crop <kbd>C</kbd></button>
@@ -289,6 +291,39 @@
       <p class="note">Cuộn chuột hoặc chụm hai ngón để phóng to, kéo để di chuyển, nhấp đúp để xem 100% · ← → chuyển ảnh · Esc đóng</p>
     </div>
   </div>
+</div>
+
+<div class="retouch" id="retouch" hidden role="dialog" aria-modal="true" aria-label="Chỉnh ảnh">
+  <div class="rtmain">
+    <div class="rthead">
+      <b>✨ Chỉnh ảnh</b><span class="meta" id="rtName"></span><span class="meta" id="rtFaces"></span>
+      <span class="grow"></span>
+      <button class="btn sm" id="rtHold" title="Giữ chuột (hoặc phím \) để xem ảnh gốc">Giữ để xem ảnh gốc</button>
+      <button class="btn sm" id="rtSplit" aria-pressed="false" title="Ảnh gốc và ảnh đã chỉnh cạnh nhau">So sánh</button>
+      <button class="btn sm" id="rtClose" aria-label="Đóng">✕</button>
+    </div>
+    <div class="rtview" id="rtView">
+      <img id="rtB" alt="Ảnh gốc" hidden><img id="rtA" alt="Ảnh đã chỉnh">
+      <div class="rtwait" id="rtWait" hidden>Đang xử lý…</div>
+    </div>
+    <div class="rtstrip" id="rtStrip"></div>
+  </div>
+  <aside class="rtside">
+    <div class="rtpanel" id="rtPanel"></div>
+    <div class="rtfoot">
+      <button class="btn sm" id="rtResetAll" title="Bỏ hết chỉnh sửa">↺</button>
+      <button class="btn sm" id="rtQuick" title="Làm đẹp tự nhiên theo mặc định">Chỉnh nhanh</button>
+      <button class="btn sm" id="rtSave">Lưu cài đặt mới</button>
+      <span class="rtapply">
+        <button class="btn sm primary" id="rtApplyBtn">Áp dụng vào ▾</button>
+        <span class="rtmenu" id="rtApplyMenu" hidden>
+          <button data-w="one">Ảnh này</button>
+          <button data-w="list">Tất cả ảnh ở dải dưới</button>
+          <button data-w="picked">Tất cả ảnh đã chọn</button>
+        </span>
+      </span>
+    </div>
+  </aside>
 </div>
 
 <div class="modal" id="cardDlg" hidden role="dialog" aria-modal="true">
@@ -335,5 +370,6 @@
 <div class="toast" id="toast" hidden></div>
 
 <script src="app.js"></script>
+<script src="retouch.js"></script>
 </body>
 </html>

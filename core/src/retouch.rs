@@ -1,0 +1,1421 @@
+//! «Chỉnh ảnh»: portrait retouching that runs on the CPU, built for event photos.
+//!
+//! - Skin smoothing: a skin mask per face (YuNet box + landmarks, skin colour sampled from the
+//!   cheeks and forehead of that same face, eyes / brows / mouth left out), an edge-preserving
+//!   guided filter inside it, then the fine texture (pores) put back so skin never looks plastic.
+//! - Small blemishes: dark spots smaller than a few percent of the face are filled from around them.
+//! - Brighter skin, brighter eyes, whiter teeth.
+//! - Light and colour: auto levels, exposure, contrast, warmth.
+//! - Background: U²-Net human segmentation (Apache-2.0, 176 MB, downloaded on first use), the
+//!   mask refined at full size with a guided filter (hair), then blur, a plain colour, or a
+//!   transparent PNG.
+//!
+//! Every size is relative to the face or the picture, so the small preview and the full-size
+//! photo saved look the same.
+
+use crate::faces::RawFace;
+use image::{GrayImage, RgbImage};
+use serde::{Deserialize, Serialize};
+
+/// What to do with the background.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Background {
+    #[default]
+    Keep,
+    /// Blur it like a wide-open lens.
+    Blur,
+    /// A plain colour (`bg_color`).
+    Color,
+    /// Cut the people out: PNG with a transparent background.
+    Transparent,
+}
+
+/// Sliders of the «Chỉnh ảnh» tab. Amounts are 0–100, the light sliders −100–100.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    /// Làm mịn da.
+    pub smooth: f32,
+    /// Xoá mụn, nốt ruồi nhỏ, vết thâm.
+    pub blemish: f32,
+    /// Đều màu da: less redness and blotches.
+    pub even_tone: f32,
+    /// Xoá nếp nhăn: trán, quanh mắt, khoé miệng, cổ.
+    pub wrinkle_forehead: f32,
+    pub wrinkle_eyes: f32,
+    pub wrinkle_mouth: f32,
+    pub wrinkle_neck: f32,
+    /// Xoá quầng thâm mắt.
+    pub dark_circles: f32,
+    /// Làm trắng & sáng da.
+    pub skin_light: f32,
+    /// Giảm bóng dầu.
+    pub oil: f32,
+    /// Môi hồng, căng bóng.
+    pub lips: f32,
+    /// Làm đẹp ánh mắt.
+    pub eyes: f32,
+    /// Trắng răng.
+    pub teeth: f32,
+    /// Tăng nét mặt (eyes, brows, lips, hair line; not the skin).
+    pub sharpen: f32,
+    /// Thon mặt, each side.
+    pub slim_left: f32,
+    pub slim_right: f32,
+    /// Tự cân sáng (levels).
+    pub auto_tone: bool,
+    pub exposure: f32,
+    pub contrast: f32,
+    /// Ấm (+) / lạnh (−).
+    pub warmth: f32,
+    /// Bão hoà màu (vibrance: dull colours more than bright ones, skin less).
+    pub saturation: f32,
+    /// Cây cỏ xanh tươi hơn.
+    pub greens: f32,
+    /// Vùng tối sáng lên (+) / tối đi (−).
+    pub shadows: f32,
+    pub background: Background,
+    /// How strong the background blur is.
+    pub bg_blur: f32,
+    /// "#rrggbb" for `Background::Color`.
+    pub bg_color: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            smooth: 0.0,
+            blemish: 0.0,
+            even_tone: 0.0,
+            wrinkle_forehead: 0.0,
+            wrinkle_eyes: 0.0,
+            wrinkle_mouth: 0.0,
+            wrinkle_neck: 0.0,
+            dark_circles: 0.0,
+            skin_light: 0.0,
+            oil: 0.0,
+            lips: 0.0,
+            eyes: 0.0,
+            teeth: 0.0,
+            sharpen: 0.0,
+            slim_left: 0.0,
+            slim_right: 0.0,
+            auto_tone: false,
+            exposure: 0.0,
+            contrast: 0.0,
+            warmth: 0.0,
+            saturation: 0.0,
+            greens: 0.0,
+            shadows: 0.0,
+            background: Background::Keep,
+            bg_blur: 50.0,
+            bg_color: "#ffffff".into(),
+        }
+    }
+}
+
+impl Settings {
+    /// Natural portrait retouch: what one click on «Chỉnh nhanh» gives.
+    pub fn quick() -> Self {
+        Settings {
+            smooth: 45.0,
+            blemish: 60.0,
+            even_tone: 45.0,
+            wrinkle_forehead: 35.0,
+            wrinkle_eyes: 35.0,
+            wrinkle_mouth: 30.0,
+            wrinkle_neck: 35.0,
+            dark_circles: 50.0,
+            skin_light: 30.0,
+            oil: 50.0,
+            lips: 20.0,
+            eyes: 35.0,
+            teeth: 50.0,
+            sharpen: 25.0,
+            slim_left: 25.0,
+            slim_right: 25.0,
+            auto_tone: true,
+            saturation: 10.0,
+            ..Default::default()
+        }
+    }
+
+    fn skin_work(&self) -> bool {
+        self.smooth > 0.0
+            || self.blemish > 0.0
+            || self.even_tone > 0.0
+            || self.wrinkle_forehead > 0.0
+            || self.wrinkle_eyes > 0.0
+            || self.wrinkle_mouth > 0.0
+            || self.wrinkle_neck > 0.0
+            || self.dark_circles > 0.0
+            || self.skin_light > 0.0
+            || self.oil > 0.0
+    }
+
+    pub fn needs_faces(&self) -> bool {
+        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.sharpen > 0.0 || self.slim_left > 0.0 || self.slim_right > 0.0
+    }
+
+    pub fn needs_mask(&self) -> bool {
+        self.background != Background::Keep
+    }
+
+    fn tone_is_identity(&self) -> bool {
+        !self.auto_tone && self.exposure == 0.0 && self.contrast == 0.0 && self.warmth == 0.0 && self.shadows == 0.0
+    }
+
+    fn bg_rgb(&self) -> [f32; 3] {
+        let h = self.bg_color.trim_start_matches('#');
+        let p = |i: usize| h.get(i..i + 2).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(255) as f32 / 255.0;
+        if h.len() == 6 {
+            [p(0), p(2), p(4)]
+        } else {
+            [1.0; 3]
+        }
+    }
+}
+
+/// The edited picture; `alpha` is set for a transparent background.
+pub struct Rendered {
+    pub rgb: RgbImage,
+    pub alpha: Option<GrayImage>,
+}
+
+impl Rendered {
+    /// PNG with transparency, or the plain picture.
+    pub fn to_rgba(&self) -> Option<image::RgbaImage> {
+        let a = self.alpha.as_ref()?;
+        let mut out = image::RgbaImage::new(self.rgb.width(), self.rgb.height());
+        for (o, (c, m)) in out.pixels_mut().zip(self.rgb.pixels().zip(a.pixels())) {
+            *o = image::Rgba([c[0], c[1], c[2], m[0]]);
+        }
+        Some(out)
+    }
+}
+
+// ------------------------------------------------------------------ float planes and filters
+
+/// One channel of floats, row by row.
+#[derive(Clone)]
+pub struct Plane {
+    pub w: usize,
+    pub h: usize,
+    pub d: Vec<f32>,
+}
+
+impl Plane {
+    pub fn new(w: usize, h: usize, v: f32) -> Self {
+        Plane { w, h, d: vec![v; w * h] }
+    }
+
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> f32 {
+        self.d[y * self.w + x]
+    }
+
+    fn map2(&self, o: &Plane, f: impl Fn(f32, f32) -> f32) -> Plane {
+        Plane { w: self.w, h: self.h, d: self.d.iter().zip(&o.d).map(|(a, b)| f(*a, *b)).collect() }
+    }
+
+    /// Bilinear resize.
+    pub fn resize(&self, w: usize, h: usize) -> Plane {
+        let mut out = Plane::new(w, h, 0.0);
+        let sx = self.w as f32 / w as f32;
+        let sy = self.h as f32 / h as f32;
+        for y in 0..h {
+            let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (self.h - 1) as f32);
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(self.h - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..w {
+                let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (self.w - 1) as f32);
+                let x0 = fx as usize;
+                let x1 = (x0 + 1).min(self.w - 1);
+                let tx = fx - x0 as f32;
+                let top = self.at(x0, y0) * (1.0 - tx) + self.at(x1, y0) * tx;
+                let bot = self.at(x0, y1) * (1.0 - tx) + self.at(x1, y1) * tx;
+                out.d[y * w + x] = top * (1.0 - ty) + bot * ty;
+            }
+        }
+        out
+    }
+}
+
+/// Mean over a (2r+1)² box, edges averaged over the pixels that exist. O(1) per pixel.
+pub fn box_blur(p: &Plane, r: usize) -> Plane {
+    if r == 0 || p.w == 0 || p.h == 0 {
+        return p.clone();
+    }
+    let (w, h) = (p.w, p.h);
+    let mut tmp = vec![0f32; w * h];
+    let mut row = vec![0f64; w + 1];
+    for y in 0..h {
+        let src = &p.d[y * w..(y + 1) * w];
+        for x in 0..w {
+            row[x + 1] = row[x] + src[x] as f64;
+        }
+        for x in 0..w {
+            let a = x.saturating_sub(r);
+            let b = (x + r + 1).min(w);
+            tmp[y * w + x] = ((row[b] - row[a]) / (b - a) as f64) as f32;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    let mut col = vec![0f64; h + 1];
+    for x in 0..w {
+        for y in 0..h {
+            col[y + 1] = col[y] + tmp[y * w + x] as f64;
+        }
+        for y in 0..h {
+            let a = y.saturating_sub(r);
+            let b = (y + r + 1).min(h);
+            out[y * w + x] = ((col[b] - col[a]) / (b - a) as f64) as f32;
+        }
+    }
+    Plane { w, h, d: out }
+}
+
+/// Close to a Gaussian of sigma ≈ r·0.8: three box passes.
+pub fn soft_blur(p: &Plane, r: usize) -> Plane {
+    let r3 = (r as f32 / 1.6).round().max(1.0) as usize;
+    if r == 0 {
+        return p.clone();
+    }
+    box_blur(&box_blur(&box_blur(p, r3), r3), r3)
+}
+
+/// He's guided filter: smooths `p` but keeps the edges that `guide` has.
+pub fn guided(guide: &Plane, p: &Plane, r: usize, eps: f32) -> Plane {
+    let mi = box_blur(guide, r);
+    let mp = box_blur(p, r);
+    let ip = box_blur(&guide.map2(p, |a, b| a * b), r);
+    let ii = box_blur(&guide.map2(guide, |a, b| a * b), r);
+    let n = guide.d.len();
+    let mut a = Plane::new(guide.w, guide.h, 0.0);
+    let mut b = Plane::new(guide.w, guide.h, 0.0);
+    for i in 0..n {
+        let var = ii.d[i] - mi.d[i] * mi.d[i];
+        let cov = ip.d[i] - mi.d[i] * mp.d[i];
+        let ai = cov / (var + eps);
+        a.d[i] = ai;
+        b.d[i] = mp.d[i] - ai * mi.d[i];
+    }
+    let ma = box_blur(&a, r);
+    let mb = box_blur(&b, r);
+    Plane { w: guide.w, h: guide.h, d: (0..n).map(|i| ma.d[i] * guide.d[i] + mb.d[i]).collect() }
+}
+
+fn planes_of(img: &RgbImage, x0: u32, y0: u32, w: u32, h: u32) -> [Plane; 3] {
+    let mut out = [Plane::new(w as usize, h as usize, 0.0), Plane::new(w as usize, h as usize, 0.0), Plane::new(w as usize, h as usize, 0.0)];
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x0 + x, y0 + y);
+            let i = (y * w + x) as usize;
+            for c in 0..3 {
+                out[c].d[i] = p[c] as f32 / 255.0;
+            }
+        }
+    }
+    out
+}
+
+fn gray_of(img: &RgbImage) -> Plane {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    Plane { w, h, d: img.pixels().map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect() }
+}
+
+#[inline]
+fn to_u8(v: f32) -> u8 {
+    (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn ycc(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    (y, (b - y) * 0.564, (r - y) * 0.713)
+}
+
+/// Chroma relative to brightness.
+#[inline]
+fn nchroma(y: f32, cb: f32, cr: f32) -> (f32, f32) {
+    (cb / (y + 0.08), cr / (y + 0.08))
+}
+
+#[inline]
+fn rgb_of(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
+    let r = y + 1.403 * cr;
+    let b = y + 1.773 * cb;
+    let g = (y - 0.299 * r - 0.114 * b) / 0.587;
+    (r, g, b)
+}
+
+// ------------------------------------------------------------------ light and colour
+
+/// Three 256-entry curves for auto levels, exposure, contrast and warmth.
+fn tone_luts(img: &RgbImage, s: &Settings) -> [[u8; 256]; 3] {
+    let (mut black, mut white, mut gamma) = (0.0f32, 1.0f32, 1.0f32);
+    if s.auto_tone {
+        let mut hist = [0u64; 256];
+        let step = ((img.width() as u64 * img.height() as u64) / 400_000).max(1) as usize;
+        for p in img.pixels().step_by(step) {
+            hist[((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as usize] += 1;
+        }
+        let n: u64 = hist.iter().sum::<u64>().max(1);
+        let pct = |q: f64| {
+            let mut acc = 0u64;
+            for (i, h) in hist.iter().enumerate() {
+                acc += h;
+                if acc as f64 >= q * n as f64 {
+                    return i as f32 / 255.0;
+                }
+            }
+            1.0
+        };
+        // Gentle: never crush more than a little, never stretch a dark stage into daylight.
+        black = pct(0.004).min(0.08);
+        white = pct(0.996).max(0.80);
+        let mid = ((pct(0.5) - black) / (white - black).max(0.1)).clamp(0.05, 0.95);
+        // Move the median toward 0.46, at most half the way.
+        let want = 0.46f32;
+        let g = (want.ln() / mid.ln()).clamp(0.6, 1.0);
+        gamma = 1.0 + (g - 1.0) * 0.5;
+    }
+    let ev = 2f32.powf(s.exposure / 100.0 * 1.5);
+    let k = s.contrast / 100.0;
+    let warm = s.warmth / 100.0;
+    let mut out = [[0u8; 256]; 3];
+    for v in 0..256 {
+        let mut x = v as f32 / 255.0;
+        x = ((x - black) / (white - black)).clamp(0.0, 1.0).powf(gamma);
+        // Exposure in (roughly) linear light.
+        x = (x.powf(2.2) * ev).powf(1.0 / 2.2);
+        // Highlights roll off instead of clipping hard.
+        if x > 0.9 {
+            x = 0.9 + 0.1 * (1.0 - (-(x - 0.9) * 10.0).exp());
+        }
+        x = x + k * 2.0 * x * (1.0 - x) * (2.0 * x - 1.0);
+        x = x + s.shadows / 100.0 * 0.9 * x * (1.0 - x).powi(3);
+        for c in 0..3 {
+            let m = match c {
+                0 => 1.0 + 0.10 * warm,
+                1 => 1.0 + 0.02 * warm,
+                _ => 1.0 - 0.12 * warm,
+            };
+            out[c][v] = to_u8(x * m);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ faces
+
+/// Where things are on one face, in picture pixels.
+struct FaceGeo {
+    eyes: [(f32, f32); 2],
+    nose: (f32, f32),
+    mouth: [(f32, f32); 2],
+    /// Distance between the eyes.
+    ed: f32,
+    /// Unit vector along the eyes (from the right eye to the left one) and the one "up" the face.
+    ux: (f32, f32),
+    uy: (f32, f32),
+    face: RawFace,
+}
+
+impl FaceGeo {
+    fn new(f: &RawFace) -> Option<Self> {
+        let [re, le, nose, rm, lm] = f.lm;
+        let dx = le.0 - re.0;
+        let dy = le.1 - re.1;
+        let ed = (dx * dx + dy * dy).sqrt();
+        if ed < 6.0 {
+            return None;
+        }
+        let ux = (dx / ed, dy / ed);
+        // Up the face: perpendicular, pointing away from the mouth.
+        let mut uy = (ux.1, -ux.0);
+        let mid = ((re.0 + le.0) / 2.0, (re.1 + le.1) / 2.0);
+        let mm = ((rm.0 + lm.0) / 2.0, (rm.1 + lm.1) / 2.0);
+        if (mm.0 - mid.0) * uy.0 + (mm.1 - mid.1) * uy.1 > 0.0 {
+            uy = (-uy.0, -uy.1);
+        }
+        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f })
+    }
+
+    fn eye_mid(&self) -> (f32, f32) {
+        ((self.eyes[0].0 + self.eyes[1].0) / 2.0, (self.eyes[0].1 + self.eyes[1].1) / 2.0)
+    }
+
+    fn mouth_mid(&self) -> (f32, f32) {
+        ((self.mouth[0].0 + self.mouth[1].0) / 2.0, (self.mouth[0].1 + self.mouth[1].1) / 2.0)
+    }
+
+    /// Point `a` along the eye line and `b` up the face from `o`, in eye distances.
+    fn at(&self, o: (f32, f32), a: f32, b: f32) -> (f32, f32) {
+        (o.0 + (self.ux.0 * a + self.uy.0 * b) * self.ed, o.1 + (self.ux.1 * a + self.uy.1 * b) * self.ed)
+    }
+
+    /// Squared "ellipse distance" of p from an ellipse centred on c with half-axes (along the
+    /// eyes, up the face) in eye distances: ≤ 1 inside.
+    fn ell(&self, p: (f32, f32), c: (f32, f32), ax: f32, ay: f32) -> f32 {
+        let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+        let u = (dx * self.ux.0 + dy * self.ux.1) / (ax * self.ed);
+        let v = (dx * self.uy.0 + dy * self.uy.1) / (ay * self.ed);
+        u * u + v * v
+    }
+
+    /// The part of the picture to work on (face, forehead, neck), clipped.
+    fn region(&self, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+        let f = &self.face;
+        let s = f.w.max(f.h).max(self.ed * 2.2);
+        let cx = f.x + f.w / 2.0;
+        let cy = f.y + f.h / 2.0;
+        let x0 = (cx - s * 0.95).max(0.0) as u32;
+        let y0 = (cy - s * 1.0).max(0.0) as u32;
+        let x1 = ((cx + s * 0.95) as u32).min(w);
+        let y1 = ((cy + s * 1.45) as u32).min(h);
+        (x1 > x0 + 8 && y1 > y0 + 8).then_some((x0, y0, x1 - x0, y1 - y0))
+    }
+
+    /// Wider and down to the body: where skin colour work (lighter, even) also goes.
+    fn body_region(&self, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+        let f = &self.face;
+        let s = f.w.max(f.h).max(self.ed * 2.2);
+        let cx = f.x + f.w / 2.0;
+        let cy = f.y + f.h / 2.0;
+        let x0 = (cx - s * 2.2).max(0.0) as u32;
+        let y0 = (cy - s * 1.0).max(0.0) as u32;
+        let x1 = ((cx + s * 2.2) as u32).min(w);
+        let y1 = ((cy + s * 4.5) as u32).min(h);
+        (x1 > x0 + 8 && y1 > y0 + 8).then_some((x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+/// Skin colour of one face: mean and inverse covariance of (Cb, Cr), and the brightness spread.
+struct SkinTone {
+    /// Mean (Cb, Cr) relative to brightness, so skin in shadow still matches.
+    mean: (f32, f32),
+    /// Mean absolute (Cb, Cr).
+    abs: (f32, f32),
+    inv: [f32; 3],
+    y_mean: f32,
+    y_sd: f32,
+}
+
+fn skin_tone(img: &RgbImage, g: &FaceGeo) -> Option<SkinTone> {
+    let em = g.eye_mid();
+    let n = g.nose;
+    // Cheeks (below each eye, outside the nose), forehead, nose bridge.
+    let spots = [
+        g.at(g.eyes[0], -0.08, -0.45),
+        g.at(g.eyes[1], 0.08, -0.45),
+        g.at(em, 0.0, 0.42),
+        ((em.0 + n.0) / 2.0, (em.1 + n.1) / 2.0),
+    ];
+    let r = (g.ed * 0.09).max(1.5);
+    let mut v: Vec<(f32, f32, f32)> = vec![];
+    for (cx, cy) in spots {
+        let (x0, x1) = ((cx - r).floor() as i64, (cx + r).ceil() as i64);
+        let (y0, y1) = ((cy - r).floor() as i64, (cy + r).ceil() as i64);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if x < 0 || y < 0 || x >= img.width() as i64 || y >= img.height() as i64 {
+                    continue;
+                }
+                let p = img.get_pixel(x as u32, y as u32);
+                let (yy, cb, cr) = ycc(p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+                v.push((yy, cb, cr));
+            }
+        }
+    }
+    if v.len() < 12 {
+        return None;
+    }
+    // Leave out the darkest / brightest fifth (shadow under the eye, glare on the forehead).
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let cut = v.len() / 5;
+    let v = &v[cut..v.len() - cut];
+    let n = v.len() as f32;
+    let abs = (v.iter().map(|p| p.1).sum::<f32>() / n, v.iter().map(|p| p.2).sum::<f32>() / n);
+    let v: Vec<(f32, f32, f32)> = v.iter().map(|p| { let (a, b) = nchroma(p.0, p.1, p.2); (p.0, a, b) }).collect();
+    let v = &v[..];
+    let (mut my, mut mb, mut mr) = (0.0, 0.0, 0.0);
+    for p in v {
+        my += p.0;
+        mb += p.1;
+        mr += p.2;
+    }
+    my /= n;
+    mb /= n;
+    mr /= n;
+    let (mut sbb, mut srr, mut sbr, mut syy) = (0.0, 0.0, 0.0, 0.0);
+    for p in v {
+        sbb += (p.1 - mb) * (p.1 - mb);
+        srr += (p.2 - mr) * (p.2 - mr);
+        sbr += (p.1 - mb) * (p.2 - mr);
+        syy += (p.0 - my) * (p.0 - my);
+    }
+    // A floor on the spread: lighting changes across a face more than four spots show.
+    let floor = 0.025f32 * 0.025;
+    let (bb, rr, br) = (sbb / n + floor, srr / n + floor, sbr / n);
+    let det = bb * rr - br * br;
+    if det <= 0.0 {
+        return None;
+    }
+    Some(SkinTone { mean: (mb, mr), abs, inv: [rr / det, -br / det, bb / det], y_mean: my, y_sd: (syy / n).sqrt().max(0.04) })
+}
+
+/// Skin weight (0–1) for every pixel of a region, and where the wrinkle zones are.
+struct Zones {
+    skin: Plane,
+    /// Skin anywhere near (face, neck, shoulders, arms), soft: for colour work only.
+    tone: Plane,
+    forehead: Plane,
+    under_eye: Plane,
+    mouth: Plane,
+    neck: Plane,
+}
+
+fn skin_mask(img: &RgbImage, g: &FaceGeo, t: &SkinTone, (x0, y0, w, h): (u32, u32, u32, u32), person: Option<&Plane>) -> Zones {
+    let t_hue = t.abs.1.atan2(t.abs.0);
+    let t_sat = (t.mean.0 * t.mean.0 + t.mean.1 * t.mean.1).sqrt();
+    let f = &g.face;
+    let fc = (f.x + f.w / 2.0, f.y + f.h * 0.52);
+    let neck = g.at(g.mouth_mid(), 0.0, -0.95);
+    let em = g.eye_mid();
+    let mm = g.mouth_mid();
+    let mw = {
+        let (a, b) = (g.mouth[0], g.mouth[1]);
+        (((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() / g.ed).max(0.5)
+    };
+    // Face half-axes in eye distances, from the detector box.
+    let fa = (f.w / g.ed * 0.55).clamp(0.9, 1.6);
+    let fb = (f.h / g.ed * 0.62).clamp(1.1, 2.1);
+    let forehead = g.at(em, 0.0, 0.62);
+    let n = (w * h) as usize;
+    let mut z = Zones {
+        skin: Plane::new(w as usize, h as usize, 0.0),
+        tone: Plane::new(w as usize, h as usize, 0.0),
+        forehead: Plane::new(w as usize, h as usize, 0.0),
+        under_eye: Plane::new(w as usize, h as usize, 0.0),
+        mouth: Plane::new(w as usize, h as usize, 0.0),
+        neck: Plane::new(w as usize, h as usize, 0.0),
+    };
+    let _ = n;
+    for y in 0..h {
+        for x in 0..w {
+            let pt = ((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5);
+            // Where: the face oval (fading out past it) and the neck under the chin.
+            let face = 1.0 - smoothstep(0.85, 1.35, g.ell(pt, fc, fa, fb));
+            let nk = 0.9 * (1.0 - smoothstep(0.6, 1.15, g.ell(pt, neck, fa * 0.9, 1.0)));
+            let place = face.max(nk);
+            let i = (y * w + x) as usize;
+            // Fade the body area out toward the region's edges.
+            let ex = (x.min(w - 1 - x) as f32 / (w as f32 * 0.12)).min(1.0);
+            let ey = ((h - 1 - y) as f32 / (h as f32 * 0.12)).min(1.0);
+            // With the person cut out, all of their skin; without, the face, neck and just around.
+            let body_place = match person {
+                Some(pm) => pm.d[(y0 + y) as usize * pm.w + (x0 + x) as usize],
+                None => (1.0 - smoothstep(1.0, 2.2, g.ell(((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5), neck, fa * 1.6, 1.8))).max(place),
+            }
+            .min(ex.min(ey).max(place));
+            let px = img.get_pixel(x0 + x, y0 + y);
+            let (yy, cb, cr) = ycc(px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+            let (ncb, ncr) = nchroma(yy, cb, cr);
+            let (db, dr) = (ncb - t.mean.0, ncr - t.mean.1);
+            let d2 = db * db * t.inv[0] + 2.0 * db * dr * t.inv[1] + dr * dr * t.inv[2];
+            let colour = 1.0 - smoothstep(5.0, 14.0, d2);
+            // Hair, brows, nostrils are much darker than the skin around them.
+            let light = smoothstep(t.y_mean - 4.0 * t.y_sd - 0.14, t.y_mean - 2.0 * t.y_sd - 0.05, yy);
+            // Skin in shadow still counts for colour; hair and dark clothes do not.
+            let light_soft = smoothstep(t.y_mean * 0.35, t.y_mean * 0.55, yy);
+            // Never the eyes, brows, lips.
+            let mut keep = 1.0f32;
+            for (k, e) in g.eyes.iter().enumerate() {
+                keep = keep.min(smoothstep(0.7, 1.4, g.ell(pt, *e, 0.30, 0.17)));
+                let brow = g.at(*e, if k == 0 { -0.04 } else { 0.04 }, 0.30);
+                keep = keep.min(smoothstep(0.6, 1.3, g.ell(pt, brow, 0.36, 0.11)));
+            }
+            keep = keep.min(smoothstep(0.65, 1.3, g.ell(pt, g.at(mm, 0.0, -0.02), mw * 0.58, 0.24)));
+            // Skin colour by hue (the same in light and shadow, with or without make-up).
+            let sat = (ncb * ncb + ncr * ncr).sqrt();
+            let dh = {
+                let d = (cr.atan2(cb) - t_hue).abs();
+                d.min(std::f32::consts::TAU - d)
+            };
+            let hue = (1.0 - smoothstep(0.28, 0.5, dh)) * smoothstep(t_sat * 0.25, t_sat * 0.45, sat) * (1.0 - smoothstep(t_sat * 2.2, t_sat * 3.0, sat));
+            z.tone.d[i] = body_place * hue.max(colour) * light_soft * keep;
+            let skin = place * colour * light * keep;
+            z.skin.d[i] = skin;
+            if skin <= 0.0 {
+                continue;
+            }
+            z.forehead.d[i] = 1.0 - smoothstep(0.5, 1.2, g.ell(pt, forehead, 0.95, 0.36));
+            let mut ue = 0f32;
+            for (k, e) in g.eyes.iter().enumerate() {
+                // Under the eye and the crow's feet beside it.
+                ue = ue.max(1.0 - smoothstep(0.5, 1.2, g.ell(pt, g.at(*e, 0.0, -0.26), 0.36, 0.15)));
+                ue = ue.max(1.0 - smoothstep(0.4, 1.2, g.ell(pt, g.at(*e, if k == 0 { -0.42 } else { 0.42 }, -0.02), 0.13, 0.2)));
+            }
+            z.under_eye.d[i] = ue;
+            // Smile lines from the nose to the corners of the mouth.
+            let mut ml = 0f32;
+            for (k, c) in g.mouth.iter().enumerate() {
+                let side = if k == 0 { -0.12 } else { 0.12 };
+                let mid = ((c.0 + g.nose.0) / 2.0, (c.1 + g.nose.1) / 2.0);
+                ml = ml.max(1.0 - smoothstep(0.5, 1.2, g.ell(pt, g.at(mid, side, 0.0), 0.2, 0.36)));
+            }
+            z.mouth.d[i] = ml;
+            z.neck.d[i] = nk / 0.9 * (1.0 - face);
+        }
+    }
+    let r = (g.ed * 0.04).round().max(1.0) as usize;
+    z.skin = soft_blur(&z.skin, r);
+    // Smooth and whole inside, following the picture's edges (no blotches).
+    let guide = {
+        let c = planes_of(img, x0, y0, w, h);
+        c[0].map2(&c[1], |r, g| 0.299 * r + 0.587 * g).map2(&c[2], |a, b| a + 0.114 * b)
+    };
+    let t = guided(&guide, &soft_blur(&z.tone, (g.ed * 0.03).round().max(1.0) as usize), (g.ed * 0.15).round().max(2.0) as usize, 0.004);
+    z.tone = Plane { w: t.w, h: t.h, d: t.d.iter().zip(&z.tone.d).map(|(b, _)| smoothstep(0.15, 0.7, *b)).collect() };
+    z
+}
+
+/// Mean of `p` over the skin only, `r` wide.
+fn masked_blur(p: &Plane, m: &Plane, mb: &Plane, r: usize) -> Plane {
+    let pm = soft_blur(&p.map2(m, |a, b| a * b), r);
+    Plane { w: p.w, h: p.h, d: pm.d.iter().zip(&mb.d).zip(&p.d).map(|((a, b), o)| if *b > 1e-3 { a / b } else { *o }).collect() }
+}
+
+/// All the skin work for one face: blemishes, smoothing, wrinkles, even tone, dark circles,
+/// shine, lighter skin.
+fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&Plane>) {
+    let Some(reg) = g.body_region(img.width(), img.height()) else { return };
+    let Some(tone) = skin_tone(img, g) else { return };
+    let z = skin_mask(img, g, &tone, reg, person);
+    let mask = &z.skin;
+    let tm = &z.tone;
+    if mask.d.iter().all(|v| *v < 0.01) {
+        return;
+    }
+    let (x0, y0, w, h) = reg;
+    let ch = planes_of(img, x0, y0, w, h);
+    let face_w = g.ed * 2.4;
+    let a = |v: f32| (v / 100.0).clamp(0.0, 1.0);
+    let (sm, bl, et, li, oil, dc) = (a(s.smooth), a(s.blemish), a(s.even_tone), a(s.skin_light), a(s.oil), a(s.dark_circles));
+    let (wf, we, wm, wn) = (a(s.wrinkle_forehead), a(s.wrinkle_eyes), a(s.wrinkle_mouth), a(s.wrinkle_neck));
+    let n = mask.d.len();
+    // How much of the strong (wrinkle) smoothing each pixel gets.
+    let wr: Vec<f32> = (0..n).map(|i| (z.forehead.d[i] * wf).max(z.under_eye.d[i] * we).max(z.mouth.d[i] * wm).max(z.neck.d[i] * wn)).collect();
+    let any_wr = wr.iter().any(|v| *v > 0.0);
+
+    let lum = ch[0].map2(&ch[1], |r, g| 0.299 * r + 0.587 * g).map2(&ch[2], |a, b| a + 0.114 * b);
+    let mblur = |r: usize| soft_blur(mask, r);
+    // Dark spots (acne, moles, marks): darker than the skin around them by more than texture.
+    let r_b = (face_w * 0.05).round().max(3.0) as usize;
+    let mb_b = mblur(r_b);
+    let spots = (bl > 0.0).then(|| {
+        let base = masked_blur(&lum, mask, &mb_b, (face_w * 0.04).round().max(2.0) as usize);
+        let t = 0.03 - 0.016 * bl;
+        let sp = base.map2(&lum, |b, l| smoothstep(t, t + 0.035, b - l));
+        // Grow a little so the edge of the spot goes too.
+        let grown = box_blur(&sp, (face_w * 0.008).round().max(1.0) as usize);
+        Plane { w: sp.w, h: sp.h, d: grown.d.iter().map(|v| (v * 2.5).min(1.0)).collect() }
+    });
+    let spots = spots.map(|p| soft_blur(&p, (face_w * 0.01).round().max(1.0) as usize));
+    // Shine: brighter than the skin around it.
+    let shine = (oil > 0.0).then(|| {
+        let base = masked_blur(&lum, mask, &mb_b, r_b);
+        base.map2(&lum, |b, l| (l - b).max(0.0) * smoothstep(tone.y_mean - 0.02, tone.y_mean + 0.12, l))
+    });
+    let r_e = (face_w * 0.14).round().max(4.0) as usize;
+    let mb_e = mblur(r_e);
+
+    let r_s = (face_w * (0.018 + 0.03 * sm)).round().max(2.0) as usize;
+    let eps = (0.012 + 0.035 * sm).powi(2);
+    let r_w = (face_w * 0.06).round().max(3.0) as usize;
+    let r_t = (face_w / 260.0).round().max(1.0) as usize;
+    let mut out: [Plane; 3] = ch.clone();
+    // Blemishes first: the smoothing then works on clean skin.
+    let mut base: [Plane; 3] = ch.clone();
+    if let Some(sp) = &spots {
+        for c in 0..3 {
+            let fill = masked_blur(&ch[c], &mask.map2(sp, |m, s| m * (1.0 - s)), &soft_blur(&mask.map2(sp, |m, s| m * (1.0 - s)), r_b), r_b);
+            let fine = box_blur(&ch[c], r_t);
+            for i in 0..n {
+                let k = (sp.d[i] * mask.d[i] * (0.7 + 0.3 * bl)).min(1.0);
+                if k > 0.0 {
+                    let tex = (ch[c].d[i] - fine.d[i]) * 0.3;
+                    base[c].d[i] += (fill.d[i] + tex - base[c].d[i]) * k;
+                }
+            }
+        }
+    }
+    let blum = base[0].map2(&base[1], |r, g| 0.299 * r + 0.587 * g).map2(&base[2], |a, b| a + 0.114 * b);
+    let blum_e = (et > 0.0 || dc > 0.0).then(|| masked_blur(&blum, mask, &mb_e, r_e));
+    let mut chroma_e: Vec<Plane> = vec![];
+    if et > 0.0 || dc > 0.0 {
+        for c in 0..3 {
+            chroma_e.push(masked_blur(&base[c], mask, &mb_e, r_e));
+        }
+    }
+    for c in 0..3 {
+        let p = &base[c];
+        let fine = box_blur(p, r_t);
+        // Pores and fine grain, put back over the smooth skin.
+        let texture = p.map2(&fine, |a, b| a - b);
+        let smooth = (sm > 0.0).then(|| guided(p, p, r_s, eps));
+        let strong = any_wr.then(|| guided(p, p, r_w, 0.05f32.powi(2)));
+        for i in 0..n {
+            let m = mask.d[i];
+            if m < 0.003 {
+                continue;
+            }
+            let mut v = p.d[i];
+            if let Some(sp) = &smooth {
+                let target = sp.d[i] + texture.d[i] * (0.75 - 0.35 * sm);
+                v += (target - v) * m * (0.35 + 0.6 * sm);
+            }
+            if let Some(st) = &strong {
+                let k = wr[i] * m;
+                if k > 0.0 {
+                    let target = st.d[i] + texture.d[i] * 0.5;
+                    v += (target - v) * k * 0.9;
+                }
+            }
+            out[c].d[i] = v;
+        }
+    }
+    // Per pixel colour work in Y Cb Cr.
+    for i in 0..n {
+        let m = mask.d[i];
+        let mt = tm.d[i].max(m);
+        if mt < 0.003 {
+            continue;
+        }
+        let (mut yy, mut cb, mut cr) = ycc(out[0].d[i], out[1].d[i], out[2].d[i]);
+        if let Some(sh) = &shine {
+            yy -= sh.d[i] * 0.85 * oil * m;
+        }
+        if let Some(be) = &blum_e {
+            let (ey, ecb, ecr) = ycc(chroma_e[0].d[i], chroma_e[1].d[i], chroma_e[2].d[i]);
+            let _ = ey;
+            if et > 0.0 {
+                // Blotches and redness toward the face's own average colour; a little of the
+                // patchy light too (not the shape of the face).
+                cb += ((ecb * 0.6 + tone.abs.0 * 0.4) - cb) * 0.7 * et * m;
+                cr += ((ecr * 0.6 + tone.abs.1 * 0.4) - cr) * 0.75 * et * m;
+                yy += (be.d[i] - blum.d[i]) * 0.3 * et * m;
+            }
+            if dc > 0.0 {
+                let ue = z.under_eye.d[i] * m;
+                if ue > 0.0 {
+                    // Up to the cheek's brightness, without the purple-brown cast.
+                    yy += (tone.y_mean - yy).max(0.0) * 0.85 * dc * ue;
+                    cb += (tone.abs.0 - cb) * 0.6 * dc * ue;
+                    cr += (tone.abs.1 - cr) * 0.6 * dc * ue;
+                }
+            }
+        }
+        if li > 0.0 {
+            // Lighter, fairer skin: lift mid-tones, a little less yellow and red.
+            // Lighter, fairer, a little pink: less yellow, the red kept.
+            yy += (1.0 - yy) * yy * 0.75 * li * mt;
+            cb *= 1.0 - 0.45 * li * mt;
+            cr *= 1.0 - 0.05 * li * mt;
+        }
+        let (r, g, b) = rgb_of(yy, cb, cr);
+        out[0].d[i] = r;
+        out[1].d[i] = g;
+        out[2].d[i] = b;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            if mask.d[i].max(tm.d[i]) < 0.003 {
+                continue;
+            }
+            img.put_pixel(x0 + x, y0 + y, image::Rgb([to_u8(out[0].d[i]), to_u8(out[1].d[i]), to_u8(out[2].d[i])]));
+        }
+    }
+}
+
+/// Clearer, slightly brighter eyes.
+fn retouch_eyes(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
+    let k = (amount / 100.0).clamp(0.0, 1.0);
+    let r = (g.ed * 0.42).ceil() as i64;
+    for e in g.eyes {
+        let (x0, y0) = ((e.0 as i64 - r).max(0), (e.1 as i64 - r).max(0));
+        let (x1, y1) = ((e.0 as i64 + r).min(img.width() as i64), (e.1 as i64 + r).min(img.height() as i64));
+        if x1 - x0 < 4 || y1 - y0 < 4 {
+            continue;
+        }
+        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let ch = planes_of(img, x0 as u32, y0 as u32, w, h);
+        let rb = (g.ed * 0.04).round().max(1.0) as usize;
+        for y in 0..h {
+            for x in 0..w {
+                let pt = ((x0 as u32 + x) as f32 + 0.5, (y0 as u32 + y) as f32 + 0.5);
+                let m = 1.0 - smoothstep(0.55, 1.0, g.ell(pt, e, 0.27, 0.15));
+                if m <= 0.0 {
+                    continue;
+                }
+                let _ = rb;
+                let i = (y * w + x) as usize;
+                let (r0, g0, b0) = (ch[0].d[i], ch[1].d[i], ch[2].d[i]);
+                let (yy, cb, cr) = ycc(r0, g0, b0);
+                // Brighten the white of the eye more than the iris; leave lashes dark.
+                let lift = 0.10 * k * m * smoothstep(0.15, 0.45, yy);
+                let y2 = yy + (1.0 - yy) * lift * 1.4;
+                // Less red in the whites.
+                let cr2 = cr * (1.0 - 0.35 * k * m * smoothstep(0.35, 0.6, yy));
+                let (r2, g2, b2) = rgb_of(y2, cb, cr2);
+                img.put_pixel(x0 as u32 + x, y0 as u32 + y, image::Rgb([to_u8(r2), to_u8(g2), to_u8(b2)]));
+            }
+        }
+        // Local contrast of the iris: a small unsharp mask inside the eye.
+        let ch = planes_of(img, x0 as u32, y0 as u32, w, h);
+        let rs = (g.ed * 0.035).round().max(1.0) as usize;
+        let bl: Vec<Plane> = ch.iter().map(|p| soft_blur(p, rs)).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let pt = ((x0 as u32 + x) as f32 + 0.5, (y0 as u32 + y) as f32 + 0.5);
+                let m = 1.0 - smoothstep(0.5, 1.0, g.ell(pt, e, 0.24, 0.13));
+                if m <= 0.0 {
+                    continue;
+                }
+                let i = (y * w + x) as usize;
+                let v: Vec<u8> = (0..3).map(|c| to_u8(ch[c].d[i] + (ch[c].d[i] - bl[c].d[i]) * 0.8 * k * m)).collect();
+                img.put_pixel(x0 as u32 + x, y0 as u32 + y, image::Rgb([v[0], v[1], v[2]]));
+            }
+        }
+    }
+}
+
+/// Whiter teeth: only bright, not-red pixels inside the mouth.
+fn retouch_teeth(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
+    let k = (amount / 100.0).clamp(0.0, 1.0);
+    let mm = g.at(g.mouth_mid(), 0.0, -0.03);
+    let mw = {
+        let (a, b) = (g.mouth[0], g.mouth[1]);
+        ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() / g.ed
+    };
+    if mw < 0.2 {
+        return;
+    }
+    let r = (g.ed * mw * 0.6).ceil() as i64;
+    let (x0, y0) = ((mm.0 as i64 - r).max(0), (mm.1 as i64 - r).max(0));
+    let (x1, y1) = ((mm.0 as i64 + r).min(img.width() as i64), (mm.1 as i64 + r).min(img.height() as i64));
+    // Mean brightness of the mouth: teeth are what is clearly brighter than lips.
+    let mut ys = vec![];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pt = (x as f32 + 0.5, y as f32 + 0.5);
+            if g.ell(pt, mm, mw * 0.5, 0.2) <= 1.0 {
+                let p = img.get_pixel(x as u32, y as u32);
+                ys.push(ycc(p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0).0);
+            }
+        }
+    }
+    if ys.len() < 10 {
+        return;
+    }
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = ys[ys.len() / 2];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pt = (x as f32 + 0.5, y as f32 + 0.5);
+            let place = 1.0 - smoothstep(0.7, 1.0, g.ell(pt, mm, mw * 0.5, 0.2));
+            if place <= 0.0 {
+                continue;
+            }
+            let p = img.get_pixel(x as u32, y as u32);
+            let (yy, cb, cr) = ycc(p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+            let tooth = smoothstep(med, med + 0.12, yy) * (1.0 - smoothstep(0.05, 0.11, cr));
+            let t = place * tooth * k;
+            if t <= 0.0 {
+                continue;
+            }
+            // Yellow is negative Cb: bring it back to neutral, a little brighter.
+            let cb2 = if cb < 0.0 { cb * (1.0 - 0.75 * t) } else { cb };
+            let cr2 = cr * (1.0 - 0.3 * t);
+            let y2 = yy + (1.0 - yy) * 0.18 * t;
+            let (r2, g2, b2) = rgb_of(y2, cb2, cr2);
+            img.put_pixel(x as u32, y as u32, image::Rgb([to_u8(r2), to_u8(g2), to_u8(b2)]));
+        }
+    }
+}
+
+/// Rosier, fuller-looking lips.
+fn retouch_lips(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
+    let k = (amount / 100.0).clamp(0.0, 1.0);
+    let mm = g.at(g.mouth_mid(), 0.0, -0.02);
+    let mw = {
+        let (a, b) = (g.mouth[0], g.mouth[1]);
+        ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() / g.ed
+    };
+    if mw < 0.2 {
+        return;
+    }
+    let r = (g.ed * mw * 0.7).ceil() as i64;
+    let (x0, y0) = ((mm.0 as i64 - r).max(0), (mm.1 as i64 - r).max(0));
+    let (x1, y1) = ((mm.0 as i64 + r).min(img.width() as i64), (mm.1 as i64 + r).min(img.height() as i64));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pt = (x as f32 + 0.5, y as f32 + 0.5);
+            let place = 1.0 - smoothstep(0.6, 1.0, g.ell(pt, mm, mw * 0.6, 0.3));
+            if place <= 0.0 {
+                continue;
+            }
+            let p = img.get_pixel(x as u32, y as u32);
+            let (yy, cb, cr) = ycc(p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+            // Lips are redder than skin; teeth and the dark inside are left alone.
+            let lip = smoothstep(0.045, 0.09, cr) * smoothstep(0.12, 0.25, yy);
+            let t = place * lip * k;
+            if t <= 0.0 {
+                continue;
+            }
+            let cr2 = cr * (1.0 + 0.35 * t);
+            let cb2 = cb + 0.01 * t;
+            // A touch of gloss on the brightest part.
+            let y2 = yy + smoothstep(0.45, 0.75, yy) * 0.06 * t;
+            let (r2, g2, b2) = rgb_of(y2, cb2, cr2);
+            img.put_pixel(x as u32, y as u32, image::Rgb([to_u8(r2), to_u8(g2), to_u8(b2)]));
+        }
+    }
+}
+
+/// Crisper eyes, brows, lips and hairline: sharpen the face but not its skin.
+fn sharpen_face(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
+    let k = (amount / 100.0).clamp(0.0, 1.0);
+    let Some((x0, y0, w, h)) = g.region(img.width(), img.height()) else { return };
+    let Some(tone) = skin_tone(img, g) else { return };
+    let z = skin_mask(img, g, &tone, (x0, y0, w, h), None);
+    let ch = planes_of(img, x0, y0, w, h);
+    let r = (g.ed * 0.025).round().max(1.0) as usize;
+    let f = &g.face;
+    let fc = (f.x + f.w / 2.0, f.y + f.h * 0.45);
+    for c in 0..3 {
+        let b = soft_blur(&ch[c], r);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let pt = ((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5);
+                let place = (1.0 - smoothstep(0.8, 1.3, g.ell(pt, fc, 1.2, 1.6))) * (1.0 - z.skin.d[i]);
+                if place <= 0.01 {
+                    continue;
+                }
+                let mut p = *img.get_pixel(x0 + x, y0 + y);
+                p[c] = to_u8(ch[c].d[i] + (ch[c].d[i] - b.d[i]) * 1.2 * k * place);
+                img.put_pixel(x0 + x, y0 + y, p);
+            }
+        }
+    }
+}
+
+/// Thinner cheeks and jaw: pull each side of the lower face in (local translation warp).
+fn slim_face(img: &mut RgbImage, g: &FaceGeo, left: f32, right: f32) {
+    let mm = g.mouth_mid();
+    let src = img.clone();
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    // The person's right side is the side of eyes[0] (−x along the eye line).
+    for (side, amount) in [(-1.0f32, right), (1.0f32, left)] {
+        let k = (amount / 100.0).clamp(0.0, 1.0);
+        if k <= 0.0 {
+            continue;
+        }
+        for (along, up, rad, push) in [(0.98f32, -0.05f32, 0.8f32, 0.13f32), (0.72, -0.62, 0.62, 0.10)] {
+            let c = g.at(mm, side * along, up);
+            let m = (-g.ux.0 * side * push * g.ed * k, -g.ux.1 * side * push * g.ed * k);
+            let rr = rad * g.ed;
+            let r2 = rr * rr;
+            let m2 = m.0 * m.0 + m.1 * m.1;
+            let (bx0, by0) = (((c.0 - rr) as i64).max(0), ((c.1 - rr) as i64).max(0));
+            let (bx1, by1) = (((c.0 + rr) as i64 + 1).min(w), ((c.1 + rr) as i64 + 1).min(h));
+            let cur = img.clone();
+            let _ = &src;
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    let (dx, dy) = (x as f32 + 0.5 - c.0, y as f32 + 0.5 - c.1);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= r2 {
+                        continue;
+                    }
+                    let f = ((r2 - d2) / (r2 - d2 + m2)).powi(2);
+                    let sx = x as f32 + 0.5 - f * m.0 - 0.5;
+                    let sy = y as f32 + 0.5 - f * m.1 - 0.5;
+                    img.put_pixel(x as u32, y as u32, sample(&cur, sx, sy));
+                }
+            }
+        }
+    }
+}
+
+fn sample(img: &RgbImage, x: f32, y: f32) -> image::Rgb<u8> {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let x = x.clamp(0.0, w - 1.0);
+    let y = y.clamp(0.0, h - 1.0);
+    let (x0, y0) = (x as u32, y as u32);
+    let (x1, y1) = ((x0 + 1).min(img.width() - 1), (y0 + 1).min(img.height() - 1));
+    let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+    let (a, b, c, d) = (img.get_pixel(x0, y0), img.get_pixel(x1, y0), img.get_pixel(x0, y1), img.get_pixel(x1, y1));
+    let mut o = [0u8; 3];
+    for k in 0..3 {
+        let top = a[k] as f32 * (1.0 - tx) + b[k] as f32 * tx;
+        let bot = c[k] as f32 * (1.0 - tx) + d[k] as f32 * tx;
+        o[k] = (top * (1.0 - ty) + bot * ty + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    image::Rgb(o)
+}
+
+/// Vibrance and greener greens, per pixel.
+fn colour_pass(img: &mut RgbImage, s: &Settings) {
+    let sat = (s.saturation / 100.0).clamp(-1.0, 1.0);
+    let gr = (s.greens / 100.0).clamp(-1.0, 1.0);
+    if sat == 0.0 && gr == 0.0 {
+        return;
+    }
+    for p in img.pixels_mut() {
+        let (r, g, b) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+        let (yy, mut cb, mut cr) = ycc(r, g, b);
+        let chroma = (cb * cb + cr * cr).sqrt();
+        // Skin (orange-ish: cr > 0, cb < 0, cr ≈ −cb) is protected from vibrance.
+        let skin = if cr > 0.0 && cb < 0.0 { smoothstep(0.5, 0.1, ((cr + cb) / (cr - cb)).abs()) } else { 0.0 };
+        if sat != 0.0 {
+            let f = 1.0 + sat * (1.0 - smoothstep(0.05, 0.25, chroma)) * (1.0 - 0.7 * skin) * if sat > 0.0 { 0.9 } else { 1.0 };
+            cb *= f;
+            cr *= f;
+        }
+        let (mut r2, mut g2, mut b2) = rgb_of(yy, cb, cr);
+        if gr != 0.0 {
+            // Foliage: green above red and blue (yellow-green too).
+            let w = smoothstep(0.0, 0.08, g - r.max(b) + 0.03);
+            let k = gr * w;
+            // Yellow-green to fresh green, deeper.
+            r2 -= 0.10 * k * g2.max(0.2);
+            g2 -= 0.01 * k;
+            b2 -= 0.04 * k * g2.max(0.2);
+        }
+        p.0 = [to_u8(r2), to_u8(g2), to_u8(b2)];
+    }
+}
+
+// ------------------------------------------------------------------ background
+
+/// Bring a low-resolution person mask (0–1) up to the picture's size, following its edges (hair).
+pub fn refine_mask(img: &RgbImage, low: &Plane) -> Plane {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let up = low.resize(w, h);
+    let guide = gray_of(img);
+    let r = ((w.max(h) as f32) / 300.0).round().clamp(2.0, 24.0) as usize;
+    let mut a = guided(&guide, &up, r, 1e-3);
+    for v in a.d.iter_mut() {
+        *v = smoothstep(0.08, 0.92, *v);
+    }
+    a
+}
+
+fn apply_background(img: &mut RgbImage, alpha: &Plane, s: &Settings) -> Option<GrayImage> {
+    let (w, h) = (img.width(), img.height());
+    match s.background {
+        Background::Keep => None,
+        Background::Transparent => Some(GrayImage::from_fn(w, h, |x, y| image::Luma([to_u8(alpha.d[(y * w + x) as usize])]))),
+        Background::Color => {
+            let c = s.bg_rgb();
+            for (i, p) in img.pixels_mut().enumerate() {
+                let a = alpha.d[i];
+                for k in 0..3 {
+                    p[k] = to_u8(p[k] as f32 / 255.0 * a + c[k] * (1.0 - a));
+                }
+            }
+            None
+        }
+        Background::Blur => {
+            let k = (s.bg_blur / 100.0).clamp(0.0, 1.0);
+            let r = ((w.max(h) as f32) * (0.003 + 0.022 * k)).round().max(1.0) as usize;
+            // Blur only the background so the person does not bleed into it as a halo.
+            let bgw = Plane { w: w as usize, h: h as usize, d: alpha.d.iter().map(|a| (1.0 - a).powi(2)).collect() };
+            let wb = soft_blur(&bgw, r);
+            let ch = planes_of(img, 0, 0, w, h);
+            let mut blurred = vec![];
+            for p in ch.iter() {
+                blurred.push(soft_blur(&p.map2(&bgw, |v, m| v * m), r));
+            }
+            for (i, p) in img.pixels_mut().enumerate() {
+                let a = alpha.d[i];
+                let wt = wb.d[i];
+                for c in 0..3 {
+                    let b = if wt > 1e-3 { blurred[c].d[i] / wt } else { ch[c].d[i] };
+                    p[c] = to_u8(ch[c].d[i] * a + b * (1.0 - a));
+                }
+            }
+            None
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the whole edit
+
+/// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
+/// (only needed for a background change).
+pub fn render(img: &RgbImage, faces: &[RawFace], person: Option<&Plane>, s: &Settings) -> Rendered {
+    let mut out = img.clone();
+    if !s.tone_is_identity() {
+        let lut = tone_luts(img, s);
+        for p in out.pixels_mut() {
+            for c in 0..3 {
+                p[c] = lut[c][p[c] as usize];
+            }
+        }
+    }
+    colour_pass(&mut out, s);
+    if s.needs_faces() {
+        for f in faces {
+            let Some(g) = FaceGeo::new(f) else { continue };
+            if s.skin_work() {
+                retouch_skin(&mut out, &g, s, person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize));
+            }
+            if g.ed > 14.0 {
+                if s.lips > 0.0 {
+                    retouch_lips(&mut out, &g, s.lips);
+                }
+                if s.eyes > 0.0 {
+                    retouch_eyes(&mut out, &g, s.eyes);
+                }
+                if s.teeth > 0.0 {
+                    retouch_teeth(&mut out, &g, s.teeth);
+                }
+                if s.sharpen > 0.0 {
+                    sharpen_face(&mut out, &g, s.sharpen);
+                }
+            }
+            if s.slim_left > 0.0 || s.slim_right > 0.0 {
+                slim_face(&mut out, &g, s.slim_left, s.slim_right);
+            }
+        }
+    }
+    let alpha = match person {
+        Some(a) if s.needs_mask() && a.w == out.width() as usize && a.h == out.height() as usize => apply_background(&mut out, a, s),
+        _ => None,
+    };
+    Rendered { rgb: out, alpha }
+}
+
+// ------------------------------------------------------------------ person segmentation
+
+/// File name of the segmentation model inside the models folder.
+pub const SEG_MODEL: &str = "u2net_human_seg.onnx";
+/// Where it is downloaded from on first use (rembg release, Apache-2.0), and its checksum.
+pub const SEG_URL: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net_human_seg.onnx";
+pub const SEG_SHA256: &str = "01eb6a29a5c4d8edb30b56adad9bb3a2a0535338e480724a213e0acfd2d1c73c";
+pub const SEG_BYTES: u64 = 175_997_641;
+const SEG_SIDE: usize = 320;
+
+#[cfg(feature = "faces")]
+pub struct Segmenter {
+    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+}
+
+#[cfg(feature = "faces")]
+impl Segmenter {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        use tract_onnx::prelude::*;
+        let s = SEG_SIDE;
+        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, 3, s, s]).into())?.into_optimized()?.into_runnable()?;
+        Ok(Self { model })
+    }
+
+    /// Person mask, 0–1, at 320 × 320 (stretched like the picture was).
+    pub fn person(&self, img: &RgbImage) -> anyhow::Result<Plane> {
+        use tract_onnx::prelude::*;
+        let s = SEG_SIDE;
+        let small = crate::metrics::resize(img, s as u32, s as u32);
+        let max = small.pixels().flat_map(|p| p.0).max().unwrap_or(255).max(1) as f32;
+        const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+        const SD: [f32; 3] = [0.229, 0.224, 0.225];
+        let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, 3, s, s), |(_, c, y, x)| (small.get_pixel(x as u32, y as u32)[c] as f32 / max - MEAN[c]) / SD[c]).into();
+        let out = self.model.run(tvec!(input.into()))?;
+        let v: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
+        anyhow::ensure!(v.len() == s * s, "kết quả tách nền sai kích thước");
+        let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+        let span = (hi - lo).max(1e-6);
+        Ok(Plane { w: s, h: s, d: v.iter().map(|x| (x - lo) / span).collect() })
+    }
+}
+
+/// Download the segmentation model into `dir` (once), checking its size and checksum.
+pub fn fetch_seg_model(dir: &std::path::Path, progress: &dyn Fn(u64, u64)) -> anyhow::Result<std::path::PathBuf> {
+    use std::io::{Read, Write};
+    let dst = dir.join(SEG_MODEL);
+    if std::fs::metadata(&dst).map(|m| m.len() == SEG_BYTES).unwrap_or(false) {
+        return Ok(dst);
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{SEG_MODEL}.part"));
+    let resp = ureq::get(SEG_URL).call().map_err(|e| anyhow::anyhow!("không tải được mô hình tách nền (cần mạng Internet lần đầu): {e}"))?;
+    let mut rd = resp.into_reader();
+    let mut f = std::fs::File::create(&tmp)?;
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got = 0u64;
+    let mut sha = Sha256::new();
+    loop {
+        let n = rd.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        f.write_all(&buf[..n])?;
+        sha.update(&buf[..n]);
+        got += n as u64;
+        progress(got, SEG_BYTES);
+    }
+    f.sync_all()?;
+    drop(f);
+    let sum = sha.hex();
+    if got != SEG_BYTES || sum != SEG_SHA256 {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("mô hình tách nền tải về bị lỗi ({got} byte), thử lại sau");
+    }
+    std::fs::rename(&tmp, &dst)?;
+    Ok(dst)
+}
+
+/// A small SHA-256 (no extra crate for one checksum).
+struct Sha256 {
+    h: [u32; 8],
+    buf: Vec<u8>,
+    len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Sha256 { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], buf: vec![], len: 0 }
+    }
+
+    fn block(&mut self, b: &[u8]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = self.h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for i in 0..8 {
+            self.h[i] = self.h[i].wrapping_add(v[i]);
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.len += data.len() as u64;
+        self.buf.extend_from_slice(data);
+        let full = self.buf.len() / 64 * 64;
+        let rest = self.buf.split_off(full);
+        let blocks = std::mem::replace(&mut self.buf, rest);
+        for c in blocks.chunks(64) {
+            self.block(c);
+        }
+    }
+
+    fn hex(mut self) -> String {
+        let bits = self.len * 8;
+        let mut pad = vec![0x80u8];
+        while (self.buf.len() + pad.len()) % 64 != 56 {
+            pad.push(0);
+        }
+        pad.extend_from_slice(&bits.to_be_bytes());
+        let mut tail = std::mem::take(&mut self.buf);
+        tail.extend(pad);
+        for c in tail.chunks(64) {
+            self.block(c);
+        }
+        self.h.iter().map(|x| format!("{x:08x}")).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_known() {
+        let mut s = Sha256::new();
+        s.update(b"abc");
+        assert_eq!(s.hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let mut s = Sha256::new();
+        for _ in 0..1000 {
+            s.update(&[b'a'; 1000]);
+        }
+        assert_eq!(s.hex(), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+
+    #[test]
+    fn box_blur_flat_stays_flat() {
+        let p = Plane::new(17, 9, 0.4);
+        let b = soft_blur(&p, 5);
+        assert!(b.d.iter().all(|v| (v - 0.4).abs() < 1e-5));
+    }
+
+    #[test]
+    fn guided_keeps_edges() {
+        let mut p = Plane::new(40, 10, 0.0);
+        for y in 0..10 {
+            for x in 20..40 {
+                p.d[y * 40 + x] = 1.0;
+            }
+        }
+        let q = guided(&p, &p, 4, 1e-4);
+        assert!(q.at(10, 5) < 0.02 && q.at(30, 5) > 0.98);
+    }
+
+    #[test]
+    fn identity_settings_change_nothing() {
+        let img = RgbImage::from_fn(30, 20, |x, y| image::Rgb([(x * 8) as u8, (y * 12) as u8, 90]));
+        let r = render(&img, &[], None, &Settings::default());
+        assert_eq!(r.rgb, img);
+        assert!(r.alpha.is_none());
+    }
+
+    #[test]
+    fn colour_background_uses_mask() {
+        let img = RgbImage::from_pixel(10, 10, image::Rgb([10, 200, 10]));
+        let mut a = Plane::new(10, 10, 0.0);
+        a.d[0] = 1.0;
+        let s = Settings { background: Background::Color, bg_color: "#ff0000".into(), ..Default::default() };
+        let r = render(&img, &[], Some(&a), &s);
+        assert_eq!(r.rgb.get_pixel(0, 0).0, [10, 200, 10]);
+        assert_eq!(r.rgb.get_pixel(5, 5).0, [255, 0, 0]);
+    }
+
+    #[test]
+    fn tone_luts_are_monotonic() {
+        let img = RgbImage::from_fn(64, 64, |x, y| image::Rgb([(x * 3) as u8, (y * 3) as u8, 60]));
+        let s = Settings { auto_tone: true, exposure: 30.0, contrast: 40.0, warmth: 20.0, ..Default::default() };
+        let l = tone_luts(&img, &s);
+        for c in 0..3 {
+            assert!(l[c].windows(2).all(|w| w[1] >= w[0]));
+        }
+    }
+}
