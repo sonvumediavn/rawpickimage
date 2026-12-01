@@ -160,7 +160,8 @@ async function rtLearnLook() {
     rt.info.looks = r.looks;
     rtUseLook(r.name);
     const sk = r.skipped.length ? ` Bỏ qua ${r.skipped.length} ảnh: ${esc(r.skipped.slice(0, 3).join("; "))}${r.skipped.length > 3 ? "…" : ""}` : "";
-    toast(`Đã học màu «${esc(r.name)}» từ ${r.pairs} cặp ảnh.${sk}`, 14000);
+    const skin = r.skin ? " Màu da được học riêng, không bị ám theo màu nền." : "";
+    toast(`Đã học màu «${esc(r.name)}» từ ${r.pairs} cặp ảnh.${skin}${sk}`, 14000);
   } catch (e) {
     busy(false);
     toast("Không học được màu: " + esc(e), 12000);

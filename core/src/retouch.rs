@@ -118,6 +118,9 @@ pub struct Settings {
     /// The look's table, filled in by the app from `look` (never saved).
     #[serde(skip)]
     pub lut: Option<std::sync::Arc<crate::lut::Lut>>,
+    /// Its table for skin, when it was learned apart.
+    #[serde(skip)]
+    pub lut_skin: Option<std::sync::Arc<crate::lut::Lut>>,
 }
 
 impl Default for Settings {
@@ -173,6 +176,7 @@ impl Default for Settings {
             look: String::new(),
             look_amount: 100.0,
             lut: None,
+            lut_skin: None,
         }
     }
 }
@@ -560,6 +564,42 @@ impl Parse {
         }
         Some(o)
     }
+}
+
+/// How much each pixel is skin (face or body), from the face parses; 0 where none reaches.
+pub struct SkinCover<'a> {
+    parts: Vec<(&'a Parse, [f32; 4])>,
+}
+
+impl<'a> SkinCover<'a> {
+    pub fn new(parses: impl Iterator<Item = &'a Parse>) -> Option<Self> {
+        let parts: Vec<_> = parses.map(|p| (p, [p.x0, p.y0, p.x0 + p.k * P_SIDE as f32, p.y0 + p.k * P_SIDE as f32])).collect();
+        (!parts.is_empty()).then_some(SkinCover { parts })
+    }
+
+    pub fn at(&self, x: u32, y: u32) -> f32 {
+        let pt = (x as f32 + 0.5, y as f32 + 0.5);
+        let mut best = 0f32;
+        for (p, b) in &self.parts {
+            if pt.0 < b[0] || pt.1 < b[1] || pt.0 >= b[2] || pt.1 >= b[3] {
+                continue;
+            }
+            if let Some(c) = p.at(pt) {
+                best = best.max((c[P_FACE] + c[P_BODY]).min(1.0));
+            }
+        }
+        best
+    }
+}
+
+/// Skin over a whole picture (255 = skin), from the parser run on its biggest faces.
+#[cfg(feature = "faces")]
+pub fn skin_map(img: &RgbImage, faces: &[RawFace], parser: &FaceParser) -> Option<GrayImage> {
+    let mut big: Vec<&RawFace> = faces.iter().collect();
+    big.sort_by(|a, b| b.w.partial_cmp(&a.w).unwrap_or(std::cmp::Ordering::Equal));
+    let parses: Vec<Parse> = big.iter().take(6).filter_map(|f| parser.parse(img, f)).collect();
+    let cover = SkinCover::new(parses.iter())?;
+    Some(GrayImage::from_fn(img.width(), img.height(), |x, y| image::Luma([(cover.at(x, y) * 255.0).round() as u8])))
 }
 
 /// MI-GAN (Picsart AI Research, MIT licence), the 512 Places2 model converted to ONNX: fills
@@ -2169,9 +2209,15 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
             }
         }
     }
-    // A learned look stands for the other app's whole colour work: it goes first.
+    // A learned look stands for the other app's whole colour work: it goes first. Skin takes
+    // its own table where the face parser sees skin.
     if let Some(l) = &s.lut {
-        l.apply(&mut out, s.look_amount / 100.0);
+        let amount = s.look_amount / 100.0;
+        let cover = s.lut_skin.as_ref().and_then(|_| SkinCover::new(geos.iter().filter_map(|g| g.parse.as_deref())));
+        match (&s.lut_skin, cover) {
+            (Some(k), Some(c)) => l.apply_mixed(&mut out, amount, k, |x, y| c.at(x, y)),
+            _ => l.apply(&mut out, amount),
+        }
     }
     if !s.tone_is_identity() {
         let lut = tone_luts(img, s);

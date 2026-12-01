@@ -22,7 +22,8 @@ struct State {
     mesh: Mutex<Option<Arc<rawpick_core::mesh::MeshModel>>>,
     parser: Mutex<Option<Arc<retouch::FaceParser>>>,
     inpaint: Mutex<Option<Arc<retouch::MiGan>>>,
-    looks: Mutex<std::collections::HashMap<String, Arc<rawpick_core::lut::Lut>>>,
+    /// Learned looks read so far: the table, and the one for skin when it was learned apart.
+    looks: Mutex<std::collections::HashMap<String, LookTables>>,
     /// Newest preview asked for: older ones still running give up.
     ticket: AtomicU32,
 }
@@ -185,9 +186,14 @@ fn write_atomic(out: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+type LookTables = (Arc<rawpick_core::lut::Lut>, Option<Arc<rawpick_core::lut::Lut>>);
+
 fn looks_dir(app: &App) -> PathBuf {
     app.data_dir.join(LOOKS_DIR)
 }
+
+/// A look's skin table sits next to it as "<name>.skin.cube".
+const SKIN_SUFFIX: &str = ".skin";
 
 /// Names of the learned / imported looks, A→Z.
 pub fn op_looks(app: &App) -> Vec<String> {
@@ -196,7 +202,10 @@ pub fn op_looks(app: &App) -> Vec<String> {
             rd.flatten()
                 .filter_map(|e| {
                     let p = e.path();
-                    (p.extension().map(|x| x.eq_ignore_ascii_case("cube")).unwrap_or(false)).then(|| p.file_stem().map(|s| s.to_string_lossy().to_string())).flatten()
+                    (p.extension().map(|x| x.eq_ignore_ascii_case("cube")).unwrap_or(false))
+                        .then(|| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+                        .flatten()
+                        .filter(|n| !n.to_lowercase().ends_with(SKIN_SUFFIX))
                 })
                 .collect()
         })
@@ -205,21 +214,23 @@ pub fn op_looks(app: &App) -> Vec<String> {
     v
 }
 
-/// The table of a look, read once.
-fn look_lut(app: &App, name: &str) -> Option<Arc<rawpick_core::lut::Lut>> {
+/// The tables of a look, read once.
+fn look_lut(app: &App, name: &str) -> Option<LookTables> {
     let mut m = st().looks.lock().unwrap();
     if let Some(l) = m.get(name) {
         return Some(l.clone());
     }
-    let text = std::fs::read_to_string(looks_dir(app).join(format!("{name}.cube"))).ok()?;
-    let l = Arc::new(rawpick_core::lut::Lut::from_cube(&text).ok()?);
+    let read = |file: String| std::fs::read_to_string(looks_dir(app).join(file)).ok().and_then(|t| rawpick_core::lut::Lut::from_cube(&t).ok()).map(Arc::new);
+    let l = (read(format!("{name}.cube"))?, read(format!("{name}{SKIN_SUFFIX}.cube")));
     m.insert(name.to_string(), l.clone());
     Some(l)
 }
 
 /// The look named in the settings, ready to render.
 fn with_look(app: &App, mut s: Settings) -> Settings {
-    s.lut = if s.look.is_empty() { None } else { look_lut(app, &s.look) };
+    let l = if s.look.is_empty() { None } else { look_lut(app, &s.look) };
+    s.lut = l.as_ref().map(|l| l.0.clone());
+    s.lut_skin = l.and_then(|l| l.1);
     s
 }
 
@@ -227,16 +238,28 @@ fn with_look(app: &App, mut s: Settings) -> Settings {
 fn look_name(name: &str) -> Result<String, String> {
     let n: String = name.chars().map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).collect();
     let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
-    let n: String = n.chars().take(60).collect();
+    let mut n: String = n.chars().take(60).collect();
+    // "x.skin" would read as the skin table of a look "x".
+    while n.to_lowercase().ends_with(SKIN_SUFFIX) {
+        n.truncate(n.len() - SKIN_SUFFIX.len());
+    }
+    let n = n.trim().to_string();
     if n.is_empty() || n.starts_with('.') {
         return Err("Tên màu không hợp lệ".into());
     }
     Ok(n)
 }
 
-fn save_look(app: &App, name: &str, lut: &rawpick_core::lut::Lut) -> Result<(), String> {
+fn save_look(app: &App, name: &str, look: &rawpick_core::lut::Look) -> Result<(), String> {
     let dir = looks_dir(app);
-    write_atomic(&dir.join(format!("{name}.cube")), lut.to_cube(name).as_bytes())?;
+    write_atomic(&dir.join(format!("{name}.cube")), look.rest.to_cube(name).as_bytes())?;
+    let skin = dir.join(format!("{name}{SKIN_SUFFIX}.cube"));
+    match &look.skin {
+        Some(k) => write_atomic(&skin, k.to_cube(&format!("{name} (da)")).as_bytes())?,
+        None => {
+            let _ = std::fs::remove_file(&skin);
+        }
+    }
     st().looks.lock().unwrap().remove(name);
     Ok(())
 }
@@ -248,6 +271,8 @@ pub struct LearnReport {
     /// Files that could not be used, with why.
     skipped: Vec<String>,
     looks: Vec<String>,
+    /// Skin got its own table (faces were found in the pairs).
+    skin: bool,
 }
 
 /// The original for an edited file: the same name, or a name the edited one starts with
@@ -299,7 +324,9 @@ pub fn op_learn_look(app: &Arc<App>, orig_dir: &str, edited_dir: &str, name: &st
         let load = |p: &Path| preview::load(p, 1024).map(|pv| pv.rgb).map_err(|e| format!("{e:#}"));
         match (load(o), load(e)) {
             (Ok(a), Ok(b)) => {
-                if let Err(why) = fit.add(&a, &b) {
+                // Where the original shows skin: skin gets its own table.
+                let skin = parser(app).and_then(|pr| retouch::skin_map(&a, &faces_of(app, &a), &pr));
+                if let Err(why) = fit.add(&a, &b, skin.as_ref()) {
                     skipped.push(format!("{fname}: {why}"));
                 }
             }
@@ -310,8 +337,9 @@ pub fn op_learn_look(app: &Arc<App>, orig_dir: &str, edited_dir: &str, name: &st
     if fit.pairs == 0 {
         return Err(format!("Không có cặp ảnh nào dùng được. {}", skipped.first().cloned().unwrap_or_default()));
     }
-    save_look(app, &name, &fit.finish())?;
-    Ok(LearnReport { name, pairs: fit.pairs, skipped, looks: op_looks(app) })
+    let look = fit.finish();
+    save_look(app, &name, &look)?;
+    Ok(LearnReport { name, pairs: fit.pairs, skipped, looks: op_looks(app), skin: look.skin.is_some() })
 }
 
 /// Bring in a .cube look made elsewhere (Lightroom, Photoshop, Resolve…).
@@ -320,13 +348,14 @@ pub fn op_import_look(app: &App, path: &str) -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string(p).map_err(|e| format!("Không đọc được file: {e}"))?;
     let lut = rawpick_core::lut::Lut::from_cube(&text).map_err(|e| format!("{e:#}"))?;
     let name = look_name(&p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())?;
-    save_look(app, &name, &lut)?;
+    save_look(app, &name, &rawpick_core::lut::Look { rest: lut, skin: None })?;
     Ok(op_looks(app))
 }
 
 pub fn op_delete_look(app: &App, name: &str) -> Result<Vec<String>, String> {
     let name = look_name(name)?;
     let _ = std::fs::remove_file(looks_dir(app).join(format!("{name}.cube")));
+    let _ = std::fs::remove_file(looks_dir(app).join(format!("{name}{SKIN_SUFFIX}.cube")));
     st().looks.lock().unwrap().remove(&name);
     Ok(op_looks(app))
 }

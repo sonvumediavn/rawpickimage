@@ -6,14 +6,22 @@
 //! colour became that colour", and the offsets are averaged into the grid (trilinear splat).
 //! Grid points no photo reached are filled smoothly from their neighbours, so the look also
 //! works on colours the sample photos did not have.
+//!
+//! Apps like MagiMir treat skin and background apart (skin brighter and pinker, a yellow-green
+//! background greener), and a tan skin shadow and an olive background can be the very same
+//! colour. So skin (from the face parser) gets its own table, used where the parser sees skin.
 
-use image::RgbImage;
+use image::{GrayImage, RgbImage};
 use rayon::prelude::*;
 
 /// Grid size of learned looks (33 is what Lightroom and Resolve write).
 pub const N: usize = 33;
 /// Pairs are compared at this long side: enough colours, little effect of small shifts.
 const FIT_LONG: u32 = 640;
+/// Side the two photos are compared at to tell they are the same picture.
+const CHECK_LONG: u32 = 64;
+/// A pixel this far (0–1 RGB) from what its colour does in the rest of the photo counts half.
+const AGREE: f32 = 0.05;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lut {
@@ -87,6 +95,33 @@ impl Lut {
         });
     }
 
+    /// Apply this look, and `skin` where `weight(x, y)` (0–1) says the pixel is skin.
+    pub fn apply_mixed<F: Fn(u32, u32) -> f32 + Sync>(&self, img: &mut RgbImage, amount: f32, skin: &Lut, weight: F) {
+        let a = amount.clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        let w = img.width() as usize * 3;
+        img.as_mut().par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, p) in row.chunks_exact_mut(3).enumerate() {
+                let c = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
+                let s = weight(x as u32, y as u32).clamp(0.0, 1.0);
+                let o = if s <= 0.0 {
+                    self.at(c)
+                } else if s >= 1.0 {
+                    skin.at(c)
+                } else {
+                    let (r, k) = (self.at(c), skin.at(c));
+                    [r[0] + (k[0] - r[0]) * s, r[1] + (k[1] - r[1]) * s, r[2] + (k[2] - r[2]) * s]
+                };
+                for ch in 0..3 {
+                    let v = c[ch] + (o[ch] - c[ch]) * a;
+                    p[ch] = (v * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        });
+    }
+
     /// As a .cube file.
     pub fn to_cube(&self, title: &str) -> String {
         let mut s = format!("TITLE \"{}\"\n# SonVu Raw Pick\nLUT_3D_SIZE {}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'"), self.n);
@@ -143,102 +178,82 @@ impl Lut {
     }
 }
 
-/// Learns a look from pairs of photos.
-pub struct Fitter {
-    n: usize,
-    /// Weight and weighted sum of (edited − original) per grid point.
+/// A learned look: one table for skin, one for everything else.
+pub struct Look {
+    pub rest: Lut,
+    /// None when the sample photos showed too little skin (or no faces) to learn it apart.
+    pub skin: Option<Lut>,
+}
+
+/// Weight and weighted sum of (edited − original) per grid point.
+#[derive(Clone)]
+struct Acc {
     w: Vec<f32>,
     off: Vec<[f32; 3]>,
-    pub pairs: usize,
 }
 
-impl Default for Fitter {
-    fn default() -> Self {
-        Self::new(N)
-    }
-}
-
-impl Fitter {
-    pub fn new(n: usize) -> Self {
-        Fitter { n, w: vec![0.0; n * n * n], off: vec![[0.0; 3]; n * n * n], pairs: 0 }
+impl Acc {
+    fn new(n: usize) -> Self {
+        Acc { w: vec![0.0; n * n * n], off: vec![[0.0; 3]; n * n * n] }
     }
 
-    /// Add one pair (any sizes, same framing). Errs when the edited photo is cropped or turned.
-    pub fn add(&mut self, src: &RgbImage, dst: &RgbImage) -> Result<(), String> {
-        let ra = src.width() as f32 / src.height().max(1) as f32;
-        let rb = dst.width() as f32 / dst.height().max(1) as f32;
-        if (ra / rb - 1.0).abs() > 0.015 {
-            return Err(format!("khác khung hình ({}×{} so với {}×{}), có thể đã cắt hoặc xoay", src.width(), src.height(), dst.width(), dst.height()));
-        }
-        let s = FIT_LONG as f32 / src.width().max(src.height()) as f32;
-        let (w, h) = (((src.width() as f32 * s).round() as u32).max(8), ((src.height() as f32 * s).round() as u32).max(8));
-        let a = crate::metrics::resize(src, w, h);
-        let b = crate::metrics::resize(dst, w, h);
-        // The two must be the same picture: their brightness patterns line up.
-        let corr = luma_corr(&a, &b);
-        if corr < 0.75 {
-            return Err(format!("hai ảnh không khớp nhau (độ giống {:.2})", corr));
-        }
-        let (w, h) = (w as usize, h as usize);
-        let luma = |img: &RgbImage, x: usize, y: usize| {
-            let p = img.get_pixel(x as u32, y as u32);
-            (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0
-        };
-        let n = self.n;
+    fn total(&self) -> f32 {
+        self.w.iter().sum()
+    }
+
+    /// Trilinear splat of every sample, each counted `wt(i, sample)`.
+    fn splat(&mut self, n: usize, pts: &[Sample], wt: impl Fn(usize, &Sample) -> f32) {
         let k = (n - 1) as f32;
-        for y in 1..h - 1 {
-            for x in 1..w - 1 {
-                // Edges move a little when the other app reshapes or retouches: trust flat areas.
-                let gx = luma(&a, x + 1, y) - luma(&a, x - 1, y);
-                let gy = luma(&a, x, y + 1) - luma(&a, x, y - 1);
-                let g2 = gx * gx + gy * gy;
-                let mut wt = 1.0 / (1.0 + g2 / 0.004);
-                let p = a.get_pixel(x as u32, y as u32);
-                let q = b.get_pixel(x as u32, y as u32);
-                // Clipped colours say little about the mapping.
-                if p.0.iter().chain(q.0.iter()).any(|v| *v >= 254 || *v <= 1) {
-                    wt *= 0.2;
-                }
-                let c = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
-                let d = [q[0] as f32 / 255.0 - c[0], q[1] as f32 / 255.0 - c[1], q[2] as f32 / 255.0 - c[2]];
-                let mut i0 = [0usize; 3];
-                let mut f = [0f32; 3];
-                for ax in 0..3 {
-                    let v = c[ax] * k;
-                    let i = (v.floor() as usize).min(n - 2);
-                    i0[ax] = i;
-                    f[ax] = v - i as f32;
-                }
-                for (dr, wr) in [(0usize, 1.0 - f[0]), (1, f[0])] {
-                    for (dg, wg) in [(0usize, 1.0 - f[1]), (1, f[1])] {
-                        for (db, wb) in [(0usize, 1.0 - f[2]), (1, f[2])] {
-                            let ww = wr * wg * wb * wt;
-                            if ww <= 0.0 {
-                                continue;
-                            }
-                            let i = ((i0[2] + db) * n + i0[1] + dg) * n + i0[0] + dr;
-                            self.w[i] += ww;
-                            for ch in 0..3 {
-                                self.off[i][ch] += ww * d[ch];
-                            }
+        for (j, p) in pts.iter().enumerate() {
+            let wt = wt(j, p);
+            if wt <= 0.0 {
+                continue;
+            }
+            let c = p.c;
+            let d = [p.q[0] - c[0], p.q[1] - c[1], p.q[2] - c[2]];
+            let mut i0 = [0usize; 3];
+            let mut f = [0f32; 3];
+            for ax in 0..3 {
+                let v = c[ax] * k;
+                let i = (v.floor() as usize).min(n - 2);
+                i0[ax] = i;
+                f[ax] = v - i as f32;
+            }
+            for (dr, wr) in [(0usize, 1.0 - f[0]), (1, f[0])] {
+                for (dg, wg) in [(0usize, 1.0 - f[1]), (1, f[1])] {
+                    for (db, wb) in [(0usize, 1.0 - f[2]), (1, f[2])] {
+                        let ww = wr * wg * wb * wt;
+                        if ww <= 0.0 {
+                            continue;
+                        }
+                        let i = ((i0[2] + db) * n + i0[1] + dg) * n + i0[0] + dr;
+                        self.w[i] += ww;
+                        for ch in 0..3 {
+                            self.off[i][ch] += ww * d[ch];
                         }
                     }
                 }
             }
         }
-        self.pairs += 1;
-        Ok(())
     }
 
-    /// The learned look: data where the photos had colours, smooth fill elsewhere.
-    pub fn finish(&self) -> Lut {
-        let n = self.n;
-        let total: f32 = self.w.iter().sum();
+    /// The table: data where the photos had colours, smooth fill elsewhere. With a `prior`,
+    /// colours far from any data drift to what the prior does instead of to "no change".
+    fn solve(&self, n: usize, prior: Option<&Lut>) -> Lut {
+        let total = self.total();
         let used = self.w.iter().filter(|v| **v > 0.0).count().max(1);
-        // How strongly neighbours pull: a grid point with average data keeps ~90 % of its own.
-        let lambda = 0.02 * total / used as f32;
+        // How strongly neighbours pull: a grid point with average data keeps ~75 % of its own,
+        // smooth enough that noise and small mismatches in the pairs do not make blotches.
+        let lambda = 0.06 * total / used as f32;
+        // Weak: near the data its own neighbours lead, far from it (several grid steps) the prior.
+        let mu = if prior.is_some() { 0.1 * lambda } else { 0.0 };
+        let ident = Lut::identity(n);
+        let pri: Vec<[f32; 3]> = match prior {
+            Some(p) => p.d.iter().zip(&ident.d).map(|(a, b)| [a[0] - b[0], a[1] - b[1], a[2] - b[2]]).collect(),
+            None => vec![[0.0; 3]; n * n * n],
+        };
         let data: Vec<[f32; 3]> = self.w.iter().zip(&self.off).map(|(w, o)| if *w > 0.0 { [o[0] / w, o[1] / w, o[2] / w] } else { [0.0; 3] }).collect();
-        let mut cur = data.clone();
+        let mut cur = if prior.is_some() { pri.clone() } else { data.clone() };
         let idx = |r: usize, g: usize, b: usize| (b * n + g) * n + r;
         for _ in 0..300 {
             let next: Vec<[f32; 3]> = (0..n * n * n)
@@ -260,17 +275,17 @@ impl Fitter {
                     if b > 0 { add(idx(r, g, b - 1)); }
                     if b + 1 < n { add(idx(r, g, b + 1)); }
                     let c = self.w[i];
-                    let den = c + lambda * m;
+                    let den = c + lambda * m + mu;
                     let mut o = [0f32; 3];
                     for ch in 0..3 {
-                        o[ch] = (c * data[i][ch] + lambda * s[ch]) / den.max(1e-12);
+                        o[ch] = (c * data[i][ch] + lambda * s[ch] + mu * pri[i][ch]) / den.max(1e-12);
                     }
                     o
                 })
                 .collect();
             cur = next;
         }
-        let mut lut = Lut::identity(n);
+        let mut lut = ident;
         for (v, o) in lut.d.iter_mut().zip(&cur) {
             for ch in 0..3 {
                 v[ch] = (v[ch] + o[ch]).clamp(0.0, 1.0);
@@ -278,6 +293,237 @@ impl Fitter {
         }
         lut
     }
+}
+
+/// Learns a look from pairs of photos.
+pub struct Fitter {
+    n: usize,
+    rest: Acc,
+    skin: Acc,
+    pub pairs: usize,
+}
+
+impl Default for Fitter {
+    fn default() -> Self {
+        Self::new(N)
+    }
+}
+
+impl Fitter {
+    pub fn new(n: usize) -> Self {
+        Fitter { n, rest: Acc::new(n), skin: Acc::new(n), pairs: 0 }
+    }
+
+    /// Add one pair (any sizes, same framing). `skin` (any size, same framing as `src`) is 255
+    /// where the original shows skin. Errs when the edited photo is cropped or turned.
+    pub fn add(&mut self, src: &RgbImage, dst: &RgbImage, skin: Option<&GrayImage>) -> Result<(), String> {
+        let ra = src.width() as f32 / src.height().max(1) as f32;
+        let rb = dst.width() as f32 / dst.height().max(1) as f32;
+        if (ra / rb - 1.0).abs() > 0.015 {
+            return Err(format!("khác khung hình ({}×{} so với {}×{}), có thể đã cắt hoặc xoay", src.width(), src.height(), dst.width(), dst.height()));
+        }
+        let small = |img: &RgbImage, long: u32| {
+            let s = long as f32 / img.width().max(img.height()) as f32;
+            crate::metrics::resize(img, ((img.width() as f32 * s).round() as u32).max(8), ((img.height() as f32 * s).round() as u32).max(8))
+        };
+        // The two must be the same picture: their brightness patterns line up. Compared small,
+        // so that a slimmer face or a moved arm in the edited one does not count against it.
+        let corr = luma_corr(&small(src, CHECK_LONG), &small(dst, CHECK_LONG));
+        if corr < 0.75 {
+            return Err(format!("hai ảnh không khớp nhau (độ giống {:.2})", corr));
+        }
+        let a = small(src, FIT_LONG);
+        let b = crate::metrics::resize(dst, a.width(), a.height());
+        let sk = skin.map(|m| image::imageops::resize(m, a.width(), a.height(), image::imageops::FilterType::Triangle));
+        let pts = samples(&a, &b, sk.as_ref());
+        let has_skin = pts.iter().filter(|p| p.s > 0.5).count() > 200;
+        // Some pixels do not follow the look: retouched skin, a slimmer face or arm (skin in
+        // one is background in the other), text or logos laid on top. Fit this pair alone
+        // coarsely, then count each pixel by how well it agrees, a few times over: the fit
+        // settles on what most pixels of a colour do, not on their average.
+        let mut wts: Vec<f32> = pts.iter().map(|p| p.w).collect();
+        for _ in 0..4 {
+            let mut r = Acc::new(17);
+            r.splat(17, &pts, |i, p| wts[i] * (1.0 - p.s));
+            let rough = r.solve(17, None);
+            let rough_skin = has_skin.then(|| {
+                let mut k = Acc::new(17);
+                k.splat(17, &pts, |i, p| wts[i] * p.s);
+                // Judged by its own data only: a colour few skin pixels had (brows, lashes) is
+                // not taken for the background's.
+                k.solve(17, None)
+            });
+            let e2 = |l: &Lut, p: &Sample| {
+                let m = l.at(p.c);
+                (0..3).map(|ch| (p.q[ch] - m[ch]).powi(2)).sum::<f32>()
+            };
+            wts = pts
+                .iter()
+                .map(|p| {
+                    let e = match &rough_skin {
+                        Some(k) => (1.0 - p.s) * e2(&rough, p) + p.s * e2(k, p),
+                        None => e2(&rough, p),
+                    };
+                    p.w / (1.0 + e / (AGREE * AGREE))
+                })
+                .collect();
+        }
+        let n = self.n;
+        self.rest.splat(n, &pts, |i, p| wts[i] * (1.0 - p.s));
+        self.skin.splat(n, &pts, |i, p| wts[i] * p.s);
+        self.pairs += 1;
+        Ok(())
+    }
+
+    /// The learned look.
+    pub fn finish(&self) -> Look {
+        let n = self.n;
+        let (tr, ts) = (self.rest.total(), self.skin.total());
+        if ts < 200.0 || ts < 0.01 * (tr + ts) {
+            // Too little skin to learn it apart: one table from everything.
+            let mut all = self.rest.clone();
+            for i in 0..all.w.len() {
+                all.w[i] += self.skin.w[i];
+                for ch in 0..3 {
+                    all.off[i][ch] += self.skin.off[i][ch];
+                }
+            }
+            return Look { rest: all.solve(n, None), skin: None };
+        }
+        let rest = self.rest.solve(n, None);
+        let skin = self.skin.solve(n, Some(&rest));
+        // Colours that were mostly skin follow the skin table in the other one too: skin the
+        // parser does not reach (arms, legs, small faces) does not get the background's look.
+        // Where skin and background shared a colour, skin wins: a background a little less
+        // green is better than skin turned green.
+        let blur = |w: &[f32]| -> Vec<f32> {
+            (0..n * n * n)
+                .map(|i| {
+                    let (r, g, b) = ((i % n) as i64, ((i / n) % n) as i64, (i / (n * n)) as i64);
+                    let mut s = 0.0;
+                    for db in -1..=1i64 {
+                        for dg in -1..=1i64 {
+                            for dr in -1..=1i64 {
+                                let (rr, gg, bb) = (r + dr, g + dg, b + db);
+                                if rr >= 0 && gg >= 0 && bb >= 0 && rr < n as i64 && gg < n as i64 && bb < n as i64 {
+                                    s += w[((bb as usize * n) + gg as usize) * n + rr as usize];
+                                }
+                            }
+                        }
+                    }
+                    s
+                })
+                .collect()
+        };
+        let (wr, ws) = (blur(&self.rest.w), blur(&self.skin.w));
+        let mut mixed = rest;
+        for i in 0..n * n * n {
+            let share = if ws[i] + wr[i] > 0.0 { ws[i] / (ws[i] + wr[i]) } else { 0.0 };
+            let t = ((share - 0.15) / 0.35).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            for ch in 0..3 {
+                mixed.d[i][ch] += (skin.d[i][ch] - mixed.d[i][ch]) * t;
+            }
+        }
+        Look { rest: mixed, skin: Some(skin) }
+    }
+}
+
+/// One pixel of a pair: its colour before and after, how much it is trusted, how much skin.
+struct Sample {
+    c: [f32; 3],
+    q: [f32; 3],
+    w: f32,
+    s: f32,
+}
+
+/// Box mean of a w × h plane, radius r (clamped at the borders).
+fn box_mean(d: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let pass = |src: &[f32], horiz: bool| -> Vec<f32> {
+        let mut out = vec![0f32; w * h];
+        let (len, lines) = if horiz { (w, h) } else { (h, w) };
+        for l in 0..lines {
+            let at = |i: usize| if horiz { l * w + i } else { i * w + l };
+            let mut acc = 0f32;
+            let mut cnt = 0f32;
+            for i in 0..r.min(len) {
+                acc += src[at(i)];
+                cnt += 1.0;
+            }
+            for i in 0..len {
+                if i + r < len {
+                    acc += src[at(i + r)];
+                    cnt += 1.0;
+                }
+                if i > r {
+                    acc -= src[at(i - r - 1)];
+                    cnt -= 1.0;
+                }
+                out[at(i)] = acc / cnt;
+            }
+        }
+        out
+    };
+    pass(&pass(d, true), false)
+}
+
+/// How well the detail of the two photos lines up around each pixel (1 = the same, near 0 where
+/// something moved or was laid on top: a slimmer arm, a logo); 1 where both are flat.
+fn alignment(a: &RgbImage, b: &RgbImage) -> Vec<f32> {
+    let (w, h) = (a.width() as usize, a.height() as usize);
+    let l = |img: &RgbImage| -> Vec<f32> { img.pixels().map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect() };
+    let (la, lb) = (l(a), l(b));
+    let r = 4;
+    let ma = box_mean(&la, w, h, r);
+    let mb = box_mean(&lb, w, h, r);
+    let aa = box_mean(&la.iter().map(|v| v * v).collect::<Vec<_>>(), w, h, r);
+    let bb = box_mean(&lb.iter().map(|v| v * v).collect::<Vec<_>>(), w, h, r);
+    let ab = box_mean(&la.iter().zip(&lb).map(|(x, y)| x * y).collect::<Vec<_>>(), w, h, r);
+    (0..w * h)
+        .map(|i| {
+            let va = (aa[i] - ma[i] * ma[i]).max(0.0);
+            let vb = (bb[i] - mb[i] * mb[i]).max(0.0);
+            // Too flat to tell (skin, sky, bokeh): trusted, the colour check decides.
+            let detail = va.max(vb).sqrt();
+            if detail < 0.015 {
+                return 1.0;
+            }
+            let ncc = (ab[i] - ma[i] * mb[i]) / (va * vb).sqrt().max(1e-6);
+            let t = ((ncc - 0.2) / 0.5).clamp(0.0, 1.0);
+            let fit = 0.05 + 0.95 * t * t * (3.0 - 2.0 * t);
+            // Little detail: only partly trust the test.
+            let k = ((detail - 0.015) / 0.03).clamp(0.0, 1.0);
+            1.0 + (fit - 1.0) * k
+        })
+        .collect()
+}
+
+fn samples(a: &RgbImage, b: &RgbImage, skin: Option<&GrayImage>) -> Vec<Sample> {
+    let (w, h) = (a.width() as usize, a.height() as usize);
+    let luma = |img: &RgbImage, x: usize, y: usize| {
+        let p = img.get_pixel(x as u32, y as u32);
+        (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0
+    };
+    let lined = alignment(a, b);
+    let mut v = Vec::with_capacity(w * h);
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            // Edges move a little when the other app reshapes or retouches: trust flat areas.
+            let gx = luma(a, x + 1, y) - luma(a, x - 1, y);
+            let gy = luma(a, x, y + 1) - luma(a, x, y - 1);
+            let mut wt = lined[y * w + x] / (1.0 + (gx * gx + gy * gy) / 0.004);
+            let p = a.get_pixel(x as u32, y as u32);
+            let q = b.get_pixel(x as u32, y as u32);
+            // Clipped colours say little about the mapping.
+            if p.0.iter().chain(q.0.iter()).any(|v| *v >= 254 || *v <= 1) {
+                wt *= 0.2;
+            }
+            let f = |c: u8| c as f32 / 255.0;
+            let s = skin.map(|m| m.get_pixel(x as u32, y as u32)[0] as f32 / 255.0).unwrap_or(0.0);
+            v.push(Sample { c: [f(p[0]), f(p[1]), f(p[2])], q: [f(q[0]), f(q[1]), f(q[2])], w: wt, s });
+        }
+    }
+    v
 }
 
 /// Correlation of the brightness of two same-size pictures (1 = the same picture).
@@ -331,8 +577,8 @@ mod tests {
         // The edited one was exported smaller.
         let b = crate::metrics::resize(&b, 400, 300);
         let mut f = Fitter::default();
-        f.add(&a, &b).unwrap();
-        let lut = f.finish();
+        f.add(&a, &b, None).unwrap();
+        let lut = f.finish().rest;
         let mut worst = 0f32;
         for p in a.pixels().step_by(97) {
             let c = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
@@ -348,20 +594,52 @@ mod tests {
     }
 
     #[test]
+    fn skin_is_learned_apart_from_the_background() {
+        let (w, h) = (400u32, 300u32);
+        let px = |c: [f32; 3]| image::Rgb([(c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8]);
+        // Tan skin on the left; on the right a background of the very same tan (top) and green.
+        let tan = |t: f32| [0.70 + t, 0.55 + t, 0.40 + t];
+        let green = |t: f32| [0.30 + t, 0.55 + t, 0.25 + t];
+        let skin_look = |c: [f32; 3]| [(c[0] * 1.08 + 0.03).min(1.0), (c[1] * 1.04 + 0.03).min(1.0), (c[2] * 1.1 + 0.06).min(1.0)];
+        let bg_look = |c: [f32; 3]| [c[0] * 0.9, (c[1] * 1.1).min(1.0), c[2] * 0.85];
+        let col = |x: u32, y: u32| {
+            let t = y as f32 / h as f32 * 0.2;
+            if x < w / 2 || y < h / 2 { tan(t) } else { green(t) }
+        };
+        let a = RgbImage::from_fn(w, h, |x, y| px(col(x, y)));
+        let b = RgbImage::from_fn(w, h, |x, y| px(if x < w / 2 { skin_look(col(x, y)) } else { bg_look(col(x, y)) }));
+        let mask = GrayImage::from_fn(w, h, |x, _| image::Luma([if x < w / 2 { 255 } else { 0 }]));
+        let mut f = Fitter::default();
+        f.add(&a, &b, Some(&mask)).unwrap();
+        let look = f.finish();
+        let skin = look.skin.expect("a skin table");
+        let near = |got: [f32; 3], want: [f32; 3]| (0..3).all(|c| (got[c] - want[c]).abs() < 0.03);
+        let (ta, gb) = (tan(0.1), green(0.1));
+        assert!(near(skin.at(ta), skin_look(ta)), "skin {:?} vs {:?}", skin.at(ta), skin_look(ta));
+        assert!(near(look.rest.at(gb), bg_look(gb)), "background {:?} vs {:?}", look.rest.at(gb), bg_look(gb));
+        // A colour both had: skin wins in the other table too (skin the parser misses).
+        assert!(near(look.rest.at(ta), skin_look(ta)), "shared {:?} vs {:?}", look.rest.at(ta), skin_look(ta));
+        // Without a skin map: one table.
+        let mut g = Fitter::default();
+        g.add(&a, &b, None).unwrap();
+        assert!(g.finish().skin.is_none());
+    }
+
+    #[test]
     fn refuses_cropped_or_other_pictures() {
         let a = scene(800, 600);
         let mut f = Fitter::default();
-        assert!(f.add(&a, &crate::metrics::resize(&a, 600, 600)).is_err());
+        assert!(f.add(&a, &crate::metrics::resize(&a, 600, 600), None).is_err());
         let other = RgbImage::from_fn(800, 600, |x, y| image::Rgb([((x * 7 + y * 3) % 256) as u8, ((x * x + y) % 256) as u8, ((y * 5) % 256) as u8]));
-        assert!(f.add(&a, &other).is_err());
+        assert!(f.add(&a, &other, None).is_err());
     }
 
     #[test]
     fn cube_round_trip() {
         let mut f = Fitter::new(9);
         let a = scene(200, 150);
-        f.add(&a, &a).unwrap();
-        let lut = f.finish();
+        f.add(&a, &a, None).unwrap();
+        let lut = f.finish().rest;
         let back = Lut::from_cube(&lut.to_cube("thử")).unwrap();
         assert_eq!(back.n, 9);
         for (x, y) in lut.d.iter().zip(&back.d) {
