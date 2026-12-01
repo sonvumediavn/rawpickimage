@@ -25,6 +25,9 @@ fn main() -> anyhow::Result<()> {
         })
         .collect();
     eprintln!("extras {:?} in {:?}", extras.iter().map(|x| (x.mesh.len(), x.parse.is_some())).collect::<Vec<_>>(), t.elapsed());
+    if let Ok(p) = std::env::var("MESH_DUMP") {
+        std::fs::write(p, serde_json::to_string(&extras.iter().map(|x| x.mesh.clone()).collect::<Vec<_>>())?)?;
+    }
     let mut person = None;
     if a.get(3).map(|x| x != "x").unwrap_or(false) {
         let t = Instant::now();

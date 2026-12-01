@@ -1154,6 +1154,30 @@ fn keep_spots(m: &mut Plane, dark: &Plane, t2: f32, face_w: f32) {
     }
 }
 
+/// Clears every part of `m` (8-connected) that touches a `touch` pixel.
+fn drop_touching(m: &mut Plane, touch: &[bool]) {
+    let (w, h) = (m.w, m.h);
+    let mut stack: Vec<usize> = (0..w * h).filter(|&i| touch[i]).collect();
+    let mut seen = touch.to_vec();
+    while let Some(i) = stack.pop() {
+        m.d[i] = 0.0;
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        for dy in -1..=1i64 {
+            for dx in -1..=1i64 {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if !seen[j] && m.d[j] != 0.0 {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+    }
+}
+
 /// One labelling pass: clears parts that are not spot-like, returns the parts cleared.
 fn spot_pass(m: &mut Plane, face_w: f32) -> Vec<Vec<usize>> {
     let (w, h) = (m.w, m.h);
@@ -1244,6 +1268,10 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         (c, ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt() * 0.62)
     };
     let mut hard = Plane::new(w as usize, h as usize, 0.0);
+    let mut touch = vec![false; (w * h) as usize];
+    let feature_dist = |pt: (f32, f32)| (m.eyes[0].sd(pt).min(m.eyes[1].sd(pt)), m.brows[0].sd(pt).min(m.brows[1].sd(pt)), m.lips_out.sd(pt));
+    // The eye, brow and lip themselves (with their lash line and rim): never filled.
+    let on_feature = |(eye, brow, lip): (f32, f32, f32)| eye < 0.035 * g.ed || brow < 0.015 * g.ed || lip < 0.02 * g.ed;
     let debug = std::env::var("RT_DEBUG").is_ok();
     let mut dbg = debug.then(|| RgbImage::new(w, h));
     for y in 0..h {
@@ -1257,16 +1285,26 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 continue;
             }
             let pt = ((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5);
-            let near_feature = (0..2).any(|e| m.eyes[e].sd(pt) < 0.12 * g.ed || m.brows[e].sd(pt) < 0.06 * g.ed)
-                || m.lips_out.sd(pt) < 0.06 * g.ed
-                || ((pt.0 - nose.0 .0).powi(2) + (pt.1 - nose.0 .1).powi(2)).sqrt() < nose.1;
-            if !near_feature {
+            let (eye, brow, lip) = feature_dist(pt);
+            let in_nose = ((pt.0 - nose.0 .0).powi(2) + (pt.1 - nose.0 .1).powi(2)).sqrt() < nose.1;
+            // Close to the eyes, brows and lips, only a clearly dark mark standing on its own.
+            let close = eye < 0.12 * g.ed || brow < 0.06 * g.ed || lip < 0.06 * g.ed;
+            let strong = around.d[i] - lum.d[i] >= t * 1.8;
+            if on_feature((eye, brow, lip)) || in_nose {
+                if strong && !in_nose {
+                    touch[i] = true;
+                }
+                if let Some(d) = dbg.as_mut() {
+                    d.put_pixel(x, y, image::Rgb([0, 0, 255]));
+                }
+            } else if !close || strong {
                 hard.d[i] = 1.0;
-            } else if let Some(d) = dbg.as_mut() {
-                d.put_pixel(x, y, image::Rgb([0, 0, 255]));
             }
         }
     }
+    // A dark mark joined to an eye, brow or lip (an eye corner, a lash line, the shadow at a
+    // lip corner) belongs to it: drop every part that touches one.
+    drop_touching(&mut hard, &touch);
     let before = hard.d.iter().filter(|v| **v > 0.0).count();
     // Only spot-sized marks: lines (wrinkles, folds) and big dark areas are not blemishes.
     let dark = Plane { w: w as usize, h: h as usize, d: around.d.iter().zip(&lum.d).map(|(a, l)| a - l).collect() };
@@ -1285,7 +1323,11 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         eprintln!("ai_blemishes: k>0.2 {kk} (max {kmax:.2}), not near features {before}, spot-like {}", hard.d.iter().filter(|v| **v > 0.0).count());
     }
     let grow = (face_w * 0.012).round().max(2.0) as usize;
-    let hole = { let b = box_blur(&hard, grow); Plane { w: b.w, h: b.h, d: b.d.iter().map(|v| if *v > 0.01 { 1.0 } else { 0.0 }).collect() } };
+    let hole = {
+        let b = box_blur(&hard, grow);
+        let keep = |i: usize| on_feature(feature_dist(((x0 + i as u32 % w) as f32 + 0.5, (y0 + i as u32 / w) as f32 + 0.5)));
+        Plane { w: b.w, h: b.h, d: b.d.iter().enumerate().map(|(i, v)| if *v > 0.01 && !keep(i) { 1.0 } else { 0.0 }).collect() }
+    };
     if hole.d.iter().all(|v| *v == 0.0) {
         return true;
     }
@@ -1727,7 +1769,9 @@ fn sharpen_face(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
     }
 }
 
-/// Local translation warp (Gustafsson): what was at `c` moves by `m`, fading out at radius `rr`.
+/// Local translation warp: what was at `c` moves by `m`, fading smoothly to nothing at radius `rr`.
+/// (Gustafsson's liquify falloff is not used: for a push much shorter than the radius it moves
+/// the whole disc by `m` and stops dead at its rim, which tears a circle into the photo.)
 pub fn push(img: &mut RgbImage, c: (f32, f32), m: (f32, f32), rr: f32) {
     let (w, h) = (img.width() as i64, img.height() as i64);
     let m2 = m.0 * m.0 + m.1 * m.1;
@@ -1752,7 +1796,7 @@ pub fn push(img: &mut RgbImage, c: (f32, f32), m: (f32, f32), rr: f32) {
             if d2 >= r2 {
                 continue;
             }
-            let f = ((r2 - d2) / (r2 - d2 + m2)).powi(2);
+            let f = (1.0 - d2 / r2).powi(2);
             let sx = x as f32 - f * m.0 - cx0 as f32;
             let sy = y as f32 - f * m.1 - cy0 as f32;
             img.put_pixel(x as u32, y as u32, sample(&cur, sx, sy));
@@ -2389,5 +2433,23 @@ mod tests {
         for c in 0..3 {
             assert!(l[c].windows(2).all(|w| w[1] >= w[0]));
         }
+    }
+
+    #[test]
+    fn push_leaves_no_tear_at_its_rim() {
+        // A ramp of 1 level per pixel: a push that stopped dead at its rim would show as a jump
+        // of about the push (6 levels) between two neighbours.
+        let mut img = RgbImage::from_fn(200, 200, |x, _| image::Rgb([(30 + x) as u8; 3]));
+        push(&mut img, (100.0, 100.0), (6.0, 0.0), 70.0);
+        let mut worst = 0i32;
+        for y in 0..200 {
+            for x in 1..200 {
+                let d = img.get_pixel(x, y)[0] as i32 - img.get_pixel(x - 1, y)[0] as i32;
+                worst = worst.max(d.abs());
+            }
+        }
+        assert!(worst <= 2, "neighbours differ by {worst}");
+        // And it does move things: the middle now shows what was 6 px to its left.
+        assert!((img.get_pixel(100, 100)[0] as i32 - (30 + 94)).abs() <= 1);
     }
 }
