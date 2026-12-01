@@ -3399,6 +3399,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tract-linalg",
  "tract-onnx",
  "turbojpeg",
  "ureq",
@@ -4951,6 +4952,7 @@ dependencies = [
  "minijinja",
  "num-traits",
  "pastey",
+ "rayon",
  "tract-data",
  "walkdir",
 ]

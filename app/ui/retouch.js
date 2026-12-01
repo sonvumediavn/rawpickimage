@@ -7,6 +7,7 @@
 const RT_TABS = [
   { id: "beauty", icon: "☺", title: "Làm đẹp chân dung", groups: [
     { id: "skin", title: "Đẹp da thông minh", items: [
+      ["skinAi", "AI làm đều da"],
       ["blemish", "Khử khuyết điểm (mặt)"],
       ["blemishBody", "Khử khuyết điểm thân hình"],
       ["smooth", "Làm mịn da bằng xám trung tính"],
@@ -74,10 +75,10 @@ const RT_LOOKS = [
 ];
 // Gentle starting points per audience: retouched, still the same person.
 const RT_AUDIENCE = {
-  chung: { blemish: 45, blemishBody: 30, smooth: 35, evenTone: 35, wrinkleForehead: 30, wrinkleEyes: 30, darkCircles: 40, wrinkleMouth: 25, wrinkleNeck: 30, lips: 0, skinLight: 12, bodyEven: 25, doubleChin: 0, teethYellow: true, teeth: 35, eyes: 30, highlight: 0, sharpen: 20, oil: 40 },
-  nam: { blemish: 40, blemishBody: 20, smooth: 20, evenTone: 25, wrinkleForehead: 20, wrinkleEyes: 20, darkCircles: 35, wrinkleMouth: 15, wrinkleNeck: 15, lips: 0, skinLight: 0, bodyEven: 15, doubleChin: 0, teethYellow: true, teeth: 30, eyes: 25, highlight: 0, sharpen: 30, oil: 50 },
-  nu: { blemish: 60, blemishBody: 40, smooth: 50, evenTone: 45, wrinkleForehead: 40, wrinkleEyes: 40, darkCircles: 50, wrinkleMouth: 35, wrinkleNeck: 40, lips: 25, skinLight: 30, bodyEven: 35, doubleChin: 60, teethYellow: true, teeth: 45, eyes: 35, highlight: 20, sharpen: 15, oil: 45 },
-  tre: { blemish: 25, blemishBody: 15, smooth: 15, evenTone: 15, wrinkleForehead: 0, wrinkleEyes: 0, darkCircles: 15, wrinkleMouth: 0, wrinkleNeck: 0, lips: 0, skinLight: 5, bodyEven: 10, doubleChin: 0, teethYellow: false, teeth: 15, eyes: 15, highlight: 0, sharpen: 10, oil: 25 },
+  chung: { skinAi: 70, blemish: 45, blemishBody: 30, smooth: 35, evenTone: 35, wrinkleForehead: 30, wrinkleEyes: 30, darkCircles: 40, wrinkleMouth: 25, wrinkleNeck: 30, lips: 0, skinLight: 12, bodyEven: 25, doubleChin: 0, teethYellow: true, teeth: 35, eyes: 30, highlight: 0, sharpen: 20, oil: 40 },
+  nam: { skinAi: 60, blemish: 40, blemishBody: 20, smooth: 20, evenTone: 25, wrinkleForehead: 20, wrinkleEyes: 20, darkCircles: 35, wrinkleMouth: 15, wrinkleNeck: 15, lips: 0, skinLight: 0, bodyEven: 15, doubleChin: 0, teethYellow: true, teeth: 30, eyes: 25, highlight: 0, sharpen: 30, oil: 50 },
+  nu: { skinAi: 80, blemish: 60, blemishBody: 40, smooth: 50, evenTone: 45, wrinkleForehead: 40, wrinkleEyes: 40, darkCircles: 50, wrinkleMouth: 35, wrinkleNeck: 40, lips: 25, skinLight: 30, bodyEven: 35, doubleChin: 60, teethYellow: true, teeth: 45, eyes: 35, highlight: 20, sharpen: 15, oil: 45 },
+  tre: { skinAi: 40, blemish: 25, blemishBody: 15, smooth: 15, evenTone: 15, wrinkleForehead: 0, wrinkleEyes: 0, darkCircles: 15, wrinkleMouth: 0, wrinkleNeck: 0, lips: 0, skinLight: 5, bodyEven: 10, doubleChin: 0, teethYellow: false, teeth: 15, eyes: 15, highlight: 0, sharpen: 10, oil: 25 },
 };
 
 const rt = {

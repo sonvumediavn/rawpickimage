@@ -21,7 +21,7 @@ struct State {
     pose: Mutex<Option<Arc<rawpick_core::pose::PoseModel>>>,
     mesh: Mutex<Option<Arc<rawpick_core::mesh::MeshModel>>>,
     parser: Mutex<Option<Arc<retouch::FaceParser>>>,
-    inpaint: Mutex<Option<Arc<retouch::MiGan>>>,
+    inpaint: Mutex<Option<Arc<retouch::FaceAi>>>,
     /// Learned looks read so far: the table, and the one for skin when it was learned apart.
     looks: Mutex<std::collections::HashMap<String, LookTables>>,
     /// Newest preview asked for: older ones still running give up.
@@ -99,12 +99,13 @@ fn parser(app: &App) -> Option<Arc<retouch::FaceParser>> {
     d.clone()
 }
 
-/// The AI that fills blemishes and moles (next to the face model too).
-fn inpainter(app: &App) -> Option<Arc<retouch::MiGan>> {
+/// The AI models for faces: blemish fill (MI-GAN), skin retouch and blemish finder (next to the
+/// face model too).
+fn inpainter(app: &App) -> Option<Arc<retouch::FaceAi>> {
     let mut d = st().inpaint.lock().unwrap();
     if d.is_none() {
-        let p = face_model_path(app)?.parent()?.join(retouch::INPAINT_MODEL);
-        *d = retouch::MiGan::load(&p).ok().map(Arc::new);
+        let dir = face_model_path(app)?.parent()?.to_path_buf();
+        *d = retouch::FaceAi::load(&dir).map(Arc::new);
     }
     d.clone()
 }
