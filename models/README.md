@@ -27,3 +27,8 @@ tải nó về thư mục dữ liệu của app lần đầu anh dùng «Tách n
 `face_mesh_mediapipe.onnx` (lưới 478 điểm mặt) và `face_blendshapes_mediapipe.onnx` (52 số đo nét mặt) của MediaPipe
 Face Landmarker (Google, Apache-2.0), đổi từ `face_landmarker.task` (float16, bản 1) bằng tf2onnx 1.17, opset 13,
 có sẵn trong git. Dùng để thấy miệng đang nói dở hoặc méo và mắt nhìn xuống, khoảng 20 ms mỗi khuôn mặt.
+Tab «Chỉnh ảnh» cũng dùng lưới này để khoanh đúng mắt, lông mày, môi, răng và viền mặt.
+`selfie_multiclass_256x256.onnx`: MediaPipe Multi-class Selfie Segmenter (Google, Apache-2.0), đổi từ
+`selfie_multiclass_256x256.tflite` (float32, bản latest) bằng tf2onnx 1.17, opset 13, có sẵn trong git
+(sha256 b673fe4a…92414551b). Chia vùng quanh mỗi khuôn mặt thành nền, tóc, da người, da mặt, quần áo, phụ kiện;
+tab «Chỉnh ảnh» dùng nó để chỉ làm mịn và làm sáng đúng chỗ da, không lan sang tóc, áo hay tường màu da.

@@ -497,6 +497,123 @@ struct FaceGeo {
     face: RawFace,
     /// Exact outlines from the 478-point face mesh, when it found the face.
     mesh: Option<MeshGeo>,
+    /// Which pixels are face skin, body skin, hair, clothes around this face.
+    parse: Option<std::sync::Arc<Parse>>,
+}
+
+/// What a face knows beyond the detector: its mesh and the skin / hair / clothes map around it.
+#[derive(Clone, Default)]
+pub struct FaceExtra {
+    /// The 478 mesh points (empty when the mesh found no face).
+    pub mesh: Vec<(f32, f32)>,
+    pub parse: Option<std::sync::Arc<Parse>>,
+}
+
+/// Classes of the MediaPipe multiclass selfie segmenter.
+pub const P_BG: usize = 0;
+pub const P_HAIR: usize = 1;
+pub const P_BODY: usize = 2;
+pub const P_FACE: usize = 3;
+pub const P_CLOTHES: usize = 4;
+const P_SIDE: usize = 256;
+/// MediaPipe multiclass selfie segmenter (Apache-2.0), converted to ONNX.
+pub const PARSE_MODEL: &str = "selfie_multiclass_256x256.onnx";
+
+/// Class probabilities on a square grid laid over the picture around one face.
+pub struct Parse {
+    x0: f32,
+    y0: f32,
+    /// Picture pixels per grid cell.
+    k: f32,
+    p: Vec<[f32; 6]>,
+}
+
+impl Parse {
+    /// Class probabilities at a picture point; None outside the grid.
+    pub fn at(&self, pt: (f32, f32)) -> Option<[f32; 6]> {
+        let gx = (pt.0 - self.x0) / self.k - 0.5;
+        let gy = (pt.1 - self.y0) / self.k - 0.5;
+        let n = P_SIDE as f32;
+        if gx < -0.5 || gy < -0.5 || gx > n - 0.5 || gy > n - 0.5 {
+            return None;
+        }
+        let (gx, gy) = (gx.clamp(0.0, n - 1.0), gy.clamp(0.0, n - 1.0));
+        let (fx, fy) = (gx.floor(), gy.floor());
+        let (ax, ay) = (gx - fx, gy - fy);
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (x1, y1) = ((x0 + 1).min(P_SIDE - 1), (y0 + 1).min(P_SIDE - 1));
+        let mut o = [0f32; 6];
+        for c in 0..6 {
+            let v = |x: usize, y: usize| self.p[y * P_SIDE + x][c];
+            o[c] = (v(x0, y0) * (1.0 - ax) + v(x1, y0) * ax) * (1.0 - ay) + (v(x0, y1) * (1.0 - ax) + v(x1, y1) * ax) * ay;
+        }
+        Some(o)
+    }
+}
+
+#[cfg(feature = "faces")]
+pub struct FaceParser {
+    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+}
+
+#[cfg(feature = "faces")]
+impl FaceParser {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        use tract_onnx::prelude::*;
+        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, P_SIDE, P_SIDE, 3]).into())?.into_optimized()?.into_runnable()?;
+        Ok(Self { model })
+    }
+
+    /// Skin, hair and clothes around `f`: a square five faces wide, from above the hair down to
+    /// the chest and hands.
+    pub fn parse(&self, img: &RgbImage, f: &RawFace) -> Option<Parse> {
+        use tract_onnx::prelude::*;
+        let s = f.w.max(f.h);
+        if s < 24.0 {
+            return None;
+        }
+        let side = s * 5.0;
+        let (x0, y0) = (f.x + f.w / 2.0 - side / 2.0, f.y + f.h / 2.0 - side * 0.3);
+        let k = side / P_SIDE as f32;
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
+        // Average the picture over each cell (area sampling), black outside it.
+        let step = (k / 2.0).max(1.0).ceil() as usize;
+        let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, P_SIDE, P_SIDE, 3), |(_, r, c, ch)| {
+            let mut sum = 0.0;
+            let mut n = 0.0;
+            for j in 0..step {
+                for i in 0..step {
+                    let sx = x0 + (c as f32 + (i as f32 + 0.5) / step as f32) * k;
+                    let sy = y0 + (r as f32 + (j as f32 + 0.5) / step as f32) * k;
+                    if sx >= 0.0 && sy >= 0.0 && sx < iw && sy < ih {
+                        sum += img.get_pixel(sx as u32, sy as u32)[ch] as f32;
+                    }
+                    n += 1.0;
+                }
+            }
+            sum / n / 127.5 - 1.0
+        })
+        .into();
+        let out = self.model.run(tvec!(input.into())).ok()?;
+        let v: Vec<f32> = out[0].to_plain_array_view::<f32>().ok()?.iter().copied().collect();
+        if v.len() != P_SIDE * P_SIDE * 6 {
+            return None;
+        }
+        let p = v
+            .chunks(6)
+            .map(|c| {
+                let m = c.iter().cloned().fold(f32::MIN, f32::max);
+                let e: Vec<f32> = c.iter().map(|x| (x - m).exp()).collect();
+                let sum: f32 = e.iter().sum();
+                let mut o = [0f32; 6];
+                for i in 0..6 {
+                    o[i] = e[i] / sum;
+                }
+                o
+            })
+            .collect();
+        Some(Parse { x0, y0, k, p })
+    }
 }
 
 /// A closed outline in picture pixels.
@@ -617,7 +734,7 @@ impl FaceGeo {
         if (mm.0 - mid.0) * uy.0 + (mm.1 - mid.1) * uy.1 > 0.0 {
             uy = (-uy.0, -uy.1);
         }
-        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None })
+        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None, parse: None })
     }
 
     fn eye_mid(&self) -> (f32, f32) {
@@ -840,8 +957,18 @@ fn skin_mask(img: &RgbImage, g: &FaceGeo, t: &SkinTone, (x0, y0, w, h): (u32, u3
                 d.min(std::f32::consts::TAU - d)
             };
             let hue = (1.0 - smoothstep(0.28, 0.5, dh)) * smoothstep(t_sat * 0.25, t_sat * 0.45, sat) * (1.0 - smoothstep(t_sat * 2.2, t_sat * 3.0, sat));
-            z.tone.d[i] = body_place * hue.max(colour) * light_soft * keep;
-            let skin = place * colour * light * keep;
+            // The segmenter knows skin from hair, clothes and a skin-coloured wall; the colour
+            // test only fills in where it has nothing to say.
+            let q = g.parse.as_ref().and_then(|p| p.at(pt));
+            let (tone_is, skin_is) = match q {
+                Some(q) => {
+                    let sk = smoothstep(0.3, 0.7, q[P_FACE] + q[P_BODY]);
+                    (sk * light_soft.max(0.5), sk * (0.6 + 0.4 * colour) * light.max(0.6))
+                }
+                None => (hue.max(colour) * light_soft, colour * light),
+            };
+            z.tone.d[i] = body_place * tone_is * keep;
+            let skin = place * skin_is * keep;
             z.skin.d[i] = skin;
             if skin <= 0.0 {
                 continue;
@@ -1647,8 +1774,8 @@ fn apply_background(img: &mut RgbImage, alpha: &Plane, s: &Settings) -> Option<G
 
 /// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
 /// (only needed for a background change).
-/// `meshes[i]` is the 478-point mesh of `faces[i]` (empty when none).
-pub fn render(img: &RgbImage, faces: &[RawFace], meshes: &[Vec<(f32, f32)>], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
+/// `extras[i]` is what else is known about `faces[i]` (mesh, skin map); may be shorter.
+pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
     let person = person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize);
     let mut out = img.clone();
     if !s.tone_is_identity() {
@@ -1663,8 +1790,11 @@ pub fn render(img: &RgbImage, faces: &[RawFace], meshes: &[Vec<(f32, f32)>], bod
     if s.needs_faces() {
         for (fi, f) in faces.iter().enumerate() {
             let Some(mut g) = FaceGeo::new(f) else { continue };
-            if let Some(m) = meshes.get(fi).filter(|m| !m.is_empty()) {
-                g = g.with_mesh(m);
+            if let Some(x) = extras.get(fi) {
+                if !x.mesh.is_empty() {
+                    g = g.with_mesh(&x.mesh);
+                }
+                g.parse = x.parse.clone();
             }
             if s.skin_work() {
                 retouch_skin(&mut out, &g, s, person);

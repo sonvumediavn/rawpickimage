@@ -15,8 +15,16 @@ fn main() -> anyhow::Result<()> {
     let bodies: Vec<_> = if s.needs_body() { faces.iter().take(1).filter_map(|f| pose.skeleton(&img, [f.x, f.y, f.w, f.h])).collect() } else { vec![] };
     eprintln!("bodies {} {:?}", bodies.len(), bodies.first().map(|b| [11usize,12,13,14,23,24].iter().map(|i| (b.pts[*i].x as i32, b.pts[*i].y as i32, (b.pts[*i].vis*100.0) as i32)).collect::<Vec<_>>()));
     let mesh = rawpick_core::mesh::MeshModel::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models")))?;
-    let meshes: Vec<Vec<(f32, f32)>> = if std::env::var("NOMESH").is_ok() { vec![] } else { faces.iter().map(|f| mesh.points(&img, [f.x, f.y, f.w, f.h]).unwrap_or_default()).collect() };
-    eprintln!("meshes {:?}", meshes.iter().map(|m| m.len()).collect::<Vec<_>>());
+    let parser = retouch::FaceParser::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/selfie_multiclass_256x256.onnx")))?;
+    let t = Instant::now();
+    let extras: Vec<retouch::FaceExtra> = faces
+        .iter()
+        .map(|f| retouch::FaceExtra {
+            mesh: if std::env::var("NOMESH").is_ok() { vec![] } else { mesh.points(&img, [f.x, f.y, f.w, f.h]).unwrap_or_default() },
+            parse: if std::env::var("NOPARSE").is_ok() { None } else { parser.parse(&img, f).map(std::sync::Arc::new) },
+        })
+        .collect();
+    eprintln!("extras {:?} in {:?}", extras.iter().map(|x| (x.mesh.len(), x.parse.is_some())).collect::<Vec<_>>(), t.elapsed());
     let mut person = None;
     if a.get(3).map(|x| x != "x").unwrap_or(false) {
         let t = Instant::now();
@@ -28,7 +36,7 @@ fn main() -> anyhow::Result<()> {
         person = Some(retouch::refine_mask(&img, &low));
     }
     let t = Instant::now();
-    let r = retouch::render(&img, &faces, &meshes, &bodies, person.as_ref(), &s);
+    let r = retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s);
     eprintln!("render {:?}", t.elapsed());
     match r.to_rgba() { Some(x) => x.save(&a[2])?, None => r.rgb.save(&a[2])? }
     Ok(())
