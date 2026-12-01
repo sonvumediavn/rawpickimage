@@ -224,10 +224,11 @@ impl FaceInfo {
         Some((self.blend(i[0])? + self.blend(i[1])?) / 2.0)
     }
 
-    /// Caught mid-word: lips apart without a smile (a smile shows teeth too, but lifts the
-    /// corners). Measured on Sơn's photos: closed ≈ 0.02, mid-word ≈ 0.09, a broad smile ≈ 0.17.
+    /// Caught mid-word: lips apart without a real smile (a broad smile shows teeth too, but
+    /// lifts the corners fully). Measured on Sơn's photos: closed ≈ 0.02, mid-word ≈ 0.09 (no
+    /// smile) to 0.13 (half a smile, 0.6, eyes on his notes), a broad smile ≈ 0.17 at 0.9.
     pub fn talking(&self) -> bool {
-        self.blend2(crate::mesh::MOUTH_SMILE).is_some_and(|smile| self.lips >= 0.06 && smile < 0.3)
+        self.blend2(crate::mesh::MOUTH_SMILE).is_some_and(|smile| self.lips >= 0.06 && smile < 0.75)
     }
 
     /// The mouth pulled to one side, or smiling with one side only.

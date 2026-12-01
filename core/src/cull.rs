@@ -501,7 +501,7 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
         return Decision::Review;
     }
     if score >= s.threshold && s.options.speaker_head_up && speaker_head_down(a) {
-        notes.push("Người phát biểu đang cúi đầu hoặc nhìn xuống: để bạn xem lại (ảnh có người khác cùng khung thì cúi đầu vẫn giữ)".into());
+        notes.push("Nhân vật chính đang cúi đầu hoặc nhìn xuống: để bạn xem lại (ảnh đông người thì cúi đầu vẫn giữ)".into());
         return Decision::Review;
     }
     if score >= s.threshold && s.options.mouth_mid_word && lead_mid_word(a) {
@@ -671,9 +671,11 @@ fn lead_mid_word(a: &Analysis) -> bool {
     main.iter().take(2).any(|f| f.talking() || f.lopsided())
 }
 
-/// The person alone in the frame bows the head or looks down (reading notes).
+/// The person the photo is about (alone, or one of two) bows the head or looks down: reading
+/// notes, a guest looking at the table. With three people or more it is a moment, and fine.
 fn speaker_head_down(a: &Analysis) -> bool {
-    a.people.solo().is_some_and(|f| f.down || f.eyes_down())
+    let main: Vec<_> = a.people.faces.iter().filter(|f| f.main && !f.small).collect();
+    (1..=2).contains(&main.len()) && main.iter().any(|f| f.down || f.eyes_down())
 }
 
 fn centre_of(f: &crate::faces::FaceInfo) -> (f32, f32) {
@@ -1472,12 +1474,17 @@ mod tests {
         let mut d = shot("eyes up", 1500.0, 9.0, 7, 1.0, 4, 1);
         d.people.faces[0].eye_p = Some(1e-6);
         d.people.faces[0].p_closed = 0.01;
-        let refs = vec![Some(&a), Some(&b), Some(&c), Some(&d)];
+        // One of two people looking down at the table.
+        let mut e = shot("pair", 2000.0, 9.0, 8, 1.0, 5, 2);
+        e.people.faces[1].eye_p = Some(0.5);
+        e.people.faces[1].p_closed = 0.26;
+        let refs = vec![Some(&a), Some(&b), Some(&c), Some(&d), Some(&e)];
         let v = cull(&refs, &Settings::default(), None);
         assert_eq!(v[0].decision, Decision::Review);
         assert_eq!(v[1].decision, Decision::Selected, "looking down in a moment with others is fine");
         assert_eq!(v[2].decision, Decision::Review, "{:?}", v[2].notes);
         assert_eq!(v[3].decision, Decision::Selected);
+        assert_eq!(v[4].decision, Decision::Review, "{:?}", v[4].notes);
         let mut s = Settings::default();
         s.options.speaker_head_up = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
@@ -1583,10 +1590,18 @@ mod tests {
         shape[crate::mesh::MOUTH_SMILE[1]] = 230;
         b.people.faces[0].shape = shape;
         b.people.faces[0].lips = 0.17;
-        let refs = vec![Some(&a), Some(&b)];
+        // Talking with half a smile, as a guest on the sofa does.
+        let mut c = shot("half smile", 1000.0, 9.0, 6, 1.0, 3, 1);
+        let mut half = vec![0u8; 52];
+        half[crate::mesh::MOUTH_SMILE[0]] = 153;
+        half[crate::mesh::MOUTH_SMILE[1]] = 153;
+        c.people.faces[0].shape = half;
+        c.people.faces[0].lips = 0.126;
+        let refs = vec![Some(&a), Some(&b), Some(&c)];
         let v = cull(&refs, &Settings::default(), None);
         assert_eq!(v[0].decision, Decision::Review, "{:?}", v[0].notes);
         assert_eq!(v[1].decision, Decision::Selected);
+        assert_eq!(v[2].decision, Decision::Review);
         let mut s = Settings::default();
         s.options.mouth_mid_word = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
