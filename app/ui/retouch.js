@@ -129,7 +129,54 @@ function applyLook(name, go = true) {
   if (!look) return;
   rt.look = name;
   Object.assign(rt.s, look[1]);
+  // A built-in look replaces a learned one.
+  rt.s.look = "";
   if (go) { renderRtPanel(); rtRender(); }
+}
+
+/** Use a learned / imported look: it stands for the other app's whole colour work. */
+function rtUseLook(name) {
+  Object.assign(rt.s, RT_LOOKS[0][1]);
+  rt.s.look = name;
+  rt.s.lookAmount = 100;
+  rt.look = "";
+  renderRtPanel(); rtRender();
+}
+
+async function rtLearnLook() {
+  if (!T.dialog || !T.dialog.open) { toast("Phần này chỉ làm được trên máy có cài app."); return; }
+  const go = await ask("App sẽ học màu từ các cặp ảnh: ảnh gốc và chính ảnh đó đã sửa bằng app khác (MagiMir, Evoto, Lightroom…). Ảnh đã sửa cần giữ nguyên khung hình, không cắt, và cùng tên với ảnh gốc (ví dụ IMG_1234.CR3 và IMG_1234.jpg). Càng nhiều cặp càng giống, nên từ 20 cặp trở lên.", { title: "Học màu từ ảnh mẫu", ok: "Chọn thư mục" });
+  if (!go) return;
+  const src = await T.dialog.open({ directory: true, multiple: false, title: "Bước 1/2: chọn thư mục ẢNH GỐC" });
+  if (!src) return;
+  const dst = await T.dialog.open({ directory: true, multiple: false, title: "Bước 2/2: chọn thư mục ẢNH ĐÃ SỬA" });
+  if (!dst) return;
+  const name = await ask("Đặt tên cho màu này (ví dụ: MagiMir cưới, Evoto sự kiện):", { value: "", title: "Tên màu", ok: "Học màu" });
+  if (!name || !name.trim()) return;
+  busy(true, "Đang học màu từ ảnh mẫu…");
+  try {
+    const r = await invoke("retouch_learn_look", { source: src, dest: dst, name: name.trim() });
+    busy(false);
+    rt.info.looks = r.looks;
+    rtUseLook(r.name);
+    const sk = r.skipped.length ? ` Bỏ qua ${r.skipped.length} ảnh: ${esc(r.skipped.slice(0, 3).join("; "))}${r.skipped.length > 3 ? "…" : ""}` : "";
+    toast(`Đã học màu «${esc(r.name)}» từ ${r.pairs} cặp ảnh.${sk}`, 14000);
+  } catch (e) {
+    busy(false);
+    toast("Không học được màu: " + esc(e), 12000);
+  }
+}
+
+async function rtImportLook() {
+  if (!T.dialog || !T.dialog.open) { toast("Phần này chỉ làm được trên máy có cài app."); return; }
+  const f = await T.dialog.open({ multiple: false, title: "Chọn file màu LUT (.cube)", filters: [{ name: "LUT 3D", extensions: ["cube", "CUBE"] }] });
+  if (!f) return;
+  try {
+    rt.info.looks = await invoke("retouch_import_look", { path: f });
+    const n = String(f).split(/[\\/]/).pop().replace(/\.cube$/i, "").trim().toLowerCase();
+    rtUseLook(rt.info.looks.find((x) => x.toLowerCase() === n) || rt.info.looks[rt.info.looks.length - 1]);
+    toast("Đã thêm màu từ file LUT.");
+  } catch (e) { toast("Không đọc được file LUT: " + esc(e), 10000); }
 }
 
 function slider(key, label, min = 0) {
@@ -163,7 +210,13 @@ function renderRtPanel() {
     h += `<details class="rtg" ${rt.closed[g.id] ? "" : "open"} data-g="${g.id}"><summary>${esc(g.title)}<button class="rtreset" data-reset="${g.id}" title="Đặt lại nhóm này">↺</button></summary><div class="rtbody">`;
     if (g.note) h += `<p class="note">${esc(g.note)}</p>`;
     if (g.seg && !rt.info.seg_ready) h += `<p class="note">Cần mô hình tách người (${rt.info.seg_mb} MB, tải một lần).</p><button class="btn sm rtfetch">Tải mô hình tách nền</button>`;
-    if (g.looks) h += `<div class="rtlooks">${RT_LOOKS.map(([n]) => `<button class="chip" data-look="${esc(n)}" aria-pressed="${rt.look === n}">${esc(n)}</button>`).join("")}</div>`;
+    if (g.looks) {
+      h += `<div class="rtlooks">${RT_LOOKS.map(([n]) => `<button class="chip" data-look="${esc(n)}" aria-pressed="${!s.look && rt.look === n}">${esc(n)}</button>`).join("")}</div>`;
+      const mine = rt.info.looks || [];
+      h += `<div class="rtlooks rtmylooks"><span class="note">Màu đã học:</span>${mine.length ? mine.map((n) => `<button class="chip learned" data-mylook="${esc(n)}" aria-pressed="${s.look === n}" title="Bấm để dùng · chuột phải để xoá">★ ${esc(n)}</button>`).join("") : `<span class="note">chưa có</span>`}</div>`;
+      if (s.look) h += slider("lookAmount", "Độ đậm của màu đã học");
+      h += `<div class="row2 rtlookbtns"><button class="btn sm" id="rtLearn" title="Học màu từ các cặp ảnh gốc và ảnh đã sửa bằng app khác">Học màu từ ảnh mẫu…</button><button class="btn sm" id="rtImport" title="Thêm màu từ file LUT .cube (Lightroom, Photoshop, Resolve…)">Nhập LUT (.cube)…</button></div>`;
+    }
     for (const it of g.items) {
       if (it[3] === "pair") h += rtPair(it[0], it[1], it[2]);
       else if (it[2] === "sw") h += rtSwitch(it[0], it[1]);
@@ -213,6 +266,21 @@ function wireRtPanel() {
   for (const b of P.querySelectorAll("#rtMode button")) b.onclick = () => { rt.pro = b.dataset.m === "1"; if (!rt.pro) rtApplyAudience(); renderRtPanel(); rtRender(); };
   for (const b of P.querySelectorAll("#rtAud button")) b.onclick = () => { rt.audience = b.dataset.a; rtApplyAudience(); renderRtPanel(); rtRender(); };
   for (const b of P.querySelectorAll("[data-look]")) b.onclick = () => applyLook(b.dataset.look);
+  for (const b of P.querySelectorAll("[data-mylook]")) {
+    const n = b.dataset.mylook;
+    b.onclick = () => rtUseLook(n);
+    b.oncontextmenu = async (e) => {
+      e.preventDefault();
+      if (!(await ask(`Xoá màu đã học «${n}»?`, { ok: "Xoá" }))) return;
+      try {
+        rt.info.looks = await invoke("retouch_delete_look", { name: n });
+        if (rt.s.look === n) { rt.s.look = ""; rtRender(); }
+        renderRtPanel();
+      } catch (err) { toast("Không xoá được: " + esc(err)); }
+    };
+  }
+  if ($("rtLearn")) $("rtLearn").onclick = rtLearnLook;
+  if ($("rtImport")) $("rtImport").onclick = rtImportLook;
   for (const b of P.querySelectorAll("#rtBg button")) b.onclick = async () => {
     const v = b.dataset.bg;
     if (v !== "keep" && !rt.info.seg_ready && !(await rtFetch())) return;
@@ -230,7 +298,7 @@ function wireRtPanel() {
     if (id === "bg") { rt.s.background = "keep"; rt.s.bgBlur = d.bgBlur; rt.s.bgColor = d.bgColor; }
     else {
       for (const t of RT_TABS) for (const g of t.groups) if (g.id === id) for (const k of rtGroupKeys(g)) rt.s[k] = d[k];
-      if (id === "color") rt.look = "Gốc";
+      if (id === "color") { rt.look = "Gốc"; rt.s.look = ""; rt.s.lookAmount = 100; }
     }
     renderRtPanel(); rtRender();
   };

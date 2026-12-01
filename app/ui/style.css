@@ -390,3 +390,6 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .rtmenu button:hover { background: var(--pencil-soft); }
 #dRetouch { margin: 6px 0; }
 @media (max-width: 900px) { .retouch { grid-template-columns: 1fr; grid-template-rows: 55vh 1fr; } .rtside { border-left: 0; border-top: 1px solid var(--line); } }
+.rtmylooks { align-items: center; }
+.chip.learned { border-style: dashed; }
+.rtlookbtns { display: flex; gap: 6px; margin: 6px 0 2px; flex-wrap: wrap; }

@@ -2468,6 +2468,9 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
         "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95))?),
         "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
+        "retouch_learn_look" => json(retouch_ui::op_learn_look(app, &need(a.source, "source")?, &need(a.dest, "dest")?, &need(a.name, "name")?)?),
+        "retouch_import_look" => json(retouch_ui::op_import_look(app, &need(a.path, "path")?)?),
+        "retouch_delete_look" => json(retouch_ui::op_delete_look(app, &need(a.name, "name")?)?),
         "list_dir" => json(web::list_dir(a.path.as_deref())?),
         "open_path" => {
             let p = need(a.path, "path")?;

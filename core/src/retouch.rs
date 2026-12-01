@@ -111,6 +111,13 @@ pub struct Settings {
     pub bg_blur: f32,
     /// "#rrggbb" for `Background::Color`.
     pub bg_color: String,
+    /// A colour look learned from photo pairs or imported (.cube), by name; empty for none.
+    pub look: String,
+    /// How much of that look, 0–100.
+    pub look_amount: f32,
+    /// The look's table, filled in by the app from `look` (never saved).
+    #[serde(skip)]
+    pub lut: Option<std::sync::Arc<crate::lut::Lut>>,
 }
 
 impl Default for Settings {
@@ -163,6 +170,9 @@ impl Default for Settings {
             background: Background::Keep,
             bg_blur: 50.0,
             bg_color: "#ffffff".into(),
+            look: String::new(),
+            look_amount: 100.0,
+            lut: None,
         }
     }
 }
@@ -2114,6 +2124,10 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
                 }
             }
         }
+    }
+    // A learned look stands for the other app's whole colour work: it goes first.
+    if let Some(l) = &s.lut {
+        l.apply(&mut out, s.look_amount / 100.0);
     }
     if !s.tone_is_identity() {
         let lut = tone_luts(img, s);

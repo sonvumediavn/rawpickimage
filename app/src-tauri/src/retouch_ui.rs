@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 const PREVIEW_LONG: u32 = 1600;
 const PRESETS_FILE: &str = "retouch-presets.json";
+/// Colour looks learned from photo pairs or imported, one .cube file each.
+const LOOKS_DIR: &str = "mau-hoc";
 /// The person mask is refined at most this big, then scaled up (memory on 24 MP+ photos).
 const MASK_LONG: u32 = 3000;
 
@@ -20,6 +22,7 @@ struct State {
     mesh: Mutex<Option<Arc<rawpick_core::mesh::MeshModel>>>,
     parser: Mutex<Option<Arc<retouch::FaceParser>>>,
     inpaint: Mutex<Option<Arc<retouch::MiGan>>>,
+    looks: Mutex<std::collections::HashMap<String, Arc<rawpick_core::lut::Lut>>>,
     /// Newest preview asked for: older ones still running give up.
     ticket: AtomicU32,
 }
@@ -182,12 +185,159 @@ fn write_atomic(out: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+fn looks_dir(app: &App) -> PathBuf {
+    app.data_dir.join(LOOKS_DIR)
+}
+
+/// Names of the learned / imported looks, A→Z.
+pub fn op_looks(app: &App) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(looks_dir(app))
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    (p.extension().map(|x| x.eq_ignore_ascii_case("cube")).unwrap_or(false)).then(|| p.file_stem().map(|s| s.to_string_lossy().to_string())).flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by_key(|s| s.to_lowercase());
+    v
+}
+
+/// The table of a look, read once.
+fn look_lut(app: &App, name: &str) -> Option<Arc<rawpick_core::lut::Lut>> {
+    let mut m = st().looks.lock().unwrap();
+    if let Some(l) = m.get(name) {
+        return Some(l.clone());
+    }
+    let text = std::fs::read_to_string(looks_dir(app).join(format!("{name}.cube"))).ok()?;
+    let l = Arc::new(rawpick_core::lut::Lut::from_cube(&text).ok()?);
+    m.insert(name.to_string(), l.clone());
+    Some(l)
+}
+
+/// The look named in the settings, ready to render.
+fn with_look(app: &App, mut s: Settings) -> Settings {
+    s.lut = if s.look.is_empty() { None } else { look_lut(app, &s.look) };
+    s
+}
+
+/// A name safe as a file name.
+fn look_name(name: &str) -> Result<String, String> {
+    let n: String = name.chars().map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n: String = n.chars().take(60).collect();
+    if n.is_empty() || n.starts_with('.') {
+        return Err("Tên màu không hợp lệ".into());
+    }
+    Ok(n)
+}
+
+fn save_look(app: &App, name: &str, lut: &rawpick_core::lut::Lut) -> Result<(), String> {
+    let dir = looks_dir(app);
+    write_atomic(&dir.join(format!("{name}.cube")), lut.to_cube(name).as_bytes())?;
+    st().looks.lock().unwrap().remove(name);
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct LearnReport {
+    name: String,
+    pairs: usize,
+    /// Files that could not be used, with why.
+    skipped: Vec<String>,
+    looks: Vec<String>,
+}
+
+/// The original for an edited file: the same name, or a name the edited one starts with
+/// ("IMG_1234" for "IMG_1234-Edit", "IMG_1234_1", "IMG_1234 (2)").
+fn original_for<'a>(edited: &Path, originals: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    let stem = edited.file_stem()?.to_string_lossy().to_lowercase();
+    let mut best: Option<(&PathBuf, usize)> = None;
+    for o in originals {
+        let os = o.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if os.is_empty() {
+            continue;
+        }
+        let fits = stem == os || (stem.starts_with(&os) && stem[os.len()..].starts_with(|c: char| "-_ .(".contains(c)));
+        // The same name in RAW and JPG: prefer the JPG/TIFF the photographer sees, then RAW.
+        let rank = os.len() * 2 + usize::from(!rawpick_core::preview::is_raw(o));
+        if fits && best.map(|(_, r)| rank > r).unwrap_or(true) {
+            best = Some((o, rank));
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+fn photos_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("Không mở được thư mục {}: {e}", dir.display()))?;
+    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && rawpick_core::preview::is_supported(p)).collect();
+    v.sort();
+    Ok(v)
+}
+
+/// Learn a colour look from the photos in `edited_dir` and their originals in `orig_dir`.
+pub fn op_learn_look(app: &Arc<App>, orig_dir: &str, edited_dir: &str, name: &str) -> Result<LearnReport, String> {
+    let name = look_name(name)?;
+    let originals = photos_in(Path::new(orig_dir))?;
+    let edited = photos_in(Path::new(edited_dir))?;
+    if edited.is_empty() {
+        return Err("Thư mục ảnh đã sửa không có ảnh nào".into());
+    }
+    let on_step = emitter(app, None);
+    let mut fit = rawpick_core::lut::Fitter::default();
+    let mut skipped = vec![];
+    let n = edited.len();
+    for (k, e) in edited.iter().enumerate() {
+        on_step(k, n, "Đang học màu từ ảnh mẫu");
+        let fname = e.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let Some(o) = original_for(e, &originals) else {
+            skipped.push(format!("{fname}: không thấy ảnh gốc cùng tên"));
+            continue;
+        };
+        let load = |p: &Path| preview::load(p, 1024).map(|pv| pv.rgb).map_err(|e| format!("{e:#}"));
+        match (load(o), load(e)) {
+            (Ok(a), Ok(b)) => {
+                if let Err(why) = fit.add(&a, &b) {
+                    skipped.push(format!("{fname}: {why}"));
+                }
+            }
+            (Err(why), _) | (_, Err(why)) => skipped.push(format!("{fname}: {why}")),
+        }
+    }
+    on_step(n, n, "Đang học màu từ ảnh mẫu");
+    if fit.pairs == 0 {
+        return Err(format!("Không có cặp ảnh nào dùng được. {}", skipped.first().cloned().unwrap_or_default()));
+    }
+    save_look(app, &name, &fit.finish())?;
+    Ok(LearnReport { name, pairs: fit.pairs, skipped, looks: op_looks(app) })
+}
+
+/// Bring in a .cube look made elsewhere (Lightroom, Photoshop, Resolve…).
+pub fn op_import_look(app: &App, path: &str) -> Result<Vec<String>, String> {
+    let p = Path::new(path);
+    let text = std::fs::read_to_string(p).map_err(|e| format!("Không đọc được file: {e}"))?;
+    let lut = rawpick_core::lut::Lut::from_cube(&text).map_err(|e| format!("{e:#}"))?;
+    let name = look_name(&p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())?;
+    save_look(app, &name, &lut)?;
+    Ok(op_looks(app))
+}
+
+pub fn op_delete_look(app: &App, name: &str) -> Result<Vec<String>, String> {
+    let name = look_name(name)?;
+    let _ = std::fs::remove_file(looks_dir(app).join(format!("{name}.cube")));
+    st().looks.lock().unwrap().remove(&name);
+    Ok(op_looks(app))
+}
+
 #[derive(Serialize)]
 pub struct Info {
     seg_ready: bool,
     seg_mb: u64,
     faces_ok: bool,
     presets: serde_json::Value,
+    looks: Vec<String>,
     defaults: Settings,
     quick: Settings,
 }
@@ -198,6 +348,7 @@ pub fn op_info(app: &Arc<App>) -> Info {
         seg_mb: retouch::SEG_BYTES / 1_000_000,
         faces_ok: detector(app).is_some(),
         presets: op_presets(app),
+        looks: op_looks(app),
         defaults: Settings::default(),
         quick: Settings::quick(),
     }
@@ -224,6 +375,7 @@ pub struct PreviewOut {
 }
 
 pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<PreviewOut, String> {
+    let s = with_look(app, s);
     let ticket = st().ticket.fetch_add(1, Ordering::SeqCst) + 1;
     let (path, work) = photo_path(app, id, idx)?;
     let key = rawpick_core::analyze::file_key(&path);
@@ -304,6 +456,7 @@ fn out_dir_for(source: &Path) -> PathBuf {
 }
 
 pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: u8) -> Result<SaveReport, String> {
+    let s = with_look(app, s);
     let (paths, source) = {
         let map = app.sessions.lock().unwrap();
         let sess = map.get(&id).ok_or("Phiên đã đóng")?;
