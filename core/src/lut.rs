@@ -207,6 +207,55 @@ impl Acc {
         self.w.iter().sum()
     }
 
+    /// Weights summed over each grid point and its 26 neighbours.
+    fn blurred(&self, n: usize) -> Vec<f32> {
+        (0..n * n * n)
+            .map(|i| {
+                let (r, g, b) = ((i % n) as i64, ((i / n) % n) as i64, (i / (n * n)) as i64);
+                let mut s = 0.0;
+                for db in -1..=1i64 {
+                    for dg in -1..=1i64 {
+                        for dr in -1..=1i64 {
+                            let (rr, gg, bb) = (r + dr, g + dg, b + db);
+                            if rr >= 0 && gg >= 0 && bb >= 0 && rr < n as i64 && gg < n as i64 && bb < n as i64 {
+                                s += self.w[((bb as usize * n) + gg as usize) * n + rr as usize];
+                            }
+                        }
+                    }
+                }
+                s
+            })
+            .collect()
+    }
+}
+
+/// How much of each colour was skin (0..1), from the skin and the other samples around it.
+fn skin_share(skin: &Acc, rest: &Acc, n: usize) -> Vec<f32> {
+    let (ws, wr) = (skin.blurred(n), rest.blurred(n));
+    ws.iter().zip(&wr).map(|(s, r)| if s + r > 0.0 { s / (s + r) } else { 0.0 }).collect()
+}
+
+/// The skin samples worth learning from. The parser takes a little background for skin
+/// (between an arm and the body, along the hairline), and where the background has many
+/// times more pixels of a colour those few are most likely background: they would teach skin
+/// the background's look (olive brows and shadows turned green). Skin of such colours follows
+/// the skin colours around it instead.
+fn true_skin(skin: &Acc, rest: &Acc, n: usize) -> Acc {
+    let share = skin_share(skin, rest, n);
+    let mut out = skin.clone();
+    for (i, sh) in share.iter().enumerate() {
+        let t = ((sh - 0.04) / 0.12).clamp(0.0, 1.0);
+        let keep = t * t * (3.0 - 2.0 * t);
+        out.w[i] *= keep;
+        for ch in 0..3 {
+            out.off[i][ch] *= keep;
+        }
+    }
+    out
+}
+
+impl Acc {
+
     /// Trilinear splat of every sample, each counted `wt(i, sample)`.
     fn splat(&mut self, n: usize, pts: &[Sample], wt: impl Fn(usize, &Sample) -> f32) {
         let k = (n - 1) as f32;
@@ -351,7 +400,7 @@ impl Fitter {
                 k.splat(17, &pts, |i, p| wts[i] * p.s);
                 // Judged by its own data only: a colour few skin pixels had (brows, lashes) is
                 // not taken for the background's.
-                k.solve(17, SMOOTH_SKIN)
+                true_skin(&k, &r, 17).solve(17, SMOOTH_SKIN)
             });
             let e2 = |l: &Lut, p: &Sample| {
                 let m = l.at(p.c);
@@ -393,35 +442,15 @@ impl Fitter {
         let rest = self.rest.solve(n, SMOOTH);
         // Colours few skin pixels had follow the skin around them, never the background's look
         // for that colour (which turned brows green).
-        let skin = self.skin.solve(n, SMOOTH_SKIN);
+        let skin = true_skin(&self.skin, &self.rest, n).solve(n, SMOOTH_SKIN);
         // Colours that were mostly skin follow the skin table in the other one too: skin the
         // parser does not reach (arms, legs, small faces) does not get the background's look.
         // Where skin and background shared a colour, skin wins: a background a little less
         // green is better than skin turned green.
-        let blur = |w: &[f32]| -> Vec<f32> {
-            (0..n * n * n)
-                .map(|i| {
-                    let (r, g, b) = ((i % n) as i64, ((i / n) % n) as i64, (i / (n * n)) as i64);
-                    let mut s = 0.0;
-                    for db in -1..=1i64 {
-                        for dg in -1..=1i64 {
-                            for dr in -1..=1i64 {
-                                let (rr, gg, bb) = (r + dr, g + dg, b + db);
-                                if rr >= 0 && gg >= 0 && bb >= 0 && rr < n as i64 && gg < n as i64 && bb < n as i64 {
-                                    s += w[((bb as usize * n) + gg as usize) * n + rr as usize];
-                                }
-                            }
-                        }
-                    }
-                    s
-                })
-                .collect()
-        };
-        let (wr, ws) = (blur(&self.rest.w), blur(&self.skin.w));
+        let share = skin_share(&self.skin, &self.rest, n);
         let mut mixed = rest;
-        for i in 0..n * n * n {
-            let share = if ws[i] + wr[i] > 0.0 { ws[i] / (ws[i] + wr[i]) } else { 0.0 };
-            let t = ((share - 0.15) / 0.35).clamp(0.0, 1.0);
+        for (i, sh) in share.iter().enumerate() {
+            let t = ((sh - 0.15) / 0.35).clamp(0.0, 1.0);
             let t = t * t * (3.0 - 2.0 * t);
             for ch in 0..3 {
                 mixed.d[i][ch] += (skin.d[i][ch] - mixed.d[i][ch]) * t;
@@ -800,6 +829,79 @@ mod tests {
         // Unseen colours stay sensible (no wild jumps).
         let o = lut.at([0.02, 0.98, 0.02]);
         assert!(o.iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn skin_data_of_background_colours_is_left_out() {
+        // Weights as in a real pair: skin dense at a few colours with a long thin tail, and a
+        // few background pixels inside the skin map at olive colours the background has thirty
+        // times more of, which the edit turns green.
+        let n = 17;
+        let idx = |r: usize, g: usize, b: usize| (b * n + g) * n + r;
+        let put = |a: &mut Acc, i: usize, w: f32, d: [f32; 3]| {
+            a.w[i] += w;
+            for ch in 0..3 {
+                a.off[i][ch] += w * d[ch];
+            }
+        };
+        let (whiten, green) = ([0.12, 0.12, 0.2], [-0.16, -0.07, -0.1]);
+        let (mut skin, mut rest) = (Acc::new(n), Acc::new(n));
+        for r in 3..15 {
+            for g in 3..15 {
+                for b in 2..12 {
+                    put(&mut skin, idx(r, g, b), 0.3, whiten);
+                    if (10..13).contains(&r) && (8..11).contains(&g) && (6..9).contains(&b) {
+                        put(&mut skin, idx(r, g, b), 100.0, whiten);
+                    }
+                    if (5..8).contains(&r) && (5..8).contains(&g) && (3..6).contains(&b) {
+                        put(&mut skin, idx(r, g, b), 5.0, green);
+                        put(&mut rest, idx(r, g, b), 170.0, green);
+                    }
+                }
+            }
+        }
+        let c = [6.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0];
+        let greener = |l: &Lut| {
+            let m = l.at(c);
+            (m[1] - m[0]) - (c[1] - c[0])
+        };
+        let plain = greener(&skin.solve(n, SMOOTH_SKIN));
+        let kept = greener(&true_skin(&skin, &rest, n).solve(n, SMOOTH_SKIN));
+        assert!(plain > 0.03, "the case should show the old fault: {plain}");
+        assert!(kept <= 0.01, "skin of an olive colour still turns green: {kept} (was {plain})");
+    }
+
+    #[test]
+    fn background_taken_for_skin_does_not_teach_skin() {
+        let (w, h) = (400u32, 300u32);
+        let px = |c: [f32; 3]| image::Rgb([(c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8]);
+        // Tan skin on the left, an olive background on the right that the edit turns green.
+        let tan = |t: f32| [0.70 + t, 0.55 + t, 0.40 + t];
+        let olive = |t: f32| [0.42 + t, 0.40 + t, 0.26 + t];
+        let skin_look = |c: [f32; 3]| [(c[0] * 1.08 + 0.03).min(1.0), (c[1] * 1.04 + 0.03).min(1.0), (c[2] * 1.1 + 0.06).min(1.0)];
+        let bg_look = |c: [f32; 3]| [c[0] * 0.9, (c[1] * 1.1).min(1.0), c[2] * 0.85];
+        // Grain, as in a photo: the colours of each side spread over many grid points.
+        let grain = |x: u32, y: u32, k: u32| ((x.wrapping_mul(7919) ^ y.wrapping_mul(104_729) ^ k.wrapping_mul(1_299_709)).wrapping_mul(2_654_435_761) >> 22) as f32 / 1024.0 - 0.5;
+        let col = |x: u32, y: u32| {
+            let t = y as f32 / h as f32 * 0.2;
+            let c = if x < w / 2 { tan(t) } else { olive(t) };
+            [c[0] + 0.12 * grain(x, y, 1), c[1] + 0.12 * grain(x, y, 2), c[2] + 0.12 * grain(x, y, 3)]
+        };
+        let a = RgbImage::from_fn(w, h, |x, y| px(col(x, y)));
+        let b = RgbImage::from_fn(w, h, |x, y| px(if x < w / 2 { skin_look(col(x, y)) } else { bg_look(col(x, y)) }));
+        // The parser reaches a little past the skin, into the background.
+        let mask = GrayImage::from_fn(w, h, |x, _| image::Luma([if x < w / 2 + 12 { 255 } else { 0 }]));
+        let mut f = Fitter::default();
+        f.add(&a, &b, Some(&mask)).unwrap();
+        let look = f.finish();
+        let skin = look.skin.expect("a skin table");
+        let o = olive(0.1);
+        let k = skin.at(o);
+        // Skin of that colour (an olive brow, a shadow) must not turn green.
+        assert!(k[1] - k[0] <= o[1] - o[0] + 0.02, "skin table greens olive: {:?} -> {:?}", o, k);
+        // The background still gets its look.
+        let near = |got: [f32; 3], want: [f32; 3]| (0..3).all(|c| (got[c] - want[c]).abs() < 0.03);
+        assert!(near(look.rest.at(o), bg_look(o)), "background {:?} vs {:?}", look.rest.at(o), bg_look(o));
     }
 
     #[test]
