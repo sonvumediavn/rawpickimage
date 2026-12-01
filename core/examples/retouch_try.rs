@@ -6,7 +6,14 @@ use std::time::Instant;
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let img = image::open(&a[1])?.to_rgb8();
-    let s: Settings = match a.get(4) { Some(j) => serde_json::from_str(j)?, None => Settings::quick() };
+    let mut s: Settings = match a.get(4) { Some(j) => serde_json::from_str(j)?, None => Settings::quick() };
+    // LOOK=/path/name: a learned look (name.cube, and name.skin.cube when there is one).
+    if let Ok(l) = std::env::var("LOOK") {
+        let read = |f: String| std::fs::read_to_string(f).ok().and_then(|t| rawpick_core::lut::Lut::from_cube(&t).ok()).map(std::sync::Arc::new);
+        s.lut = read(format!("{l}.cube"));
+        s.lut_skin = read(format!("{l}.skin.cube"));
+        s.look = "x".into();
+    }
     let t = Instant::now();
     let det = FaceDetector::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/face_detection_yunet_2023mar.onnx")))?;
     let faces = det.detect(&img, 0.6)?;

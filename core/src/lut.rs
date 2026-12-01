@@ -20,6 +20,12 @@ pub const N: usize = 33;
 const FIT_LONG: u32 = 640;
 /// Side the two photos are compared at to tell they are the same picture.
 const CHECK_LONG: u32 = 64;
+/// How strongly the grid is smoothed: a grid point with average data keeps ~75 % of its own,
+/// smooth enough that noise and small mismatches in the pairs do not make blotches.
+const SMOOTH: f32 = 0.06;
+/// Skin is smoothed much more: a skin look is close to one tone curve and colour balance for
+/// all skin, so brows and shadowed skin follow the lit skin instead of keeping a colour cast.
+const SMOOTH_SKIN: f32 = 1.5;
 /// A pixel this far (0–1 RGB) from what its colour does in the rest of the photo counts half.
 const AGREE: f32 = 0.05;
 
@@ -237,25 +243,18 @@ impl Acc {
         }
     }
 
-    /// The table: data where the photos had colours, smooth fill elsewhere. With a `prior`,
-    /// colours far from any data drift to what the prior does instead of to "no change".
-    fn solve(&self, n: usize, prior: Option<&Lut>) -> Lut {
+    /// The table: data where the photos had colours, smooth fill elsewhere; `smooth` is how
+    /// strongly each grid point is pulled toward its neighbours.
+    fn solve(&self, n: usize, smooth: f32) -> Lut {
         let total = self.total();
         let used = self.w.iter().filter(|v| **v > 0.0).count().max(1);
-        // How strongly neighbours pull: a grid point with average data keeps ~75 % of its own,
-        // smooth enough that noise and small mismatches in the pairs do not make blotches.
-        let lambda = 0.06 * total / used as f32;
-        // Weak: near the data its own neighbours lead, far from it (several grid steps) the prior.
-        let mu = if prior.is_some() { 0.1 * lambda } else { 0.0 };
-        let ident = Lut::identity(n);
-        let pri: Vec<[f32; 3]> = match prior {
-            Some(p) => p.d.iter().zip(&ident.d).map(|(a, b)| [a[0] - b[0], a[1] - b[1], a[2] - b[2]]).collect(),
-            None => vec![[0.0; 3]; n * n * n],
-        };
+        let lambda = smooth * total / used as f32;
         let data: Vec<[f32; 3]> = self.w.iter().zip(&self.off).map(|(w, o)| if *w > 0.0 { [o[0] / w, o[1] / w, o[2] / w] } else { [0.0; 3] }).collect();
-        let mut cur = if prior.is_some() { pri.clone() } else { data.clone() };
+        let mut cur = data.clone();
+        // A stiffer grid settles more slowly.
+        let rounds = if smooth > 0.2 { 900 } else { 300 };
         let idx = |r: usize, g: usize, b: usize| (b * n + g) * n + r;
-        for _ in 0..300 {
+        for _ in 0..rounds {
             let next: Vec<[f32; 3]> = (0..n * n * n)
                 .into_par_iter()
                 .map(|i| {
@@ -275,17 +274,17 @@ impl Acc {
                     if b > 0 { add(idx(r, g, b - 1)); }
                     if b + 1 < n { add(idx(r, g, b + 1)); }
                     let c = self.w[i];
-                    let den = c + lambda * m + mu;
+                    let den = c + lambda * m;
                     let mut o = [0f32; 3];
                     for ch in 0..3 {
-                        o[ch] = (c * data[i][ch] + lambda * s[ch] + mu * pri[i][ch]) / den.max(1e-12);
+                        o[ch] = (c * data[i][ch] + lambda * s[ch]) / den.max(1e-12);
                     }
                     o
                 })
                 .collect();
             cur = next;
         }
-        let mut lut = ident;
+        let mut lut = Lut::identity(n);
         for (v, o) in lut.d.iter_mut().zip(&cur) {
             for ch in 0..3 {
                 v[ch] = (v[ch] + o[ch]).clamp(0.0, 1.0);
@@ -333,10 +332,11 @@ impl Fitter {
             return Err(format!("hai ảnh không khớp nhau (độ giống {:.2})", corr));
         }
         let a = small(src, FIT_LONG);
-        let b = crate::metrics::resize(dst, a.width(), a.height());
+        let b = align(&a, &crate::metrics::resize(dst, a.width(), a.height()));
         let sk = skin.map(|m| image::imageops::resize(m, a.width(), a.height(), image::imageops::FilterType::Triangle));
         let pts = samples(&a, &b, sk.as_ref());
         let has_skin = pts.iter().filter(|p| p.s > 0.5).count() > 200;
+        let both = |p: &Sample, rest: f32, skin: f32| (p.r * rest + p.s * skin) / (p.r + p.s).max(1e-6);
         // Some pixels do not follow the look: retouched skin, a slimmer face or arm (skin in
         // one is background in the other), text or logos laid on top. Fit this pair alone
         // coarsely, then count each pixel by how well it agrees, a few times over: the fit
@@ -344,14 +344,14 @@ impl Fitter {
         let mut wts: Vec<f32> = pts.iter().map(|p| p.w).collect();
         for _ in 0..4 {
             let mut r = Acc::new(17);
-            r.splat(17, &pts, |i, p| wts[i] * (1.0 - p.s));
-            let rough = r.solve(17, None);
+            r.splat(17, &pts, |i, p| wts[i] * p.r);
+            let rough = r.solve(17, SMOOTH);
             let rough_skin = has_skin.then(|| {
                 let mut k = Acc::new(17);
                 k.splat(17, &pts, |i, p| wts[i] * p.s);
                 // Judged by its own data only: a colour few skin pixels had (brows, lashes) is
                 // not taken for the background's.
-                k.solve(17, None)
+                k.solve(17, SMOOTH_SKIN)
             });
             let e2 = |l: &Lut, p: &Sample| {
                 let m = l.at(p.c);
@@ -361,7 +361,7 @@ impl Fitter {
                 .iter()
                 .map(|p| {
                     let e = match &rough_skin {
-                        Some(k) => (1.0 - p.s) * e2(&rough, p) + p.s * e2(k, p),
+                        Some(k) => both(p, e2(&rough, p), e2(k, p)),
                         None => e2(&rough, p),
                     };
                     p.w / (1.0 + e / (AGREE * AGREE))
@@ -369,7 +369,7 @@ impl Fitter {
                 .collect();
         }
         let n = self.n;
-        self.rest.splat(n, &pts, |i, p| wts[i] * (1.0 - p.s));
+        self.rest.splat(n, &pts, |i, p| wts[i] * p.r);
         self.skin.splat(n, &pts, |i, p| wts[i] * p.s);
         self.pairs += 1;
         Ok(())
@@ -388,10 +388,12 @@ impl Fitter {
                     all.off[i][ch] += self.skin.off[i][ch];
                 }
             }
-            return Look { rest: all.solve(n, None), skin: None };
+            return Look { rest: all.solve(n, SMOOTH), skin: None };
         }
-        let rest = self.rest.solve(n, None);
-        let skin = self.skin.solve(n, Some(&rest));
+        let rest = self.rest.solve(n, SMOOTH);
+        // Colours few skin pixels had follow the skin around them, never the background's look
+        // for that colour (which turned brows green).
+        let skin = self.skin.solve(n, SMOOTH_SKIN);
         // Colours that were mostly skin follow the skin table in the other one too: skin the
         // parser does not reach (arms, legs, small faces) does not get the background's look.
         // Where skin and background shared a colour, skin wins: a background a little less
@@ -429,12 +431,35 @@ impl Fitter {
     }
 }
 
-/// One pixel of a pair: its colour before and after, how much it is trusted, how much skin.
+/// One pixel of a pair: its colour before and after, how much it is trusted, and how much it
+/// teaches the skin table (`s`) and the other one (`r`).
 struct Sample {
     c: [f32; 3],
     q: [f32; 3],
     w: f32,
     s: f32,
+    r: f32,
+}
+
+/// Min (`max` false) or max filter over a square of radius `r`.
+fn morph(m: &GrayImage, r: u32, max: bool) -> GrayImage {
+    let (w, h) = (m.width() as i64, m.height() as i64);
+    let pick = |a: u8, b: u8| if max { a.max(b) } else { a.min(b) };
+    let pass = |src: &GrayImage, horiz: bool| {
+        GrayImage::from_fn(w as u32, h as u32, |x, y| {
+            let mut v = src.get_pixel(x, y)[0];
+            for d in 1..=r as i64 {
+                for s in [-d, d] {
+                    let (xx, yy) = if horiz { (x as i64 + s, y as i64) } else { (x as i64, y as i64 + s) };
+                    if xx >= 0 && yy >= 0 && xx < w && yy < h {
+                        v = pick(v, src.get_pixel(xx as u32, yy as u32)[0]);
+                    }
+                }
+            }
+            image::Luma([v])
+        })
+    };
+    pass(&pass(m, true), false)
 }
 
 /// Box mean of a w × h plane, radius r (clamped at the borders).
@@ -465,6 +490,184 @@ fn box_mean(d: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         out
     };
     pass(&pass(d, true), false)
+}
+
+/// Brightness with its local mean taken out and its local contrast set to 1: the same for
+/// both photos of a pair however differently they are graded.
+fn detail(img: &RgbImage) -> Vec<f32> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let l: Vec<f32> = img.pixels().map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect();
+    let m = box_mean(&l, w, h, 3);
+    let q = box_mean(&l.iter().map(|v| v * v).collect::<Vec<_>>(), w, h, 3);
+    (0..w * h).map(|i| (l[i] - m[i]) / ((q[i] - m[i] * m[i]).max(0.0).sqrt() + 0.02)).collect()
+}
+
+fn half(img: &RgbImage) -> RgbImage {
+    let (w, h) = ((img.width() / 2).max(1), (img.height() / 2).max(1));
+    RgbImage::from_fn(w, h, |x, y| {
+        let mut s = [0u32; 3];
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let p = img.get_pixel((2 * x + dx).min(img.width() - 1), (2 * y + dy).min(img.height() - 1));
+            for c in 0..3 {
+                s[c] += p[c] as u32;
+            }
+        }
+        image::Rgb([(s[0] / 4) as u8, (s[1] / 4) as u8, (s[2] / 4) as u8])
+    })
+}
+
+/// `b` moved onto `a`: the other app may have slimmed a face, a jaw or an arm, so the same
+/// spot sits at slightly different places in the two photos. Block matching on detail, coarse
+/// to fine, then a smooth field of moves.
+fn align(a: &RgbImage, b: &RgbImage) -> RgbImage {
+    const BLOCK: usize = 8;
+    const WIN: i64 = 6;
+    let mut pa = vec![a.clone()];
+    let mut pb = vec![b.clone()];
+    while pa.last().unwrap().width().min(pa.last().unwrap().height()) >= 120 && pa.len() < 4 {
+        let (na, nb) = (half(pa.last().unwrap()), half(pb.last().unwrap()));
+        pa.push(na);
+        pb.push(nb);
+    }
+    // Moves per block, at the current level's scale.
+    let mut flow: Vec<[f32; 2]> = vec![];
+    let (mut gw, mut gh) = (0usize, 0usize);
+    for lv in (0..pa.len()).rev() {
+        let (w, h) = (pa[lv].width() as usize, pa[lv].height() as usize);
+        let (fa, fb) = (detail(&pa[lv]), detail(&pb[lv]));
+        let (nw, nh) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
+        // Start from the coarser level's moves (twice as long here).
+        let init: Vec<[f32; 2]> = (0..nw * nh)
+            .map(|i| {
+                if flow.is_empty() {
+                    return [0.0, 0.0];
+                }
+                let (bx, by) = (i % nw, i / nw);
+                let (cx, cy) = (((bx as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (gw - 1) as f32), ((by as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (gh - 1) as f32));
+                let (x0, y0) = (cx.floor() as usize, cy.floor() as usize);
+                let (x1, y1) = ((x0 + 1).min(gw - 1), (y0 + 1).min(gh - 1));
+                let (tx, ty) = (cx - x0 as f32, cy - y0 as f32);
+                let f = |x: usize, y: usize, k: usize| flow[y * gw + x][k];
+                let mut o = [0f32; 2];
+                for k in 0..2 {
+                    o[k] = 2.0 * ((f(x0, y0, k) * (1.0 - tx) + f(x1, y0, k) * tx) * (1.0 - ty) + (f(x0, y1, k) * (1.0 - tx) + f(x1, y1, k) * tx) * ty);
+                }
+                o
+            })
+            .collect();
+        let reach: i64 = if lv + 1 == pa.len() { 5 } else { 2 };
+        let mut next: Vec<[f32; 2]> = (0..nw * nh)
+            .into_par_iter()
+            .map(|i| {
+                let (bx, by) = (i % nw, i / nw);
+                let (cx, cy) = ((bx * BLOCK + BLOCK / 2) as i64, (by * BLOCK + BLOCK / 2) as i64);
+                let (ix, iy) = (init[i][0].round() as i64, init[i][1].round() as i64);
+                // Flat blocks (sky, bokeh, plain skin) say nothing: they keep the coarse move.
+                let mut tex = 0f32;
+                let mut cnt = 0f32;
+                for y in (cy - WIN).max(0)..(cy + WIN + 1).min(h as i64) {
+                    for x in (cx - WIN).max(0)..(cx + WIN + 1).min(w as i64) {
+                        tex += fa[y as usize * w + x as usize].abs();
+                        cnt += 1.0;
+                    }
+                }
+                let a_lum = |x: i64, y: i64| {
+                    let p = pa[lv].get_pixel(x as u32, y as u32);
+                    (p[0] as f32 + p[1] as f32 + p[2] as f32) / 765.0
+                };
+                let mut spread = (0f32, 0f32, 0f32);
+                for y in (cy - WIN).max(0)..(cy + WIN + 1).min(h as i64) {
+                    for x in (cx - WIN).max(0)..(cx + WIN + 1).min(w as i64) {
+                        let v = a_lum(x, y);
+                        spread = (spread.0 + v, spread.1 + v * v, spread.2 + 1.0);
+                    }
+                }
+                let sd = (spread.1 / spread.2 - (spread.0 / spread.2).powi(2)).max(0.0).sqrt();
+                if cnt == 0.0 || sd < 0.03 || tex / cnt < 0.3 {
+                    return init[i];
+                }
+                let mut best = (f32::MAX, init[i]);
+                for dy in -reach..=reach {
+                    for dx in -reach..=reach {
+                        let (mx, my) = (ix + dx, iy + dy);
+                        let mut cost = 0f32;
+                        let mut n = 0f32;
+                        for y in (cy - WIN).max(0)..(cy + WIN + 1).min(h as i64) {
+                            for x in (cx - WIN).max(0)..(cx + WIN + 1).min(w as i64) {
+                                let (sx, sy) = (x + mx, y + my);
+                                if sx < 0 || sy < 0 || sx >= w as i64 || sy >= h as i64 {
+                                    continue;
+                                }
+                                cost += (fa[y as usize * w + x as usize] - fb[sy as usize * w + sx as usize]).abs();
+                                n += 1.0;
+                            }
+                        }
+                        if n < cnt * 0.6 {
+                            continue;
+                        }
+                        // A little pull toward the coarse move: ties go to the smooth answer.
+                        let c = cost / n + 0.02 * ((dx * dx + dy * dy) as f32).sqrt();
+                        if c < best.0 {
+                            best = (c, [mx as f32, my as f32]);
+                        }
+                    }
+                }
+                best.1
+            })
+            .collect();
+        // Median of each 3 × 3 neighbourhood: one wrong block does not tear the picture.
+        let med: Vec<[f32; 2]> = (0..nw * nh)
+            .map(|i| {
+                let (bx, by) = ((i % nw) as i64, (i / nw) as i64);
+                let mut o = [0f32; 2];
+                for k in 0..2 {
+                    let mut v: Vec<f32> = vec![];
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let (x, y) = (bx + dx, by + dy);
+                            if x >= 0 && y >= 0 && x < nw as i64 && y < nh as i64 {
+                                v.push(next[y as usize * nw + x as usize][k]);
+                            }
+                        }
+                    }
+                    v.sort_by(|p, q| p.partial_cmp(q).unwrap());
+                    o[k] = v[v.len() / 2];
+                }
+                o
+            })
+            .collect();
+        next = med;
+        flow = next;
+        gw = nw;
+        gh = nh;
+    }
+    // Pixel moves from the block moves, and b sampled there.
+    let (w, h) = (a.width(), a.height());
+    RgbImage::from_fn(w, h, |x, y| {
+        let (cx, cy) = (((x as f32 + 0.5) / BLOCK as f32 - 0.5).clamp(0.0, (gw - 1) as f32), ((y as f32 + 0.5) / BLOCK as f32 - 0.5).clamp(0.0, (gh - 1) as f32));
+        let (x0, y0) = (cx.floor() as usize, cy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(gw - 1), (y0 + 1).min(gh - 1));
+        let (tx, ty) = (cx - x0 as f32, cy - y0 as f32);
+        let f = |xx: usize, yy: usize, k: usize| flow[yy * gw + xx][k];
+        let m = |k: usize| (f(x0, y0, k) * (1.0 - tx) + f(x1, y0, k) * tx) * (1.0 - ty) + (f(x0, y1, k) * (1.0 - tx) + f(x1, y1, k) * tx) * ty;
+        sample_rgb(b, x as f32 + m(0), y as f32 + m(1))
+    })
+}
+
+fn sample_rgb(img: &RgbImage, x: f32, y: f32) -> image::Rgb<u8> {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let (x, y) = (x.clamp(0.0, w - 1.0), y.clamp(0.0, h - 1.0));
+    let (x0, y0) = (x as u32, y as u32);
+    let (x1, y1) = ((x0 + 1).min(img.width() - 1), (y0 + 1).min(img.height() - 1));
+    let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+    let (p, q, r, s) = (img.get_pixel(x0, y0), img.get_pixel(x1, y0), img.get_pixel(x0, y1), img.get_pixel(x1, y1));
+    let mut o = [0u8; 3];
+    for c in 0..3 {
+        let top = p[c] as f32 * (1.0 - tx) + q[c] as f32 * tx;
+        let bot = r[c] as f32 * (1.0 - tx) + s[c] as f32 * tx;
+        o[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    image::Rgb(o)
 }
 
 /// How well the detail of the two photos lines up around each pixel (1 = the same, near 0 where
@@ -505,6 +708,11 @@ fn samples(a: &RgbImage, b: &RgbImage, skin: Option<&GrayImage>) -> Vec<Sample> 
         (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0
     };
     let lined = alignment(a, b);
+    // Outlines move when the other app slims a face, a jaw or an arm: near the skin's edge a
+    // pixel may be skin in one photo and background in the other, so it teaches neither table.
+    let band = ((w.max(h) as f32) * 0.008).round().max(1.0) as u32;
+    let inner = skin.map(|m| morph(m, band, false));
+    let outer = skin.map(|m| morph(m, band, true));
     let mut v = Vec::with_capacity(w * h);
     for y in 1..h.saturating_sub(1) {
         for x in 1..w.saturating_sub(1) {
@@ -519,8 +727,9 @@ fn samples(a: &RgbImage, b: &RgbImage, skin: Option<&GrayImage>) -> Vec<Sample> 
                 wt *= 0.2;
             }
             let f = |c: u8| c as f32 / 255.0;
-            let s = skin.map(|m| m.get_pixel(x as u32, y as u32)[0] as f32 / 255.0).unwrap_or(0.0);
-            v.push(Sample { c: [f(p[0]), f(p[1]), f(p[2])], q: [f(q[0]), f(q[1]), f(q[2])], w: wt, s });
+            let at = |m: &Option<GrayImage>| m.as_ref().map(|m| m.get_pixel(x as u32, y as u32)[0] as f32 / 255.0).unwrap_or(0.0);
+            let (s, r) = (at(&inner), 1.0 - at(&outer));
+            v.push(Sample { c: [f(p[0]), f(p[1]), f(p[2])], q: [f(q[0]), f(q[1]), f(q[2])], w: wt, s, r });
         }
     }
     v
