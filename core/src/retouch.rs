@@ -929,9 +929,9 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         if hl > 0.0 {
             let c = z.contour.d[i] * m;
             if c > 0.0 {
-                yy += (1.0 - yy) * 0.2 * hl * c;
+                yy += (1.0 - yy) * 0.12 * hl * c;
             } else {
-                yy *= 1.0 + 0.09 * hl * c;
+                yy *= 1.0 + 0.06 * hl * c;
             }
         }
         if bev > 0.0 {
@@ -1182,23 +1182,25 @@ fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
     for side in [-1.0f32, 1.0] {
         let eye = if side < 0.0 { g.eyes[0] } else { g.eyes[1] };
         let inward = (-g.ux.0 * side, -g.ux.1 * side);
-        let mv = |k: f32, push_ed: f32| (inward.0 * push_ed * ed * k, inward.1 * push_ed * ed * k);
+        // A face turned away shows less of one side: push that side less.
+        let seen = (((eye.0 - g.nose.0).powi(2) + (eye.1 - g.nose.1).powi(2)).sqrt() / (0.55 * ed)).clamp(0.3, 1.0);
+        let mv = |k: f32, push_ed: f32| (inward.0 * push_ed * ed * k * seen, inward.1 * push_ed * ed * k * seen);
         let slim = pick(s.slim_left, s.slim_right, side);
         if slim > 0.0 {
-            push(img, g.at(mm, side * 0.98, -0.05), mv(slim, 0.13), 0.8 * ed);
-            push(img, g.at(mm, side * 0.72, -0.62), mv(slim, 0.10), 0.62 * ed);
+            push(img, g.at(mm, side * 0.98, -0.05), mv(slim, 0.09), 0.8 * ed);
+            push(img, g.at(mm, side * 0.72, -0.62), mv(slim, 0.07), 0.62 * ed);
         }
         let tp = pick(s.temples_left, s.temples_right, side);
         if tp > 0.0 {
-            push(img, g.at(eye, side * 0.55, 0.55), mv(tp, -0.07), 0.5 * ed);
+            push(img, g.at(eye, side * 0.55, 0.55), mv(tp, -0.045), 0.5 * ed);
         }
         let ck = pick(s.cheek_left, s.cheek_right, side);
         if ck > 0.0 {
-            push(img, g.at(eye, side * 0.62, -0.38), mv(ck, 0.09), 0.5 * ed);
+            push(img, g.at(eye, side * 0.62, -0.38), mv(ck, 0.05), 0.5 * ed);
         }
         let cn = pick(s.chin_left, s.chin_right, side);
         if cn > 0.0 {
-            push(img, g.at(mm, side * 0.32, -0.78), mv(cn, 0.08), 0.45 * ed);
+            push(img, g.at(mm, side * 0.32, -0.78), mv(cn, 0.05), 0.45 * ed);
         }
         let fs = a(s.face_smooth);
         if fs > 0.0 {

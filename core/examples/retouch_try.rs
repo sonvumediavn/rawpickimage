@@ -13,6 +13,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("faces {:?} in {:?}", faces.iter().map(|f| (f.x as i32, f.y as i32, f.w as i32)).collect::<Vec<_>>(), t.elapsed());
     let pose = rawpick_core::pose::PoseModel::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/pose_estimation_mediapipe_2023mar.onnx")))?;
     let bodies: Vec<_> = if s.needs_body() { faces.iter().take(1).filter_map(|f| pose.skeleton(&img, [f.x, f.y, f.w, f.h])).collect() } else { vec![] };
+    eprintln!("bodies {} {:?}", bodies.len(), bodies.first().map(|b| [11usize,12,13,14,23,24].iter().map(|i| (b.pts[*i].x as i32, b.pts[*i].y as i32, (b.pts[*i].vis*100.0) as i32)).collect::<Vec<_>>()));
     let mut person = None;
     if a.get(3).map(|x| x != "x").unwrap_or(false) {
         let t = Instant::now();

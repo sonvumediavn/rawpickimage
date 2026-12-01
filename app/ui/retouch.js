@@ -2,58 +2,87 @@
 // (st, invoke, $, esc, fileSrc, toast, ask, busy, meta).
 "use strict";
 
-const RT_GROUPS = [
-  { id: "skin", title: "Làm đẹp da thông minh", items: [
-    ["blemish", "Khử khuyết điểm (mụn, nốt ruồi, vết thâm)"],
-    ["smooth", "Làm mịn da"],
-    ["evenTone", "Đều màu da"],
-    ["wrinkleForehead", "Xoá nếp nhăn trán"],
-    ["wrinkleEyes", "Xoá nếp nhăn quanh mắt"],
-    ["darkCircles", "Xoá quầng thâm mắt"],
-    ["wrinkleMouth", "Xoá nếp nhăn khoé miệng"],
-    ["wrinkleNeck", "Xoá nếp nhăn cổ"],
-    ["skinLight", "Làm trắng & sáng da"],
-    ["oil", "Giảm bóng dầu"],
+// Sections (the icon rail on the right) → groups → one slider (or switch) per feature.
+// Item: [key, label, kind] — kind "pm" = −100…100, "sw" = on/off switch, "pair" = [label, leftKey, rightKey].
+const RT_TABS = [
+  { id: "beauty", icon: "☺", title: "Làm đẹp chân dung", groups: [
+    { id: "skin", title: "Đẹp da thông minh", items: [
+      ["blemish", "Khử khuyết điểm (mặt)"],
+      ["blemishBody", "Khử khuyết điểm thân hình"],
+      ["smooth", "Làm mịn da bằng xám trung tính"],
+      ["evenTone", "Đều màu da (mặt)"],
+      ["wrinkleForehead", "Xoá nếp nhăn trán"],
+      ["wrinkleEyes", "Xoá nếp nhăn quanh mắt"],
+      ["darkCircles", "Xoá quầng thâm mắt"],
+      ["wrinkleMouth", "Xoá nếp nhăn khoé miệng"],
+      ["wrinkleNeck", "Xoá nếp nhăn cổ"],
+      ["lips", "Môi căng bóng"],
+      ["skinLight", "Làm trắng & sáng da"],
+      ["bodyEven", "Đồng nhất màu da"],
+      ["doubleChin", "Xoá cằm đôi", "sw"],
+    ] },
+    { id: "features", title: "Đẹp ngũ quan thông minh", items: [
+      ["teethYellow", "Khử vàng răng", "sw"],
+      ["teeth", "Trắng răng"],
+      ["eyes", "Làm đẹp ánh mắt"],
+      ["highlight", "Tạo khối sáng"],
+      ["sharpen", "Tăng nét (mặt)"],
+      ["oil", "Giảm bóng dầu"],
+    ] },
+    { id: "makeup", title: "Trang điểm (chỉ dành cho nữ)", note: "Mẫu trang điểm (lông mày, mắt, má hồng, son) sẽ có ở bản sau.", items: [] },
   ] },
-  { id: "features", title: "Làm đẹp ngũ quan", items: [
-    ["teeth", "Trắng răng, khử vàng răng"],
-    ["eyes", "Làm đẹp ánh mắt"],
-    ["lips", "Môi hồng căng bóng"],
-    ["sharpen", "Tăng nét (mặt)"],
+  { id: "shape", icon: "⛹", title: "Dáng người & gương mặt", groups: [
+    { id: "body", title: "Mô hình toàn thân thông minh", note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân).", items: [
+      ["bodyAuto", "Chỉnh dáng thông minh"],
+      ["slimNeck", "Thon cổ"],
+      ["slimArms", "Thon tay"],
+      ["slimWaist", "Thon eo"],
+      ["slimLegs", "Thon chân"],
+      ["height", "Tăng chiều cao"],
+      ["longLegs", "Chân dài"],
+    ] },
+    { id: "hair", title: "Chỉnh tóc thông minh", seg: true, items: [
+      ["hairSmooth", "Tóc mượt"],
+      ["hairFlyaway", "Xoá tóc con"],
+    ] },
+    { id: "face", title: "Tái tạo gương mặt", note: "Trái / phải theo ảnh. Bấm 🔗 để chỉnh hai bên cùng lúc.", items: [
+      ["Thon mặt", "slimLeft", "slimRight", "pair"],
+      ["Điểm thái dương", "templesLeft", "templesRight", "pair"],
+      ["Gò má", "cheekLeft", "cheekRight", "pair"],
+      ["Cằm", "chinLeft", "chinRight", "pair"],
+      ["faceSmooth", "Làm mượt khuôn mặt thông minh"],
+    ] },
   ] },
-  { id: "shape", title: "Tái tạo gương mặt", items: [] },
-  { id: "color", title: "Điều chỉnh màu sắc", items: [
-    ["exposure", "Độ sáng", -100], ["shadows", "Vùng tối", -100], ["contrast", "Tương phản", -100],
-    ["warmth", "Ấm / lạnh", -100], ["saturation", "Độ rực màu", -100], ["greens", "Cây cỏ xanh tươi", -100],
+  { id: "color", icon: "◐", title: "Điều chỉnh màu sắc", groups: [
+    { id: "color", title: "Màu sắc", looks: true, items: [
+      ["autoTone", "Tự cân sáng", "sw"],
+      ["exposure", "Độ sáng", "pm"], ["shadows", "Vùng tối", "pm"], ["contrast", "Tương phản", "pm"],
+      ["warmth", "Ấm / lạnh", "pm"], ["saturation", "Độ rực màu", "pm"], ["greens", "Cây cỏ xanh tươi", "pm"],
+    ] },
   ] },
-  { id: "bg", title: "Nền", items: [] },
+  { id: "bg", icon: "▣", title: "Nền", groups: [{ id: "bg", title: "Nền", items: [] }] },
 ];
 const RT_COLOR_KEYS = ["autoTone", "exposure", "shadows", "contrast", "warmth", "saturation", "greens"];
 const RT_LOOKS = [
   ["Gốc", { autoTone: false, exposure: 0, shadows: 0, contrast: 0, warmth: 0, saturation: 0, greens: 0 }],
-  ["Trong trẻo", { autoTone: true, exposure: 15, shadows: 20, contrast: -5, warmth: -5, saturation: 10, greens: 10 }],
-  ["Cưới xanh tươi", { autoTone: true, exposure: 20, shadows: 25, contrast: 5, warmth: 0, saturation: 10, greens: 60 }],
-  ["Trắng sáng", { autoTone: true, exposure: 25, shadows: 30, contrast: -10, warmth: -10, saturation: -10, greens: 0 }],
-  ["Ấm áp", { autoTone: true, exposure: 10, shadows: 10, contrast: 5, warmth: 30, saturation: 10, greens: 0 }],
-  ["Sự kiện trong nhà", { autoTone: true, exposure: 15, shadows: 35, contrast: 0, warmth: -10, saturation: 5, greens: 0 }],
-  ["Điện ảnh", { autoTone: false, exposure: 0, shadows: -10, contrast: 25, warmth: 10, saturation: -15, greens: 0 }],
+  ["Trong trẻo", { autoTone: true, exposure: 10, shadows: 15, contrast: 0, warmth: 0, saturation: 8, greens: 10 }],
+  ["Cưới xanh tươi", { autoTone: true, exposure: 15, shadows: 20, contrast: 5, warmth: 0, saturation: 10, greens: 60 }],
+  ["Trắng sáng", { autoTone: true, exposure: 20, shadows: 20, contrast: -5, warmth: -5, saturation: -5, greens: 0 }],
+  ["Ấm áp", { autoTone: true, exposure: 8, shadows: 10, contrast: 5, warmth: 25, saturation: 8, greens: 0 }],
+  ["Sự kiện trong nhà", { autoTone: true, exposure: 10, shadows: 25, contrast: 5, warmth: -5, saturation: 5, greens: 0 }],
+  ["Điện ảnh", { autoTone: false, exposure: 0, shadows: -10, contrast: 20, warmth: 10, saturation: -12, greens: 0 }],
 ];
-// Starting points per audience; the "Nhanh" master sliders scale these.
+// Gentle starting points per audience: retouched, still the same person.
 const RT_AUDIENCE = {
-  chung: { blemish: 60, smooth: 45, evenTone: 45, wrinkleForehead: 35, wrinkleEyes: 35, darkCircles: 50, wrinkleMouth: 30, wrinkleNeck: 35, skinLight: 30, oil: 50, teeth: 50, eyes: 35, lips: 20, sharpen: 25, slimLeft: 20, slimRight: 20 },
-  nam: { blemish: 55, smooth: 30, evenTone: 35, wrinkleForehead: 25, wrinkleEyes: 25, darkCircles: 45, wrinkleMouth: 20, wrinkleNeck: 20, skinLight: 10, oil: 60, teeth: 45, eyes: 30, lips: 0, sharpen: 35, slimLeft: 10, slimRight: 10 },
-  nu: { blemish: 70, smooth: 55, evenTone: 55, wrinkleForehead: 45, wrinkleEyes: 45, darkCircles: 60, wrinkleMouth: 40, wrinkleNeck: 45, skinLight: 45, oil: 55, teeth: 55, eyes: 40, lips: 30, sharpen: 20, slimLeft: 30, slimRight: 30 },
-  tre: { blemish: 30, smooth: 20, evenTone: 20, wrinkleForehead: 0, wrinkleEyes: 0, darkCircles: 20, wrinkleMouth: 0, wrinkleNeck: 0, skinLight: 10, oil: 30, teeth: 20, eyes: 20, lips: 0, sharpen: 15, slimLeft: 0, slimRight: 0 },
-};
-const RT_GROUP_KEYS = {
-  skin: RT_GROUPS[0].items.map((x) => x[0]),
-  features: RT_GROUPS[1].items.map((x) => x[0]),
-  shape: ["slimLeft", "slimRight"],
+  chung: { blemish: 45, blemishBody: 30, smooth: 35, evenTone: 35, wrinkleForehead: 30, wrinkleEyes: 30, darkCircles: 40, wrinkleMouth: 25, wrinkleNeck: 30, lips: 0, skinLight: 12, bodyEven: 25, doubleChin: 0, teethYellow: true, teeth: 35, eyes: 30, highlight: 0, sharpen: 20, oil: 40 },
+  nam: { blemish: 40, blemishBody: 20, smooth: 20, evenTone: 25, wrinkleForehead: 20, wrinkleEyes: 20, darkCircles: 35, wrinkleMouth: 15, wrinkleNeck: 15, lips: 0, skinLight: 0, bodyEven: 15, doubleChin: 0, teethYellow: true, teeth: 30, eyes: 25, highlight: 0, sharpen: 30, oil: 50 },
+  nu: { blemish: 60, blemishBody: 40, smooth: 50, evenTone: 45, wrinkleForehead: 40, wrinkleEyes: 40, darkCircles: 50, wrinkleMouth: 35, wrinkleNeck: 40, lips: 25, skinLight: 30, bodyEven: 35, doubleChin: 60, teethYellow: true, teeth: 45, eyes: 35, highlight: 20, sharpen: 15, oil: 45 },
+  tre: { blemish: 25, blemishBody: 15, smooth: 15, evenTone: 15, wrinkleForehead: 0, wrinkleEyes: 0, darkCircles: 15, wrinkleMouth: 0, wrinkleNeck: 0, lips: 0, skinLight: 5, bodyEven: 10, doubleChin: 0, teethYellow: false, teeth: 15, eyes: 15, highlight: 0, sharpen: 10, oil: 25 },
 };
 
 const rt = {
-  open: false, info: null, s: null, list: [], at: 0, pro: false, audience: "chung",
-  master: { skin: 50, features: 50, shape: 50 }, linked: true, look: "Gốc",
+  open: false, info: null, s: null, list: [], at: 0, pro: true, audience: "chung", tab: "beauty",
+  linked: {}, look: "Gốc", closed: {},
   timer: null, busy: false, again: false, before: "", after: "", hold: false,
 };
 
@@ -61,13 +90,18 @@ function rtDefaults() {
   return Object.assign({}, rt.info.defaults);
 }
 
-/** Values from the audience preset and the Nhanh master sliders. */
-function rtFromMasters() {
-  const base = RT_AUDIENCE[rt.audience];
-  for (const [g, keys] of Object.entries(RT_GROUP_KEYS)) {
-    const f = rt.master[g] / 50;
-    for (const k of keys) rt.s[k] = Math.round(Math.min(100, (base[k] || 0) * f));
+/** Every key a group controls (for its reset button). */
+function rtGroupKeys(g) {
+  const out = [];
+  for (const it of g.items) {
+    if (it[3] === "pair") out.push(it[1], it[2]);
+    else out.push(it[0]);
   }
+  return out;
+}
+
+function rtApplyAudience() {
+  rt.s = Object.assign(rtDefaults(), RT_AUDIENCE[rt.audience], RT_LOOKS.find((l) => l[0] === rt.look)?.[1] || {});
 }
 
 async function openRetouch(list, at = 0) {
@@ -77,7 +111,7 @@ async function openRetouch(list, at = 0) {
   } catch (e) { toast("Không mở được phần chỉnh ảnh: " + esc(e)); return; }
   if (!rt.info.faces_ok) toast("Thiếu mô hình nhận diện khuôn mặt: chỉ chỉnh được màu và nền.", 8000);
   rt.list = list; rt.at = Math.max(0, Math.min(at, list.length - 1));
-  if (!rt.s) { rt.s = rtDefaults(); rtFromMasters(); applyLook("Trong trẻo", false); }
+  if (!rt.s) { rt.look = "Gốc"; rtApplyAudience(); }
   rt.open = true;
   $("retouch").hidden = false;
   renderRtPanel();
@@ -98,41 +132,49 @@ function applyLook(name, go = true) {
   if (go) { renderRtPanel(); rtRender(); }
 }
 
-function slider(key, label, min = 0, val = rt.s[key]) {
+function slider(key, label, min = 0) {
+  const val = rt.s[key] || 0;
   return `<label class="rtsl"><span>${esc(label)}</span><output>${Math.round(val)}</output>
     <input type="range" min="${min}" max="100" step="1" value="${val}" data-k="${key}"></label>`;
+}
+function rtSwitch(key, label) {
+  const on = !!rt.s[key];
+  return `<label class="rtsw"><span>${esc(label)}</span><input type="checkbox" role="switch" data-sw="${key}" ${on ? "checked" : ""}><i></i></label>`;
+}
+function rtPair(label, l, r) {
+  const linked = rt.linked[l] !== false;
+  return `<div class="rtpair"><span>${esc(label)}</span>
+    <label>Trái <output>${rt.s[l] || 0}</output><input type="range" min="0" max="100" value="${rt.s[l] || 0}" data-k="${l}" data-pair="${r}"></label>
+    <button class="btn sm rtlink" data-link="${l}" aria-pressed="${linked}" title="Chỉnh hai bên cùng lúc">🔗</button>
+    <label>Phải <output>${rt.s[r] || 0}</output><input type="range" min="0" max="100" value="${rt.s[r] || 0}" data-k="${r}" data-pair="${l}"></label></div>`;
 }
 
 function renderRtPanel() {
   const s = rt.s;
-  const presets = (rt.info.presets || []);
+  const presets = rt.info.presets || [];
+  const tab = RT_TABS.find((t) => t.id === rt.tab) || RT_TABS[0];
+  $("rtRail").innerHTML = RT_TABS.map((t) => `<button data-tab="${t.id}" aria-pressed="${t.id === rt.tab}" title="${esc(t.title)}"><b>${t.icon}</b><small>${esc(t.title)}</small></button>`).join("");
   let h = `<div class="rttop">
-      <div class="seg" id="rtMode"><button data-m="0" aria-pressed="${!rt.pro}">Nhanh</button><button data-m="1" aria-pressed="${rt.pro}">Chuyên nghiệp</button></div>
-      <div class="seg" id="rtAud">${[["chung", "Chung"], ["nam", "Nam"], ["nu", "Nữ"], ["tre", "Trẻ em"]].map(([k, l]) => `<button data-a="${k}" aria-pressed="${rt.audience === k}">${l}</button>`).join("")}</div>
+      <div class="seg" id="rtMode"><button data-m="0" aria-pressed="${!rt.pro}" title="Chọn đối tượng là app tự đặt mức gợi ý cho mọi thanh">Nhanh</button><button data-m="1" aria-pressed="${rt.pro}" title="Tự kéo từng thanh">Chuyên nghiệp</button></div>
+      <div class="seg four" id="rtAud">${[["chung", "Chung"], ["nam", "Nam"], ["nu", "Nữ"], ["tre", "Trẻ em"]].map(([k, l]) => `<button data-a="${k}" aria-pressed="${rt.audience === k}">${l}</button>`).join("")}</div>
       ${presets.length ? `<div class="rtmine"><span class="note">Cài đặt của tôi:</span>${presets.map((p, i) => `<button class="chip" data-p="${i}" title="Bấm để dùng · chuột phải để xoá">${esc(p.name)}</button>`).join("")}</div>` : ""}
     </div>`;
-  for (const g of RT_GROUPS) {
-    h += `<details class="rtg" open data-g="${g.id}"><summary>${esc(g.title)}<button class="rtreset" data-reset="${g.id}" title="Đặt lại nhóm này">↺</button></summary><div class="rtbody">`;
-    if (g.id === "skin" || g.id === "features") {
-      if (!rt.pro) h += slider("@" + g.id, "Mức làm đẹp", 0, rt.master[g.id]) + `<p class="note">${g.items.map((x) => x[1]).join(", ")}. Chuyển sang «Chuyên nghiệp» để chỉnh từng mục.</p>`;
-      else h += g.items.map(([k, l, min]) => slider(k, l, min || 0)).join("");
-    } else if (g.id === "shape") {
-      if (!rt.pro) h += slider("@shape", "Thon mặt", 0, rt.master.shape);
-      else h += `<div class="rtpair"><span>Thon mặt</span>
-          <label>Trái <output>${s.slimLeft}</output><input type="range" min="0" max="100" value="${s.slimLeft}" data-k="slimLeft"></label>
-          <button class="btn sm rtlink" aria-pressed="${rt.linked}" title="Chỉnh hai bên cùng lúc">🔗</button>
-          <label>Phải <output>${s.slimRight}</output><input type="range" min="0" max="100" value="${s.slimRight}" data-k="slimRight"></label></div>`;
-      h += `<p class="note">Trái/phải theo phía của người trong ảnh. Chỉnh dáng người, tóc, trang điểm sẽ có ở đợt sau.</p>`;
-    } else if (g.id === "color") {
-      h += `<div class="rtlooks">${RT_LOOKS.map(([n]) => `<button class="chip" data-look="${esc(n)}" aria-pressed="${rt.look === n}">${esc(n)}</button>`).join("")}</div>
-        <label class="chk"><input type="checkbox" data-k="autoTone" ${s.autoTone ? "checked" : ""}> Tự cân sáng</label>`;
-      h += g.items.map(([k, l, min]) => slider(k, l, min)).join("");
-    } else if (g.id === "bg") {
+  for (const g of tab.groups) {
+    h += `<details class="rtg" ${rt.closed[g.id] ? "" : "open"} data-g="${g.id}"><summary>${esc(g.title)}<button class="rtreset" data-reset="${g.id}" title="Đặt lại nhóm này">↺</button></summary><div class="rtbody">`;
+    if (g.note) h += `<p class="note">${esc(g.note)}</p>`;
+    if (g.seg && !rt.info.seg_ready) h += `<p class="note">Cần mô hình tách người (${rt.info.seg_mb} MB, tải một lần).</p><button class="btn sm rtfetch">Tải mô hình tách nền</button>`;
+    if (g.looks) h += `<div class="rtlooks">${RT_LOOKS.map(([n]) => `<button class="chip" data-look="${esc(n)}" aria-pressed="${rt.look === n}">${esc(n)}</button>`).join("")}</div>`;
+    for (const it of g.items) {
+      if (it[3] === "pair") h += rtPair(it[0], it[1], it[2]);
+      else if (it[2] === "sw") h += rtSwitch(it[0], it[1]);
+      else h += slider(it[0], it[1], it[2] === "pm" ? -100 : 0);
+    }
+    if (g.id === "bg") {
       h += `<div class="seg" id="rtBg">${[["keep", "Giữ nguyên"], ["blur", "Làm mờ"], ["color", "Đổi màu"], ["transparent", "Tách nền (PNG)"]].map(([k, l]) => `<button data-bg="${k}" aria-pressed="${s.background === k}">${l}</button>`).join("")}</div>`;
       if (s.background === "blur") h += slider("bgBlur", "Độ mờ nền");
       if (s.background === "color") h += `<label class="field">Màu nền <input type="color" data-k="bgColor" value="${esc(s.bgColor)}"></label>`;
-      h += `<p class="note">${rt.info.seg_ready ? "AI tách người khỏi nền, cả tóc." : `Lần đầu dùng cần tải mô hình tách nền (${rt.info.seg_mb} MB, chỉ một lần). Có mô hình này thì «Làm trắng da» làm cả cổ, vai, tay.`}</p>`;
-      if (!rt.info.seg_ready) h += `<button class="btn sm" id="rtFetch">Tải mô hình tách nền</button>`;
+      h += `<p class="note">${rt.info.seg_ready ? "AI tách người khỏi nền, cả tóc." : `Lần đầu dùng cần tải mô hình tách nền (${rt.info.seg_mb} MB, chỉ một lần). Có mô hình này thì «Làm trắng da», «Đồng nhất màu da» làm cả cổ, vai, tay.`}</p>`;
+      if (!rt.info.seg_ready) h += `<button class="btn sm rtfetch">Tải mô hình tách nền</button>`;
     }
     h += `</div></details>`;
   }
@@ -142,44 +184,54 @@ function renderRtPanel() {
 
 function wireRtPanel() {
   const P = $("rtPanel");
+  for (const b of $("rtRail").querySelectorAll("button")) b.onclick = () => { rt.tab = b.dataset.tab; renderRtPanel(); $("rtPanel").scrollTop = 0; };
+  for (const d of P.querySelectorAll("details.rtg")) d.ontoggle = () => { rt.closed[d.dataset.g] = !d.open; };
   for (const inp of P.querySelectorAll("input[type=range]")) {
     inp.oninput = () => {
       const k = inp.dataset.k, v = +inp.value;
       inp.previousElementSibling.textContent = v;
-      if (k.startsWith("@")) { rt.master[k.slice(1)] = v; rtFromMasters(); }
-      else {
-        rt.s[k] = v;
-        if (rt.linked && (k === "slimLeft" || k === "slimRight")) {
-          const o = k === "slimLeft" ? "slimRight" : "slimLeft";
-          rt.s[o] = v;
-          const other = P.querySelector(`input[data-k=${o}]`);
-          if (other) { other.value = v; other.previousElementSibling.textContent = v; }
-        }
-        if (RT_COLOR_KEYS.includes(k)) rt.look = "";
+      rt.s[k] = v;
+      const o = inp.dataset.pair;
+      const lk = o && (P.querySelector(`[data-link=${k}]`) || P.querySelector(`[data-link=${o}]`));
+      if (o && lk && lk.getAttribute("aria-pressed") === "true") {
+        rt.s[o] = v;
+        const other = P.querySelector(`input[data-k=${o}]`);
+        if (other) { other.value = v; other.previousElementSibling.textContent = v; }
       }
+      if (RT_COLOR_KEYS.includes(k)) rt.look = "";
       rtRender();
     };
   }
-  for (const c of P.querySelectorAll("input[type=checkbox][data-k]")) c.onchange = () => { rt.s[c.dataset.k] = c.checked; rt.look = ""; rtRender(); };
+  for (const c of P.querySelectorAll("input[data-sw]")) c.onchange = () => {
+    const k = c.dataset.sw;
+    // Switches that stand for an amount use a fixed natural strength.
+    rt.s[k] = k === "doubleChin" ? (c.checked ? 60 : 0) : c.checked;
+    if (RT_COLOR_KEYS.includes(k)) rt.look = "";
+    rtRender();
+  };
   for (const c of P.querySelectorAll("input[type=color][data-k]")) c.oninput = () => { rt.s[c.dataset.k] = c.value; rtRender(); };
-  for (const b of P.querySelectorAll("#rtMode button")) b.onclick = () => { rt.pro = b.dataset.m === "1"; renderRtPanel(); };
-  for (const b of P.querySelectorAll("#rtAud button")) b.onclick = () => { rt.audience = b.dataset.a; rtFromMasters(); renderRtPanel(); rtRender(); };
+  for (const b of P.querySelectorAll("#rtMode button")) b.onclick = () => { rt.pro = b.dataset.m === "1"; if (!rt.pro) rtApplyAudience(); renderRtPanel(); rtRender(); };
+  for (const b of P.querySelectorAll("#rtAud button")) b.onclick = () => { rt.audience = b.dataset.a; rtApplyAudience(); renderRtPanel(); rtRender(); };
   for (const b of P.querySelectorAll("[data-look]")) b.onclick = () => applyLook(b.dataset.look);
   for (const b of P.querySelectorAll("#rtBg button")) b.onclick = async () => {
     const v = b.dataset.bg;
     if (v !== "keep" && !rt.info.seg_ready && !(await rtFetch())) return;
     rt.s.background = v; renderRtPanel(); rtRender();
   };
-  const link = P.querySelector(".rtlink");
-  if (link) link.onclick = () => { rt.linked = !rt.linked; link.setAttribute("aria-pressed", String(rt.linked)); };
-  const f = $("rtFetch");
-  if (f) f.onclick = async () => { if (await rtFetch()) { renderRtPanel(); rtRender(true); } };
+  for (const b of P.querySelectorAll("[data-link]")) b.onclick = () => {
+    const on = b.getAttribute("aria-pressed") !== "true";
+    rt.linked[b.dataset.link] = on;
+    b.setAttribute("aria-pressed", String(on));
+  };
+  for (const f of P.querySelectorAll(".rtfetch")) f.onclick = async () => { if (await rtFetch()) { renderRtPanel(); rtRender(true); } };
   for (const b of P.querySelectorAll("[data-reset]")) b.onclick = (e) => {
     e.preventDefault(); e.stopPropagation();
-    const g = b.dataset.reset, d = rtDefaults();
-    if (RT_GROUP_KEYS[g]) { for (const k of RT_GROUP_KEYS[g]) rt.s[k] = d[k]; rt.master[g] = 0; }
-    if (g === "color") { for (const k of RT_COLOR_KEYS) rt.s[k] = d[k]; rt.look = "Gốc"; }
-    if (g === "bg") { rt.s.background = "keep"; rt.s.bgBlur = d.bgBlur; rt.s.bgColor = d.bgColor; }
+    const id = b.dataset.reset, d = rtDefaults();
+    if (id === "bg") { rt.s.background = "keep"; rt.s.bgBlur = d.bgBlur; rt.s.bgColor = d.bgColor; }
+    else {
+      for (const t of RT_TABS) for (const g of t.groups) if (g.id === id) for (const k of rtGroupKeys(g)) rt.s[k] = d[k];
+      if (id === "color") rt.look = "Gốc";
+    }
     renderRtPanel(); rtRender();
   };
   for (const b of P.querySelectorAll("[data-p]")) {
@@ -241,7 +293,7 @@ async function rtRun() {
       rt.before = fileSrc(r.before);
       rt.after = fileSrc(r.path);
       rtShow();
-      $("rtFaces").textContent = r.faces ? `${r.faces} khuôn mặt` : "Không thấy khuôn mặt: chỉ chỉnh màu và nền";
+      $("rtFaces").textContent = (r.faces ? `${r.faces} khuôn mặt` : "Không thấy khuôn mặt: chỉ chỉnh màu và nền") + (r.body ? " · thấy dáng người" : "");
     }
   } catch (e) {
     toast("Lỗi khi chỉnh ảnh: " + esc(e), 8000);
@@ -313,8 +365,8 @@ function wireRetouch() {
   };
   $("rtClose").onclick = closeRetouch;
   $("rtSave").onclick = rtSavePreset;
-  $("rtResetAll").onclick = () => { rt.s = rtDefaults(); rt.master = { skin: 0, features: 0, shape: 0 }; rt.look = "Gốc"; renderRtPanel(); rtRender(); };
-  $("rtQuick").onclick = () => { rt.s = rtDefaults(); rt.master = { skin: 50, features: 50, shape: 50 }; rtFromMasters(); applyLook("Trong trẻo"); };
+  $("rtResetAll").onclick = () => { rt.s = rtDefaults(); rt.look = "Gốc"; renderRtPanel(); rtRender(); };
+  $("rtQuick").onclick = () => { rt.look = "Gốc"; rtApplyAudience(); renderRtPanel(); rtRender(); };
   $("rtApplyBtn").onclick = (e) => { e.stopPropagation(); $("rtApplyMenu").hidden = !$("rtApplyMenu").hidden; };
   for (const b of $("rtApplyMenu").querySelectorAll("button")) b.onclick = () => { $("rtApplyMenu").hidden = true; rtApply(b.dataset.w); };
   document.addEventListener("click", () => { $("rtApplyMenu").hidden = true; });
