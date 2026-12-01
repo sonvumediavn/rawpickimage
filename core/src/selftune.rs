@@ -205,6 +205,87 @@ fn score(cases: &[Case], s: &Settings) -> (Score, Vec<Vec<Verdict>>) {
     (all, verdicts)
 }
 
+/// Each show is checked with a taste learned from everything except that show.
+fn build_cases<'a>(profile: &Profile, exams: &'a [Exam], tick: &mut dyn FnMut()) -> Vec<Case<'a>> {
+    exams
+        .iter()
+        .map(|e| {
+            let mut p = profile.clone();
+            p.samples.retain(|s| !e.paths.contains(&s.name));
+            // Published copies of this very show's photos would give the answers away.
+            {
+                use rayon::prelude::*;
+                let leaks: HashSet<usize> = p
+                    .samples
+                    .par_iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.reference && crate::visual::usable(&s.e))
+                    .filter(|(_, s)| e.items.iter().any(|a| crate::visual::similarity(&s.e, &a.embed) >= LEAK))
+                    .map(|(i, _)| i)
+                    .collect();
+                let mut i = 0;
+                p.samples.retain(|_| {
+                    i += 1;
+                    !leaks.contains(&(i - 1))
+                });
+            }
+            p.w.clear();
+            p.trained_on = 0;
+            p.vis_at = 0;
+            p.train();
+            let p = (p.ready() || p.rank_pairs > 0).then_some(p);
+            let refs: Vec<Option<&Analysis>> = e.items.iter().map(Some).collect();
+            let learned = Learned::new(&refs, p.as_ref());
+            tick();
+            Case { refs, keep: &e.keep, profile: p, learned }
+        })
+        .collect()
+}
+
+/// A photo where the AI and Sơn differ, to look into why.
+#[derive(Debug, Clone)]
+pub struct Miss {
+    pub show: String,
+    pub name: String,
+    /// Sơn kept it (and the AI did not pick it); otherwise the AI picked one he dropped.
+    pub kept: bool,
+    pub decision: Decision,
+    pub score: f32,
+    pub rule: f32,
+    pub learned: Option<f32>,
+    pub scene: Scene,
+    pub notes: Vec<String>,
+}
+
+/// How the AI does on each show with settings `s`, and every photo where it differs from Sơn.
+pub fn diagnose(profile: &Profile, exams: &[Exam], s: &Settings) -> (Score, Vec<(String, Score)>, Vec<Miss>) {
+    let cases = build_cases(profile, exams, &mut || {});
+    let (all, verdicts) = score(&cases, s);
+    let mut shows = vec![];
+    let mut misses = vec![];
+    for ((e, c), v) in exams.iter().zip(&cases).zip(&verdicts) {
+        let (one, _) = score(std::slice::from_ref(c), s);
+        shows.push((e.name.clone(), one));
+        for x in v {
+            let picked = x.decision == Decision::Selected;
+            if picked != e.keep[x.idx] {
+                misses.push(Miss {
+                    show: e.name.clone(),
+                    name: e.items[x.idx].name.clone(),
+                    kept: e.keep[x.idx],
+                    decision: x.decision,
+                    score: x.score,
+                    rule: x.rule_score,
+                    learned: x.learned,
+                    scene: x.scene,
+                    notes: x.notes.clone(),
+                });
+            }
+        }
+    }
+    (all, shows, misses)
+}
+
 type Knob = (&'static str, Vec<f32>, fn(&Settings) -> f32, fn(&mut Settings, f32));
 
 fn knobs() -> Vec<Knob> {
@@ -243,41 +324,10 @@ pub fn tune(profile: &Profile, exams: &[Exam], base: &Settings, step: &(dyn Fn(u
     let total = exams.len() + ROUNDS * per_round + 2;
     let mut done = 0;
     step(done, total);
-    // Each show is checked with a taste learned from everything except that show.
-    let cases: Vec<Case> = exams
-        .iter()
-        .map(|e| {
-            let mut p = profile.clone();
-            p.samples.retain(|s| !e.paths.contains(&s.name));
-            // Published copies of this very show's photos would give the answers away.
-            {
-                use rayon::prelude::*;
-                let leaks: HashSet<usize> = p
-                    .samples
-                    .par_iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.reference && crate::visual::usable(&s.e))
-                    .filter(|(_, s)| e.items.iter().any(|a| crate::visual::similarity(&s.e, &a.embed) >= LEAK))
-                    .map(|(i, _)| i)
-                    .collect();
-                let mut i = 0;
-                p.samples.retain(|_| {
-                    i += 1;
-                    !leaks.contains(&(i - 1))
-                });
-            }
-            p.w.clear();
-            p.trained_on = 0;
-            p.vis_at = 0;
-            p.train();
-            let p = (p.ready() || p.rank_pairs > 0).then_some(p);
-            let refs: Vec<Option<&Analysis>> = e.items.iter().map(Some).collect();
-            let learned = Learned::new(&refs, p.as_ref());
-            done += 1;
-            step(done, total);
-            Case { refs, keep: &e.keep, profile: p, learned }
-        })
-        .collect();
+    let cases = build_cases(profile, exams, &mut || {
+        done += 1;
+        step(done, total);
+    });
 
     let mut s0 = base.clone();
     s0.options.ai_pick = true;

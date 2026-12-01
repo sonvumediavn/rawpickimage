@@ -666,9 +666,11 @@ fn flagged(a: &Analysis, s: &Settings) -> bool {
 /// One of the two largest main faces caught mid-word or with a twisted mouth (face mesh), and
 /// Sơn did not say the mouth is fine.
 fn lead_mid_word(a: &Analysis) -> bool {
-    let mut main: Vec<_> = a.people.faces.iter().filter(|f| f.main && !f.small && !f.hand_marks.contains(&crate::eyes::Mark::Mouth)).collect();
-    main.sort_by(|x, y| (y.bbox[2] * y.bbox[3]).total_cmp(&(x.bbox[2] * x.bbox[3])));
-    main.iter().take(2).any(|f| f.talking() || f.lopsided())
+    // One or two people: in a meeting or a crowd, someone talking is the moment itself.
+    if a.people.faces.iter().filter(|f| f.main && !f.small).count() > 2 {
+        return false;
+    }
+    a.people.faces.iter().filter(|f| f.main && !f.small && !f.hand_marks.contains(&crate::eyes::Mark::Mouth)).any(|f| f.talking() || f.lopsided())
 }
 
 /// The person the photo is about (alone, or one of two) bows the head or looks down: reading
@@ -1590,7 +1592,7 @@ mod tests {
         shape[crate::mesh::MOUTH_SMILE[1]] = 230;
         b.people.faces[0].shape = shape;
         b.people.faces[0].lips = 0.17;
-        // Talking with half a smile, as a guest on the sofa does.
+        // Talking with half a smile, as guests on the sofa do: kept.
         let mut c = shot("half smile", 1000.0, 9.0, 6, 1.0, 3, 1);
         let mut half = vec![0u8; 52];
         half[crate::mesh::MOUTH_SMILE[0]] = 153;
@@ -1601,7 +1603,12 @@ mod tests {
         let v = cull(&refs, &Settings::default(), None);
         assert_eq!(v[0].decision, Decision::Review, "{:?}", v[0].notes);
         assert_eq!(v[1].decision, Decision::Selected);
-        assert_eq!(v[2].decision, Decision::Review);
+        assert_eq!(v[2].decision, Decision::Selected);
+        // Three people in a meeting, one of them talking: the moment.
+        let mut d = shot("meeting", 1500.0, 9.0, 7, 1.0, 4, 3);
+        d.people.faces[0].shape = vec![0u8; 52];
+        d.people.faces[0].lips = 0.12;
+        assert_eq!(cull(&[Some(&d)], &Settings::default(), None)[0].decision, Decision::Selected);
         let mut s = Settings::default();
         s.options.mouth_mid_word = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);

@@ -224,11 +224,11 @@ impl FaceInfo {
         Some((self.blend(i[0])? + self.blend(i[1])?) / 2.0)
     }
 
-    /// Caught mid-word: lips apart without a real smile (a broad smile shows teeth too, but
-    /// lifts the corners fully). Measured on Sơn's photos: closed ≈ 0.02, mid-word ≈ 0.09 (no
-    /// smile) to 0.13 (half a smile, 0.6, eyes on his notes), a broad smile ≈ 0.17 at 0.9.
+    /// Caught mid-word: lips clearly apart without a smile (a smile shows teeth too, but lifts
+    /// the corners). Measured on Sơn's photos: closed ≈ 0.02, mid-word ≈ 0.09, a broad smile
+    /// ≈ 0.17 at 0.9. A smiling face talking is fine: Sơn kept those on the sofa interviews.
     pub fn talking(&self) -> bool {
-        self.blend2(crate::mesh::MOUTH_SMILE).is_some_and(|smile| self.lips >= 0.06 && smile < 0.75)
+        self.blend2(crate::mesh::MOUTH_SMILE).is_some_and(|smile| self.lips >= 0.08 && smile < 0.5)
     }
 
     /// The mouth pulled to one side, or smiling with one side only.
@@ -545,6 +545,7 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
     if faces.is_empty() {
         return People { notes: vec!["Không thấy khuôn mặt nào, tiêu chí này không tính vào điểm".into()], ..Default::default() };
     }
+    let few = faces.iter().filter(|f| f.main && !f.small).count() <= 2;
     for (i, f) in faces.iter_mut().enumerate() {
         f.issues.retain(|x| !matches!(x.as_str(), "nhắm mắt" | "mắt lim dim" | "mắt nhìn xuống" | "đang nói dở" | "miệng méo" | "khẩu hình chưa đẹp" | "đang há miệng" | "mặt nghiêng" | "cúi đầu" | "nét mặt khó chịu" | "nét mặt hơi căng" | "nét mặt đờ" | "tay che mặt"));
         let mut s = f.base;
@@ -562,9 +563,10 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
                 None => book.p_mark(m, &mark_features(m, f.mouth_open, f.yaw, f.pitch)) >= 0.5,
             };
         }
-        // Mid-word or a lopsided mouth, read on the face mesh, unless Sơn said otherwise.
+        // Mid-word or a lopsided mouth, read on the face mesh, unless Sơn said otherwise. Only
+        // in a photo of one or two people: in a meeting or a crowd people talk, it is the moment.
         let mouth_hand = f.hand_marks.contains(&Mark::Mouth);
-        let (talking, lopsided) = if mouth_hand || f.small { (false, false) } else { (f.talking(), f.lopsided()) };
+        let (talking, lopsided) = if mouth_hand || f.small || !few { (false, false) } else { (f.talking(), f.lopsided()) };
         marks[0] = marks[0] || talking || lopsided;
         [f.mouth_bad, f.turned, f.down] = marks;
         if f.mouth_bad {
