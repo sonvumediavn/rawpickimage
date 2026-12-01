@@ -2411,9 +2411,11 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
     }
     // The skin model's light and shade, on the untouched colours as it was trained, once the
     // blemishes are out.
+    // The model's own layer is mild: the slider's 70 (the presets) is about twice it, which
+    // stayed clean on every test face; 100 is three times, where a jaw shadow starts to flatten.
     if let (Some(ai), true) = (ai, s.skin_ai > 0.0) {
         for k in &big {
-            ai_skin(&mut out, &geos[*k], s.skin_ai / 50.0, ai);
+            ai_skin(&mut out, &geos[*k], s.skin_ai * 0.03, ai);
         }
     }
     // A learned look stands for the other app's whole colour work: it goes first. Skin takes
