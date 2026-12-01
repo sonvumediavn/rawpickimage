@@ -1,0 +1,184 @@
+{
+  "started": "2026-12-01 09:43:59",
+  "torch": "2.5.1+cpu",
+  "files": [
+    [
+      "images",
+      0
+    ],
+    [
+      ".gitattributes",
+      1403
+    ],
+    [
+      "README.md",
+      5551
+    ],
+    [
+      "configuration.json",
+      136
+    ],
+    [
+      "images/ABPN_framework.jpg",
+      123928
+    ],
+    [
+      "images/body_reshaping_results.jpg",
+      1209393
+    ],
+    [
+      "images/examples.jpg",
+      149906
+    ],
+    [
+      "images/skin_retouching_examples_1.jpg",
+      78239
+    ],
+    [
+      "images/skin_retouching_examples_2.jpg",
+      83979
+    ],
+    [
+      "images/skin_retouching_examples_3.jpg",
+      439329
+    ],
+    [
+      "joint_20210926.pth",
+      227618450
+    ],
+    [
+      "pytorch_model.pt",
+      53646276
+    ],
+    [
+      "retinaface_resnet50_2020-07-20_old_torch.pth",
+      109477455
+    ],
+    [
+      "tf_graph.pb",
+      102339341
+    ]
+  ],
+  "fetched": {
+    "README.md": {
+      "from": "https://modelscope.cn",
+      "bytes": 5551,
+      "sha256": "70e00822834b4849418c55f7b9d0faab931b66a4ecb6da9b7770ea4dcaa8470c"
+    },
+    "configuration.json": {
+      "from": "https://modelscope.cn",
+      "bytes": 136,
+      "sha256": "f58b2b9246ab7e449aaa4abae4988d77056bfd68dd61c9d87e11d669339054a2"
+    },
+    "pytorch_model.pt": {
+      "from": "https://modelscope.cn",
+      "bytes": 53646276,
+      "sha256": "760d0c0b95c4e0a692165677fe2b82dbdf8fbbd4a3780ca966599c627b082993"
+    },
+    "joint_20210926.pth": {
+      "from": "https://modelscope.cn",
+      "bytes": 227618450,
+      "sha256": "c9e1388b19d9334c90db08308c86de208f535920ee381ae8a9cb63484a78351a"
+    }
+  },
+  "license": [
+    "license: Apache License 2.0"
+  ],
+  "configuration": {
+    "framework": "pytorch, tensorflow",
+    "task": "skin-retouching",
+    "pipeline": {
+      "type": "unet-skin-retouching"
+    }
+  },
+  "license_ok": true,
+  "onnx": {
+    "skin_gen": {
+      "bytes": 53567477,
+      "max_abs_diff_vs_torch": 7.450580596923828e-07,
+      "ops": [
+        "Cast",
+        "Concat",
+        "Constant",
+        "ConstantOfShape",
+        "Conv",
+        "MaxPool",
+        "Pad",
+        "Relu",
+        "Reshape",
+        "Resize",
+        "Sigmoid",
+        "Slice",
+        "Transpose"
+      ],
+      "slim_bytes": 26797168,
+      "slim_max_abs_diff": 0.0002751350402832031,
+      "slim_ops": [
+        "Cast",
+        "Concat",
+        "Conv",
+        "MaxPool",
+        "Pad",
+        "Relu",
+        "Resize",
+        "Sigmoid"
+      ]
+    },
+    "skin_det": {
+      "bytes": 72134059,
+      "max_abs_diff_vs_torch": 2.6702880859375e-05,
+      "ops": [
+        "Concat",
+        "Constant",
+        "Conv",
+        "LeakyRelu",
+        "Relu",
+        "Resize"
+      ],
+      "slim_bytes": 36078868,
+      "slim_max_abs_diff": 0.0071563720703125,
+      "slim_ops": [
+        "Cast",
+        "Concat",
+        "Conv",
+        "LeakyRelu",
+        "Relu",
+        "Resize"
+      ]
+    }
+  },
+  "reference": {
+    "chan-dung": {
+      "roi": [
+        282,
+        71,
+        333,
+        333
+      ],
+      "blemish_px": 0,
+      "mg_mean": [
+        0.5003535151481628,
+        0.49925506114959717,
+        0.49929380416870117
+      ],
+      "mg_sd": [
+        0.009916783310472965,
+        0.009175091981887817,
+        0.00958036258816719
+      ]
+    }
+  },
+  "placed": {
+    "skin_gen": {
+      "parts": 1,
+      "sha256": "84d021cb0b0130de21a2b9f96f6c7710dac3221158af67e190005a8c530787be",
+      "bytes": 26797168
+    },
+    "skin_det": {
+      "parts": 1,
+      "sha256": "a7d042342c0490f9b34b1f30ac8cab2dccdcf0b7d461d9f9ea35943cab1b2e22",
+      "bytes": 36078868
+    }
+  },
+  "done": true
+}
