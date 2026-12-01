@@ -98,6 +98,8 @@ pub struct Analyzer {
     pub pose: Option<crate::pose::PoseModel>,
     #[cfg(feature = "faces")]
     pub beauty: Option<crate::aesthetic::AestheticModel>,
+    #[cfg(feature = "faces")]
+    pub mesh: Option<crate::mesh::MeshModel>,
     pub thumbs_dir: Option<PathBuf>,
 }
 
@@ -139,7 +141,8 @@ impl Analyzer {
                 .map(|d| d.join(crate::aesthetic::MODEL))
                 .filter(|p| p.exists())
                 .and_then(|p| crate::aesthetic::AestheticModel::load(&p).ok());
-            (Self { faces: det, visual, eyes, ids, pose, beauty, thumbs_dir }, warn)
+            let mesh = face_model.and_then(|p| p.parent()).filter(|d| d.join(crate::mesh::MODEL).exists()).and_then(|d| crate::mesh::MeshModel::load(d).ok());
+            (Self { faces: det, visual, eyes, ids, pose, beauty, mesh, thumbs_dir }, warn)
         }
         #[cfg(not(feature = "faces"))]
         {
@@ -180,8 +183,20 @@ impl Analyzer {
                 // also measured again on the full picture: eyes, sharpness and expression read on
                 // 40 pixels are guesses, on 120 they are facts.
                 people = match far_faces(path, &hi, &raw, det) {
-                    Some((big, raw2)) => faces::assess_with(&big, &Gray::from_rgb(&big), &raw2, self.eyes.as_ref(), self.ids.as_ref()),
-                    None => faces::assess_with(&hi, &ghi, &raw, self.eyes.as_ref(), self.ids.as_ref()),
+                    Some((big, raw2)) => {
+                        let mut p = faces::assess_with(&big, &Gray::from_rgb(&big), &raw2, self.eyes.as_ref(), self.ids.as_ref());
+                        if let Some(mm) = &self.mesh {
+                            read_mesh(mm, &big, &mut p);
+                        }
+                        p
+                    }
+                    None => {
+                        let mut p = faces::assess_with(&hi, &ghi, &raw, self.eyes.as_ref(), self.ids.as_ref());
+                        if let Some(mm) = &self.mesh {
+                            read_mesh(mm, &hi, &mut p);
+                        }
+                        p
+                    }
                 };
                 if let Some(pm) = &self.pose {
                     read_bodies(pm, &hi, &mut people);
@@ -392,6 +407,31 @@ const CLOSE_FACE: f32 = 110.0;
 
 /// Body pose of the largest main faces ([`crate::pose`]), on the analysis image `img` (the
 /// faces' boxes are fractions, so any size of the same picture works).
+/// The face mesh on the largest main faces (mouth mid-word or twisted, eyes looking down), then
+/// the faces judged again with it.
+#[cfg(feature = "faces")]
+fn read_mesh(mm: &crate::mesh::MeshModel, img: &image::RgbImage, people: &mut People) {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let mut order: Vec<usize> = (0..people.faces.len()).filter(|&i| people.faces[i].main && !people.faces[i].small && people.faces[i].bbox[2] * w >= crate::mesh::MIN_FACE).collect();
+    if order.is_empty() {
+        return;
+    }
+    order.sort_by(|&a, &b| {
+        let ar = |i: usize| people.faces[i].bbox[2] * people.faces[i].bbox[3];
+        ar(b).total_cmp(&ar(a))
+    });
+    order.truncate(crate::mesh::MAX_FACES);
+    for i in order {
+        let f = &people.faces[i];
+        if let Some(s) = mm.measure(img, [f.bbox[0] * w, f.bbox[1] * h, f.bbox[2] * w, f.bbox[3] * h]) {
+            people.faces[i].shape = s.blend;
+            people.faces[i].lips = s.lips;
+        }
+    }
+    let faces = std::mem::take(&mut people.faces);
+    *people = faces::judge(faces, &crate::eyes::EyeBook::default(), None);
+}
+
 #[cfg(feature = "faces")]
 fn read_bodies(pm: &crate::pose::PoseModel, img: &image::RgbImage, people: &mut People) {
     let (w, h) = (img.width() as f32, img.height() as f32);

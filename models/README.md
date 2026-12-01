@@ -24,3 +24,6 @@ chuyển từ Keras sang ONNX một lần và lưu thẳng trong git (không có
 `u2net_human_seg.onnx` (U²-Net tách người, Apache-2.0, bản của rembg, 176 MB) không nằm trong bản cài: tab «Chỉnh ảnh»
 tải nó về thư mục dữ liệu của app lần đầu anh dùng «Tách nền / Làm mờ nền» (kiểm tra sha256). Có file này thì
 «Làm trắng & sáng da» làm cả cổ, vai, tay; không có thì chỉ làm mặt và cổ.
+`face_mesh_mediapipe.onnx` (lưới 478 điểm mặt) và `face_blendshapes_mediapipe.onnx` (52 số đo nét mặt) của MediaPipe
+Face Landmarker (Google, Apache-2.0), đổi từ `face_landmarker.task` (float16, bản 1) bằng tf2onnx 1.17, opset 13,
+có sẵn trong git. Dùng để thấy miệng đang nói dở hoặc méo và mắt nhìn xuống, khoảng 20 ms mỗi khuôn mặt.

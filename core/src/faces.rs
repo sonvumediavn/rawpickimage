@@ -205,9 +205,47 @@ pub struct FaceInfo {
     /// How this person stands and moves ([`crate::pose`]); only for the largest main faces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<crate::pose::Body>,
+    /// The face mesh's 52 expression measures (0–255, [`crate::mesh`]); empty when the face
+    /// was too small or the model is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape: Vec<u8>,
+    /// Gap between the inner lips over the mouth width, from the face mesh (0 when not measured).
+    #[serde(default)]
+    pub lips: f32,
 }
 
 impl FaceInfo {
+    /// One of the face mesh's expression measures, 0–1 (`i` = [`crate::mesh`] index).
+    pub fn blend(&self, i: usize) -> Option<f32> {
+        self.shape.get(i).map(|&v| v as f32 / 255.0)
+    }
+
+    fn blend2(&self, i: [usize; 2]) -> Option<f32> {
+        Some((self.blend(i[0])? + self.blend(i[1])?) / 2.0)
+    }
+
+    /// Caught mid-word: lips apart without a real smile (a broad smile shows teeth too, but
+    /// lifts the corners fully). Measured on Sơn's photos: closed ≈ 0.02, mid-word ≈ 0.09 (no
+    /// smile) to 0.13 (half a smile, 0.6, eyes on his notes), a broad smile ≈ 0.17 at 0.9.
+    pub fn talking(&self) -> bool {
+        self.blend2(crate::mesh::MOUTH_SMILE).is_some_and(|smile| self.lips >= 0.06 && smile < 0.75)
+    }
+
+    /// The mouth pulled to one side, or smiling with one side only.
+    pub fn lopsided(&self) -> bool {
+        use crate::mesh::{MOUTH_LEFT, MOUTH_RIGHT, MOUTH_SMILE};
+        let (Some(l), Some(r), Some(sl), Some(sr)) = (self.blend(MOUTH_LEFT), self.blend(MOUTH_RIGHT), self.blend(MOUTH_SMILE[0]), self.blend(MOUTH_SMILE[1])) else {
+            return false;
+        };
+        l.max(r) >= 0.35 || (sl - sr).abs() >= 0.3
+    }
+
+    /// The face mesh sees the eyes looking down with the lids lowered (reading notes).
+    fn mesh_looks_down(&self) -> bool {
+        use crate::mesh::{EYE_BLINK, EYE_LOOK_DOWN};
+        self.blend2(EYE_LOOK_DOWN).is_some_and(|d| d >= 0.45) && self.blend2(EYE_BLINK).is_some_and(|b| b >= 0.35)
+    }
+
     /// Probability (0–1) of expression `k` ([`crate::faceid::EXPRESSIONS`]), None when unknown.
     pub fn expression(&self, k: usize) -> Option<f32> {
         (self.expr.len() == crate::faceid::EXPRESSIONS.len()).then(|| self.expr[k] as f32 / 255.0)
@@ -222,7 +260,7 @@ impl FaceInfo {
     /// The head may stay upright, so the head angle misses it; the eye model, half sure the eyes
     /// are closed, does not. Only eyes seen well enough, and not where Sơn said they are open.
     pub fn eyes_down(&self) -> bool {
-        self.eye_seen && !self.closed && !self.by_hand && (self.p_closed >= 0.2 || self.eye_p.is_some_and(|p| p >= 0.3))
+        self.eye_seen && !self.closed && !self.by_hand && (self.p_closed >= 0.2 || self.eye_p.is_some_and(|p| p >= 0.3) || self.mesh_looks_down())
     }
 
     /// Angry, disgusted, afraid or sad (0–1): the faces nobody wants in an event photo.
@@ -483,6 +521,8 @@ pub fn assess_with(img: &RgbImage, g: &Gray, raw: &[RawFace], net: Option<&EyeNe
                 id: vec![],
                 expr: vec![],
                 body: None,
+                shape: vec![],
+                lips: 0.0,
             }
         })
         .collect();
@@ -506,7 +546,7 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
         return People { notes: vec!["Không thấy khuôn mặt nào, tiêu chí này không tính vào điểm".into()], ..Default::default() };
     }
     for (i, f) in faces.iter_mut().enumerate() {
-        f.issues.retain(|x| !matches!(x.as_str(), "nhắm mắt" | "mắt lim dim" | "mắt nhìn xuống" | "khẩu hình chưa đẹp" | "đang há miệng" | "mặt nghiêng" | "cúi đầu" | "nét mặt khó chịu" | "nét mặt hơi căng" | "nét mặt đờ" | "tay che mặt"));
+        f.issues.retain(|x| !matches!(x.as_str(), "nhắm mắt" | "mắt lim dim" | "mắt nhìn xuống" | "đang nói dở" | "miệng méo" | "khẩu hình chưa đẹp" | "đang há miệng" | "mặt nghiêng" | "cúi đầu" | "nét mặt khó chịu" | "nét mặt hơi căng" | "nét mặt đờ" | "tay che mặt"));
         let mut s = f.base;
         f.hand_marks.clear();
         let mut marks = [false; 3];
@@ -522,10 +562,14 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
                 None => book.p_mark(m, &mark_features(m, f.mouth_open, f.yaw, f.pitch)) >= 0.5,
             };
         }
+        // Mid-word or a lopsided mouth, read on the face mesh, unless Sơn said otherwise.
+        let mouth_hand = f.hand_marks.contains(&Mark::Mouth);
+        let (talking, lopsided) = if mouth_hand || f.small { (false, false) } else { (f.talking(), f.lopsided()) };
+        marks[0] = marks[0] || talking || lopsided;
         [f.mouth_bad, f.turned, f.down] = marks;
         if f.mouth_bad {
             s -= 0.8;
-            f.issues.push("khẩu hình chưa đẹp".into());
+            f.issues.push(if talking { "đang nói dở" } else if lopsided { "miệng méo" } else { "khẩu hình chưa đẹp" }.into());
         }
         if f.turned {
             // A turned face can be the best frame: no penalty, Sơn's own choices decide.
