@@ -35,8 +35,9 @@ fn main() -> anyhow::Result<()> {
         eprintln!("seg run {:?}", t.elapsed());
         person = Some(retouch::refine_mask(&img, &low));
     }
+    let ai = if std::env::var("NOAI").is_ok() { None } else { retouch::MiGan::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/migan_512_places2.onnx"))).ok() };
     let t = Instant::now();
-    let r = retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s);
+    let r = retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s, ai.as_ref().map(|m| m as &dyn retouch::Inpainter));
     eprintln!("render {:?}", t.elapsed());
     match r.to_rgba() { Some(x) => x.save(&a[2])?, None => r.rgb.save(&a[2])? }
     Ok(())

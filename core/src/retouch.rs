@@ -15,6 +15,7 @@
 
 use crate::faces::RawFace;
 use image::{GrayImage, RgbImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// What to do with the background.
@@ -551,6 +552,70 @@ impl Parse {
     }
 }
 
+/// MI-GAN (Picsart AI Research, MIT licence), the 512 Places2 model converted to ONNX: fills
+/// holes with matching texture. Results are remembered (same picture and hole → same fill), so
+/// moving other sliders does not run it again.
+pub const INPAINT_MODEL: &str = "migan_512_places2.onnx";
+
+#[cfg(feature = "faces")]
+pub struct MiGan {
+    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    memo: std::sync::Mutex<Vec<(u64, RgbImage)>>,
+}
+
+#[cfg(feature = "faces")]
+impl MiGan {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        use tract_onnx::prelude::*;
+        let s = INPAINT_SIDE as usize;
+        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, 4, s, s]).into())?.into_optimized()?.into_runnable()?;
+        Ok(Self { model, memo: std::sync::Mutex::new(vec![]) })
+    }
+}
+
+#[cfg(feature = "faces")]
+impl Inpainter for MiGan {
+    fn fill(&self, rgb: &RgbImage, hole: &GrayImage) -> Option<RgbImage> {
+        use tract_onnx::prelude::*;
+        let s = INPAINT_SIDE as usize;
+        if rgb.width() as usize != s || rgb.height() as usize != s || hole.dimensions() != rgb.dimensions() {
+            return None;
+        }
+        // FNV-1a over both inputs.
+        let mut key: u64 = 0xcbf29ce484222325;
+        for b in rgb.as_raw().iter().chain(hole.as_raw().iter()) {
+            key ^= *b as u64;
+            key = key.wrapping_mul(0x100000001b3);
+        }
+        if let Some((_, img)) = self.memo.lock().ok()?.iter().find(|(k, _)| *k == key) {
+            return Some(img.clone());
+        }
+        // Channel 0: 0.5 − hole; then the picture in −1..1 with the hole blanked.
+        let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, 4, s, s), |(_, c, y, x)| {
+            let m = if hole.get_pixel(x as u32, y as u32)[0] > 120 { 1.0 } else { 0.0 };
+            if c == 0 {
+                0.5 - m
+            } else {
+                (rgb.get_pixel(x as u32, y as u32)[c - 1] as f32 / 127.5 - 1.0) * (1.0 - m)
+            }
+        })
+        .into();
+        let out = self.model.run(tvec!(input.into())).ok()?;
+        let v = out[0].to_plain_array_view::<f32>().ok()?;
+        let img = RgbImage::from_fn(s as u32, s as u32, |x, y| {
+            let px = |c: usize| (v[[0, c, y as usize, x as usize]] * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8;
+            image::Rgb([px(0), px(1), px(2)])
+        });
+        if let Ok(mut m) = self.memo.lock() {
+            if m.len() >= 24 {
+                m.remove(0);
+            }
+            m.push((key, img.clone()));
+        }
+        Some(img)
+    }
+}
+
 #[cfg(feature = "faces")]
 pub struct FaceParser {
     model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
@@ -686,6 +751,10 @@ struct MeshGeo {
     lips_in: Poly,
     /// Iris centre and radius.
     iris: [((f32, f32), f32); 2],
+    /// The wings of the nose (subject's right, left), its tip and the point under it.
+    alae: [(f32, f32); 2],
+    nose_tip: (f32, f32),
+    subnasale: (f32, f32),
 }
 
 impl MeshGeo {
@@ -702,6 +771,9 @@ impl MeshGeo {
             lips_out: Poly::of(m, &LIPS_OUT),
             lips_in: Poly::of(m, &LIPS_IN),
             iris: [iris(468), iris(473)],
+            alae: [m[64], m[294]],
+            nose_tip: m[1],
+            subnasale: m[2],
         })
     }
 }
@@ -1026,6 +1098,259 @@ fn masked_blur(p: &Plane, m: &Plane, mb: &Plane, r: usize) -> Plane {
 
 /// All the skin work for one face: blemishes, smoothing, wrinkles, even tone, dark circles,
 /// shine, lighter skin.
+/// Dark spots (acne, moles, marks): darker than the skin around them by more than texture.
+/// Returns how much of a spot each pixel is, how hard each pixel may be cleaned, and the area
+/// searched (face skin, plus the body's when `blb` > 0).
+fn find_spots(lum: &Plane, mask: &Plane, tm: &Plane, face_w: f32, bl: f32, blb: f32) -> (Option<Plane>, Vec<f32>, Plane) {
+    let n = mask.d.len();
+    let r_b = (face_w * 0.05).round().max(3.0) as usize;
+    let spot_mask = if blb > 0.0 { mask.map2(tm, |a, b| a.max(b)) } else { mask.clone() };
+    let on = |v: f32| if v > 0.0 { 1.0 } else { 0.0 };
+    let spot_k: Vec<f32> = (0..n).map(|i| mask.d[i] * (0.7 + 0.3 * bl) * on(bl) + (tm.d[i] - mask.d[i]).max(0.0) * (0.7 + 0.3 * blb) * on(blb)).collect();
+    let mb_s = soft_blur(&spot_mask, r_b);
+    let spots = (bl > 0.0 || blb > 0.0).then(|| {
+        let base = masked_blur(lum, &spot_mask, &mb_s, (face_w * 0.04).round().max(2.0) as usize);
+        let t = 0.03 - 0.016 * bl.max(blb);
+        let sp = base.map2(lum, |b, l| smoothstep(t, t + 0.035, b - l));
+        // Grow a little so the edge of the spot goes too.
+        let grown = box_blur(&sp, (face_w * 0.008).round().max(1.0) as usize);
+        Plane { w: sp.w, h: sp.h, d: grown.d.iter().map(|v| (v * 2.5).min(1.0)).collect() }
+    });
+    let spots = spots.map(|p| soft_blur(&p, (face_w * 0.01).round().max(1.0) as usize));
+    (spots, spot_k, spot_mask)
+}
+
+/// Keeps the small, roundish parts of a 0/1 mask (blemishes, moles), drops lines and big areas.
+/// A dropped part gets a second look at a higher darkness (`dark` ≥ `t2`): a mole touching a fold
+/// is darker than the fold and comes out on its own.
+fn keep_spots(m: &mut Plane, dark: &Plane, t2: f32, face_w: f32) {
+    let cleared = spot_pass(m, face_w);
+    // Within each dropped part, only what is nearly as dark as its darkest point.
+    let mut again = Plane::new(m.w, m.h, 0.0);
+    for comp in &cleared {
+        let top = comp.iter().map(|&i| dark.d[i]).fold(0f32, f32::max);
+        let cut = t2.max(0.55 * top);
+        for &i in comp {
+            if dark.d[i] >= cut {
+                again.d[i] = 1.0;
+            }
+        }
+    }
+    spot_pass(&mut again, face_w);
+    for (a, b) in m.d.iter_mut().zip(&again.d) {
+        if *b > 0.0 {
+            *a = 1.0;
+        }
+    }
+}
+
+/// One labelling pass: clears parts that are not spot-like, returns the parts cleared.
+fn spot_pass(m: &mut Plane, face_w: f32) -> Vec<Vec<usize>> {
+    let (w, h) = (m.w, m.h);
+    // A big mole with its halo is up to ~13 % of the face wide; lines are long and thin.
+    let dmax = 0.13 * face_w;
+    let amax = 0.785 * dmax * dmax;
+    let mut seen = vec![false; w * h];
+    let mut cleared = vec![];
+    let mut stack = vec![];
+    let mut comp = vec![];
+    for s in 0..w * h {
+        if m.d[s] == 0.0 || seen[s] {
+            continue;
+        }
+        comp.clear();
+        stack.push(s);
+        seen[s] = true;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            let mut go = |j: usize| {
+                if m.d[j] != 0.0 && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            };
+            if x > 0 { go(i - 1); }
+            if x + 1 < w { go(i + 1); }
+            if y > 0 { go(i - w); }
+            if y + 1 < h { go(i + w); }
+        }
+        let long = (x1 - x0 + 1).max(y1 - y0 + 1) as f32;
+        let thin = (comp.len() as f32 / (long * long)) < 0.25 && long > 0.04 * face_w;
+        if comp.len() as f32 > amax || long > dmax * 1.3 || thin {
+            for &i in &comp {
+                m.d[i] = 0.0;
+            }
+            cleared.push(comp.clone());
+        }
+    }
+    cleared
+}
+
+/// Fills holes in a 512 × 512 picture (an AI inpainting model).
+pub trait Inpainter: Sync {
+    /// `hole` is 255 where to fill. Returns the filled picture, or None when it failed.
+    fn fill(&self, rgb: &RgbImage, hole: &GrayImage) -> Option<RgbImage>;
+}
+
+/// Side of the inpainting window, and the margin of context kept around the part pasted back.
+const INPAINT_SIDE: u32 = 512;
+const INPAINT_MARGIN: u32 = 48;
+
+/// Blemishes and moles filled by the AI on the untouched picture (before any colour work), at the
+/// picture's own resolution so the filled skin has the same grain. True when it did the work.
+fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&Plane>, ai: &dyn Inpainter) -> bool {
+    let a = |v: f32| (v / 100.0).clamp(0.0, 1.0);
+    let (bl, blb) = (a(s.blemish), a(s.blemish_body));
+    if bl <= 0.0 && blb <= 0.0 {
+        return false;
+    }
+    let Some(reg) = g.body_region(img.width(), img.height()) else { return false };
+    let Some(tone) = skin_tone(img, g) else { return false };
+    let z = skin_mask(img, g, &tone, reg, person);
+    let (x0, y0, w, h) = reg;
+    let ch = planes_of(img, x0, y0, w, h);
+    let lum = ch[0].map2(&ch[1], |r, g| 0.299 * r + 0.587 * g).map2(&ch[2], |a, b| a + 0.114 * b);
+    let face_w = g.ed * 2.4;
+    let (spots, spot_k, spot_mask) = find_spots(&lum, &z.skin, &z.tone, face_w, bl, blb);
+    let Some(sp) = spots else { return false };
+    let k: Vec<f32> = sp.d.iter().zip(&spot_k).map(|(a, b)| (a * b).min(1.0)).collect();
+    // The marks themselves, not grown: clearly darker than the skin around them.
+    let r_b = (face_w * 0.05).round().max(3.0) as usize;
+    let around = masked_blur(&lum, &spot_mask, &soft_blur(&spot_mask, r_b), (face_w * 0.04).round().max(2.0) as usize);
+    let t = 0.03 - 0.016 * bl.max(blb) + 0.012;
+    // A dark mole punches a hole in the skin mask itself: count it as skin when skin is all around.
+    let skin_near = box_blur(&Plane { w: w as usize, h: h as usize, d: spot_k.clone() }, (face_w * 0.03).round().max(2.0) as usize);
+    // What to fill: away from the eyes, brows, lips and nostrils (dark on purpose).
+    let Some(m) = &g.mesh else { return false };
+    let nose = {
+        let (l, r) = (m.alae[0], m.alae[1]);
+        let c = ((m.nose_tip.0 + m.subnasale.0) / 2.0, (m.nose_tip.1 + m.subnasale.1) / 2.0);
+        (c, ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt() * 0.62)
+    };
+    let mut hard = Plane::new(w as usize, h as usize, 0.0);
+    let debug = std::env::var("RT_DEBUG").is_ok();
+    let mut dbg = debug.then(|| RgbImage::new(w, h));
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            if let Some(d) = dbg.as_mut() {
+                let dark = ((around.d[i] - lum.d[i]) / t * 120.0).clamp(0.0, 255.0) as u8;
+                d.put_pixel(x, y, image::Rgb([dark, (spot_k[i] * 120.0) as u8, 0]));
+            }
+            if spot_k[i].max(skin_near.d[i]) <= 0.3 || around.d[i] - lum.d[i] < t {
+                continue;
+            }
+            let pt = ((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5);
+            let near_feature = (0..2).any(|e| m.eyes[e].sd(pt) < 0.12 * g.ed || m.brows[e].sd(pt) < 0.06 * g.ed)
+                || m.lips_out.sd(pt) < 0.06 * g.ed
+                || ((pt.0 - nose.0 .0).powi(2) + (pt.1 - nose.0 .1).powi(2)).sqrt() < nose.1;
+            if !near_feature {
+                hard.d[i] = 1.0;
+            } else if let Some(d) = dbg.as_mut() {
+                d.put_pixel(x, y, image::Rgb([0, 0, 255]));
+            }
+        }
+    }
+    let before = hard.d.iter().filter(|v| **v > 0.0).count();
+    // Only spot-sized marks: lines (wrinkles, folds) and big dark areas are not blemishes.
+    let dark = Plane { w: w as usize, h: h as usize, d: around.d.iter().zip(&lum.d).map(|(a, l)| a - l).collect() };
+    keep_spots(&mut hard, &dark, t * 1.8, face_w);
+    if let Some(mut d) = dbg {
+        for (i, v) in hard.d.iter().enumerate() {
+            if *v > 0.0 {
+                d.put_pixel(i as u32 % w, i as u32 / w, image::Rgb([255, 255, 255]));
+            }
+        }
+        let _ = d.save(std::env::temp_dir().join("rt_ai_debug.png"));
+    }
+    if std::env::var("RT_DEBUG").is_ok() {
+        let kk = k.iter().filter(|v| **v > 0.2).count();
+        let kmax = k.iter().cloned().fold(0f32, f32::max);
+        eprintln!("ai_blemishes: k>0.2 {kk} (max {kmax:.2}), not near features {before}, spot-like {}", hard.d.iter().filter(|v| **v > 0.0).count());
+    }
+    let grow = (face_w * 0.012).round().max(2.0) as usize;
+    let hole = { let b = box_blur(&hard, grow); Plane { w: b.w, h: b.h, d: b.d.iter().map(|v| if *v > 0.01 { 1.0 } else { 0.0 }).collect() } };
+    if hole.d.iter().all(|v| *v == 0.0) {
+        return true;
+    }
+    // How much of the AI fill each pixel takes: the hole, soft at its rim, as strong as the slider.
+    let blend = soft_blur(&hole, 1);
+    let strength: Vec<f32> = blend.d.iter().zip(&k).map(|(b, kk)| b * (0.75 + 0.25 * kk.max(*b))).collect();
+    // Windows of 512 at full resolution over the holes, each pasting back its middle part; the
+    // windows run side by side on the CPU cores.
+    let step = INPAINT_SIDE - 2 * INPAINT_MARGIN;
+    let (iw, ih) = (img.width(), img.height());
+    let side = INPAINT_SIDE.min(iw).min(ih);
+    let mut jobs = vec![];
+    let mut wy = 0;
+    while wy < h {
+        let mut wx = 0;
+        while wx < w {
+            let (cw, chh) = (step.min(w - wx), step.min(h - wy));
+            let any = (wy..wy + chh).any(|y| (wx..wx + cw).any(|x| hole.d[(y * w + x) as usize] > 0.0));
+            if any && jobs.len() < 24 {
+                let cx = (x0 + wx + cw / 2) as i64;
+                let cy = (y0 + wy + chh / 2) as i64;
+                let lx = (cx - side as i64 / 2).clamp(0, (iw - side) as i64) as u32;
+                let ly = (cy - side as i64 / 2).clamp(0, (ih - side) as i64) as u32;
+                jobs.push((wx, wy, cw, chh, lx, ly));
+            }
+            wx += step;
+        }
+        wy += step;
+    }
+    let orig = img.clone();
+    let fills: Vec<Option<RgbImage>> = jobs
+        .par_iter()
+        .map(|&(_, _, _, _, lx, ly)| {
+            let crop = image::imageops::crop_imm(&orig, lx, ly, side, side).to_image();
+            let mut hm = GrayImage::new(side, side);
+            for y in 0..side {
+                for x in 0..side {
+                    let (px, py) = (lx + x, ly + y);
+                    if px >= x0 && py >= y0 && px < x0 + w && py < y0 + h && hole.d[((py - y0) * w + (px - x0)) as usize] > 0.0 {
+                        hm.put_pixel(x, y, image::Luma([255]));
+                    }
+                }
+            }
+            if side == INPAINT_SIDE {
+                ai.fill(&crop, &hm)
+            } else {
+                let c = crate::metrics::resize(&crop, INPAINT_SIDE, INPAINT_SIDE);
+                let m = image::imageops::resize(&hm, INPAINT_SIDE, INPAINT_SIDE, image::imageops::FilterType::Nearest);
+                ai.fill(&c, &m).map(|f| crate::metrics::resize(&f, side, side))
+            }
+        })
+        .collect();
+    for (&(wx, wy, cw, chh, lx, ly), fill) in jobs.iter().zip(&fills) {
+        let Some(fill) = fill else { continue };
+        for y in wy..wy + chh {
+            for x in wx..wx + cw {
+                let i = (y * w + x) as usize;
+                let t = strength[i];
+                if t <= 0.0 {
+                    continue;
+                }
+                let (px, py) = (x0 + x, y0 + y);
+                if px < lx || py < ly || px >= lx + side || py >= ly + side {
+                    continue;
+                }
+                let f = fill.get_pixel(px - lx, py - ly);
+                let o = orig.get_pixel(px, py);
+                let v = |c: usize| to_u8((o[c] as f32 + (f[c] as f32 - o[c] as f32) * t) / 255.0);
+                img.put_pixel(px, py, image::Rgb([v(0), v(1), v(2)]));
+            }
+        }
+    }
+    true
+}
+
 fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&Plane>) {
     let Some(reg) = g.body_region(img.width(), img.height()) else { return };
     let Some(tone) = skin_tone(img, g) else { return };
@@ -1049,23 +1374,9 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
 
     let lum = ch[0].map2(&ch[1], |r, g| 0.299 * r + 0.587 * g).map2(&ch[2], |a, b| a + 0.114 * b);
     let mblur = |r: usize| soft_blur(mask, r);
-    // Dark spots (acne, moles, marks): darker than the skin around them by more than texture.
     let r_b = (face_w * 0.05).round().max(3.0) as usize;
     let mb_b = mblur(r_b);
-    // Where blemishes are looked for, and how hard each pixel is cleaned.
-    let spot_mask = if blb > 0.0 { mask.map2(tm, |a, b| a.max(b)) } else { mask.clone() };
-    let on = |v: f32| if v > 0.0 { 1.0 } else { 0.0 };
-    let spot_k: Vec<f32> = (0..n).map(|i| mask.d[i] * (0.7 + 0.3 * bl) * on(bl) + (tm.d[i] - mask.d[i]).max(0.0) * (0.7 + 0.3 * blb) * on(blb)).collect();
-    let mb_s = if blb > 0.0 { soft_blur(&spot_mask, r_b) } else { mb_b.clone() };
-    let spots = (bl > 0.0 || blb > 0.0).then(|| {
-        let base = masked_blur(&lum, &spot_mask, &mb_s, (face_w * 0.04).round().max(2.0) as usize);
-        let t = 0.03 - 0.016 * bl.max(blb);
-        let sp = base.map2(&lum, |b, l| smoothstep(t, t + 0.035, b - l));
-        // Grow a little so the edge of the spot goes too.
-        let grown = box_blur(&sp, (face_w * 0.008).round().max(1.0) as usize);
-        Plane { w: sp.w, h: sp.h, d: grown.d.iter().map(|v| (v * 2.5).min(1.0)).collect() }
-    });
-    let spots = spots.map(|p| soft_blur(&p, (face_w * 0.01).round().max(1.0) as usize));
+    let (spots, spot_k, spot_mask) = find_spots(&lum, mask, tm, face_w, bl, blb);
     // Shine: brighter than the skin around it.
     let shine = (oil > 0.0).then(|| {
         let base = masked_blur(&lum, mask, &mb_b, r_b);
@@ -1775,9 +2086,35 @@ fn apply_background(img: &mut RgbImage, alpha: &Plane, s: &Settings) -> Option<G
 /// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
 /// (only needed for a background change).
 /// `extras[i]` is what else is known about `faces[i]` (mesh, skin map); may be shorter.
-pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
+/// `ai` fills blemishes and moles when given (else they are blended away from the skin around).
+pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, ai: Option<&dyn Inpainter>) -> Rendered {
     let person = person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize);
     let mut out = img.clone();
+    let geos: Vec<FaceGeo> = faces
+        .iter()
+        .enumerate()
+        .filter_map(|(fi, f)| {
+            let mut g = FaceGeo::new(f)?;
+            if let Some(x) = extras.get(fi) {
+                if !x.mesh.is_empty() {
+                    g = g.with_mesh(&x.mesh);
+                }
+                g.parse = x.parse.clone();
+            }
+            Some(g)
+        })
+        .collect();
+    // Blemishes the AI fills are taken out first, on the untouched colours.
+    let mut ai_done = vec![false; geos.len()];
+    if let Some(ai) = ai {
+        if s.needs_faces() {
+            for (k, g) in geos.iter().enumerate() {
+                if g.ed > 14.0 {
+                    ai_done[k] = ai_blemishes(&mut out, g, s, person, ai);
+                }
+            }
+        }
+    }
     if !s.tone_is_identity() {
         let lut = tone_luts(img, s);
         for p in out.pixels_mut() {
@@ -1788,16 +2125,11 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
     }
     colour_pass(&mut out, s);
     if s.needs_faces() {
-        for (fi, f) in faces.iter().enumerate() {
-            let Some(mut g) = FaceGeo::new(f) else { continue };
-            if let Some(x) = extras.get(fi) {
-                if !x.mesh.is_empty() {
-                    g = g.with_mesh(&x.mesh);
-                }
-                g.parse = x.parse.clone();
-            }
+        for (k, g) in geos.iter().enumerate() {
+            // What the AI left (spots right by the eyes, lips, nose) the skin step still softens.
+            let _ = ai_done[k];
             if s.skin_work() {
-                retouch_skin(&mut out, &g, s, person);
+                retouch_skin(&mut out, g, s, person);
             }
             if g.ed > 14.0 {
                 if s.lips > 0.0 {
@@ -2019,7 +2351,7 @@ mod tests {
     #[test]
     fn identity_settings_change_nothing() {
         let img = RgbImage::from_fn(30, 20, |x, y| image::Rgb([(x * 8) as u8, (y * 12) as u8, 90]));
-        let r = render(&img, &[], &[], &[], None, &Settings::default());
+        let r = render(&img, &[], &[], &[], None, &Settings::default(), None);
         assert_eq!(r.rgb, img);
         assert!(r.alpha.is_none());
     }
@@ -2030,7 +2362,7 @@ mod tests {
         let mut a = Plane::new(10, 10, 0.0);
         a.d[0] = 1.0;
         let s = Settings { background: Background::Color, bg_color: "#ff0000".into(), ..Default::default() };
-        let r = render(&img, &[], &[], &[], Some(&a), &s);
+        let r = render(&img, &[], &[], &[], Some(&a), &s, None);
         assert_eq!(r.rgb.get_pixel(0, 0).0, [10, 200, 10]);
         assert_eq!(r.rgb.get_pixel(5, 5).0, [255, 0, 0]);
     }

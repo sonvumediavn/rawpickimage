@@ -32,3 +32,7 @@ Tab «Chỉnh ảnh» cũng dùng lưới này để khoanh đúng mắt, lông 
 `selfie_multiclass_256x256.tflite` (float32, bản latest) bằng tf2onnx 1.17, opset 13, có sẵn trong git
 (sha256 b673fe4a…92414551b). Chia vùng quanh mỗi khuôn mặt thành nền, tóc, da người, da mặt, quần áo, phụ kiện;
 tab «Chỉnh ảnh» dùng nó để chỉ làm mịn và làm sáng đúng chỗ da, không lan sang tóc, áo hay tường màu da.
+`migan_512_places2.onnx`: MI-GAN 512 Places2 (Picsart AI Research, MIT cả mã lẫn trọng số), lấy bản TorchScript
+`migan_traced.pt` của IOPaint (GitHub Sanster/models, md5 76eb3b1a…7a11b89c) đổi sang ONNX bằng torch 2.5.1, opset 13,
+có sẵn trong git (sha256 7a6b4bba…9838db). Tab «Chỉnh ảnh» dùng nó để vẽ lại chỗ nốt ruồi, mụn đã xoá cho liền
+với lỗ chân lông xung quanh (ô 512 × 512 ở đúng độ phân giải ảnh, khoảng 1 giây mỗi ô trên CPU).

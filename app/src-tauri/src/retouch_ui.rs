@@ -19,6 +19,7 @@ struct State {
     pose: Mutex<Option<Arc<rawpick_core::pose::PoseModel>>>,
     mesh: Mutex<Option<Arc<rawpick_core::mesh::MeshModel>>>,
     parser: Mutex<Option<Arc<retouch::FaceParser>>>,
+    inpaint: Mutex<Option<Arc<retouch::MiGan>>>,
     /// Newest preview asked for: older ones still running give up.
     ticket: AtomicU32,
 }
@@ -90,6 +91,16 @@ fn parser(app: &App) -> Option<Arc<retouch::FaceParser>> {
     if d.is_none() {
         let p = face_model_path(app)?.parent()?.join(retouch::PARSE_MODEL);
         *d = retouch::FaceParser::load(&p).ok().map(Arc::new);
+    }
+    d.clone()
+}
+
+/// The AI that fills blemishes and moles (next to the face model too).
+fn inpainter(app: &App) -> Option<Arc<retouch::MiGan>> {
+    let mut d = st().inpaint.lock().unwrap();
+    if d.is_none() {
+        let p = face_model_path(app)?.parent()?.join(retouch::INPAINT_MODEL);
+        *d = retouch::MiGan::load(&p).ok().map(Arc::new);
     }
     d.clone()
 }
@@ -241,7 +252,8 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
     }
     let person = if wants_person(&s) { c.person.as_ref() } else { None };
     let bodies = if s.needs_body() { c.bodies.clone().unwrap_or_default() } else { vec![] };
-    let r = retouch::render(&c.img, &c.faces, &c.extras, &bodies, person, &s);
+    let ai = inpainter(app);
+    let r = retouch::render(&c.img, &c.faces, &c.extras, &bodies, person, &s, ai.as_deref().map(|m| m as &dyn retouch::Inpainter));
     let (bytes, ext) = match r.to_rgba() {
         Some(rgba) => {
             let mut out = vec![];
@@ -319,7 +331,8 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
             let extras = extras_of(app, &img, &faces);
             let person = if wants_person(&s) { person_mask(app, &img) } else { None };
             let bodies = if s.needs_body() { bodies_of(app, &img, &faces) } else { vec![] };
-            let r = retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s);
+            let ai = inpainter(app);
+            let r = retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s, ai.as_deref().map(|m| m as &dyn retouch::Inpainter));
             drop(person);
             let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "anh".into());
             let (bytes, ext) = match r.to_rgba() {
