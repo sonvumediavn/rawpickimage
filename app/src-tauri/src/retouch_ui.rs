@@ -17,6 +17,7 @@ struct State {
     det: Mutex<Option<Arc<FaceDetector>>>,
     seg: Mutex<Option<Arc<Segmenter>>>,
     pose: Mutex<Option<Arc<rawpick_core::pose::PoseModel>>>,
+    mesh: Mutex<Option<Arc<rawpick_core::mesh::MeshModel>>>,
     /// Newest preview asked for: older ones still running give up.
     ticket: AtomicU32,
 }
@@ -25,6 +26,7 @@ struct Cached {
     path: PathBuf,
     img: image::RgbImage,
     faces: Vec<RawFace>,
+    meshes: Vec<Vec<(f32, f32)>>,
     person: Option<Plane>,
     bodies: Option<Vec<rawpick_core::pose::Skeleton>>,
 }
@@ -69,6 +71,22 @@ fn pose_model(app: &App) -> Option<Arc<rawpick_core::pose::PoseModel>> {
         *d = rawpick_core::pose::PoseModel::load(&p).ok().map(Arc::new);
     }
     d.clone()
+}
+
+/// The 478-point face mesh model sits next to the face model too.
+fn mesh_model(app: &App) -> Option<Arc<rawpick_core::mesh::MeshModel>> {
+    let mut d = st().mesh.lock().unwrap();
+    if d.is_none() {
+        let dir = face_model_path(app)?.parent()?.to_path_buf();
+        *d = rawpick_core::mesh::MeshModel::load(&dir).ok().map(Arc::new);
+    }
+    d.clone()
+}
+
+/// Exact outlines (eyes, brows, lips, face) for each face; empty where the mesh found none.
+fn meshes_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<Vec<(f32, f32)>> {
+    let Some(m) = mesh_model(app) else { return vec![] };
+    faces.iter().map(|f| m.points(img, [f.x, f.y, f.w, f.h]).unwrap_or_default()).collect()
 }
 
 /// Body landmarks of the largest people (the main subjects).
@@ -186,10 +204,11 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
         let pv = preview::load(&path, PREVIEW_LONG).map_err(|e| format!("{e:#}"))?;
         let img = if pv.rgb.width().max(pv.rgb.height()) > PREVIEW_LONG { metrics::resize_long(&pv.rgb, PREVIEW_LONG) } else { pv.rgb };
         let faces = faces_of(app, &img);
+        let meshes = meshes_of(app, &img, &faces);
         if !before.exists() {
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
-        *cache = Some(Cached { path: path.clone(), img, faces, person: None, bodies: None });
+        *cache = Some(Cached { path: path.clone(), img, faces, meshes, person: None, bodies: None });
     }
     let c = cache.as_mut().unwrap();
     if wants_person(&s) && c.person.is_none() {
@@ -200,7 +219,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
     }
     let person = if wants_person(&s) { c.person.as_ref() } else { None };
     let bodies = if s.needs_body() { c.bodies.clone().unwrap_or_default() } else { vec![] };
-    let r = retouch::render(&c.img, &c.faces, &bodies, person, &s);
+    let r = retouch::render(&c.img, &c.faces, &c.meshes, &bodies, person, &s);
     let (bytes, ext) = match r.to_rgba() {
         Some(rgba) => {
             let mut out = vec![];
@@ -275,9 +294,10 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
         let mut one = || -> Result<(), String> {
             let img = rawpick_core::convert::decode_full(p).map_err(|e| format!("{e:#}"))?;
             let faces = if s.needs_faces() { faces_of(app, &img) } else { vec![] };
+            let meshes = meshes_of(app, &img, &faces);
             let person = if wants_person(&s) { person_mask(app, &img) } else { None };
             let bodies = if s.needs_body() { bodies_of(app, &img, &faces) } else { vec![] };
-            let r = retouch::render(&img, &faces, &bodies, person.as_ref(), &s);
+            let r = retouch::render(&img, &faces, &meshes, &bodies, person.as_ref(), &s);
             drop(person);
             let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "anh".into());
             let (bytes, ext) = match r.to_rgba() {

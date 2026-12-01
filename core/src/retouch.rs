@@ -495,9 +495,112 @@ struct FaceGeo {
     ux: (f32, f32),
     uy: (f32, f32),
     face: RawFace,
+    /// Exact outlines from the 478-point face mesh, when it found the face.
+    mesh: Option<MeshGeo>,
+}
+
+/// A closed outline in picture pixels.
+struct Poly {
+    pts: Vec<(f32, f32)>,
+    bb: [f32; 4],
+}
+
+impl Poly {
+    fn of(m: &[(f32, f32)], idx: &[usize]) -> Self {
+        let pts: Vec<(f32, f32)> = idx.iter().map(|&i| m[i]).collect();
+        let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for p in &pts {
+            bb = [bb[0].min(p.0), bb[1].min(p.1), bb[2].max(p.0), bb[3].max(p.1)];
+        }
+        Poly { pts, bb }
+    }
+
+    /// Signed distance from the outline: negative inside.
+    fn sd(&self, p: (f32, f32)) -> f32 {
+        let n = self.pts.len();
+        let mut d2 = f32::MAX;
+        let mut inside = false;
+        for i in 0..n {
+            let a = self.pts[i];
+            let b = self.pts[(i + 1) % n];
+            let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+            let (wx, wy) = (p.0 - a.0, p.1 - a.1);
+            let l = ex * ex + ey * ey;
+            let t = if l > 0.0 { ((wx * ex + wy * ey) / l).clamp(0.0, 1.0) } else { 0.0 };
+            let (dx, dy) = (wx - ex * t, wy - ey * t);
+            d2 = d2.min(dx * dx + dy * dy);
+            if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) / (b.1 - a.1) * ex {
+                inside = !inside;
+            }
+        }
+        if inside { -d2.sqrt() } else { d2.sqrt() }
+    }
+
+    /// 1 inside (grown by `grow` px), fading to 0 over `feather` px either side of the edge.
+    fn mask(&self, p: (f32, f32), grow: f32, feather: f32) -> f32 {
+        let m = grow + feather;
+        if p.0 < self.bb[0] - m || p.0 > self.bb[2] + m || p.1 < self.bb[1] - m || p.1 > self.bb[3] + m {
+            return 0.0;
+        }
+        1.0 - smoothstep(grow - feather, grow + feather, self.sd(p))
+    }
+
+    fn area(&self) -> f32 {
+        let n = self.pts.len();
+        (0..n).map(|i| { let (a, b) = (self.pts[i], self.pts[(i + 1) % n]); a.0 * b.1 - b.0 * a.1 }).sum::<f32>().abs() / 2.0
+    }
+}
+
+// MediaPipe face mesh outlines.
+const OVAL: [usize; 36] = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+const EYE_R: [usize; 16] = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
+const EYE_L: [usize; 16] = [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466];
+const BROW_R: [usize; 10] = [46, 53, 52, 65, 55, 107, 66, 105, 63, 70];
+const BROW_L: [usize; 10] = [276, 283, 282, 295, 285, 336, 296, 334, 293, 300];
+const LIPS_OUT: [usize; 20] = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185];
+const LIPS_IN: [usize; 20] = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191];
+
+struct MeshGeo {
+    oval: Poly,
+    /// Subject's right eye first, as `FaceGeo::eyes`.
+    eyes: [Poly; 2],
+    brows: [Poly; 2],
+    lips_out: Poly,
+    lips_in: Poly,
+    /// Iris centre and radius.
+    iris: [((f32, f32), f32); 2],
+}
+
+impl MeshGeo {
+    fn new(m: &[(f32, f32)]) -> Option<Self> {
+        if m.len() < 478 {
+            return None;
+        }
+        let d = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        let iris = |c: usize| (m[c], (1..5).map(|k| d(m[c], m[c + k])).sum::<f32>() / 4.0);
+        Some(MeshGeo {
+            oval: Poly::of(m, &OVAL),
+            eyes: [Poly::of(m, &EYE_R), Poly::of(m, &EYE_L)],
+            brows: [Poly::of(m, &BROW_R), Poly::of(m, &BROW_L)],
+            lips_out: Poly::of(m, &LIPS_OUT),
+            lips_in: Poly::of(m, &LIPS_IN),
+            iris: [iris(468), iris(473)],
+        })
+    }
 }
 
 impl FaceGeo {
+    /// Use the mesh when it agrees with the detector (its eyes near the detector's eyes).
+    fn with_mesh(mut self, m: &[(f32, f32)]) -> Self {
+        if let Some(g) = MeshGeo::new(m) {
+            let ok = g.iris.iter().zip(&self.eyes).all(|((c, _), e)| ((c.0 - e.0).powi(2) + (c.1 - e.1).powi(2)).sqrt() < 0.3 * self.ed);
+            if ok {
+                self.mesh = Some(g);
+            }
+        }
+        self
+    }
+
     fn new(f: &RawFace) -> Option<Self> {
         let [re, le, nose, rm, lm] = f.lm;
         let dx = le.0 - re.0;
@@ -514,7 +617,7 @@ impl FaceGeo {
         if (mm.0 - mid.0) * uy.0 + (mm.1 - mid.1) * uy.1 > 0.0 {
             uy = (-uy.0, -uy.1);
         }
-        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f })
+        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None })
     }
 
     fn eye_mid(&self) -> (f32, f32) {
@@ -687,7 +790,11 @@ fn skin_mask(img: &RgbImage, g: &FaceGeo, t: &SkinTone, (x0, y0, w, h): (u32, u3
         for x in 0..w {
             let pt = ((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5);
             // Where: the face oval (fading out past it) and the neck under the chin.
-            let face = 1.0 - smoothstep(0.85, 1.35, g.ell(pt, fc, fa, fb));
+            let face = match &g.mesh {
+                // The mesh outline stops at the hairline and jaw: grow it a little and fade.
+                Some(m) => m.oval.mask(pt, 0.03 * g.ed, 0.12 * g.ed),
+                None => 1.0 - smoothstep(0.85, 1.35, g.ell(pt, fc, fa, fb)),
+            };
             let nk = 0.9 * (1.0 - smoothstep(0.6, 1.15, g.ell(pt, neck, fa * 0.9, 1.0)));
             let place = face.max(nk);
             let i = (y * w + x) as usize;
@@ -712,12 +819,20 @@ fn skin_mask(img: &RgbImage, g: &FaceGeo, t: &SkinTone, (x0, y0, w, h): (u32, u3
             let light_soft = smoothstep(t.y_mean * 0.35, t.y_mean * 0.55, yy);
             // Never the eyes, brows, lips.
             let mut keep = 1.0f32;
-            for (k, e) in g.eyes.iter().enumerate() {
-                keep = keep.min(smoothstep(0.7, 1.4, g.ell(pt, *e, 0.30, 0.17)));
-                let brow = g.at(*e, if k == 0 { -0.04 } else { 0.04 }, 0.30);
-                keep = keep.min(smoothstep(0.6, 1.3, g.ell(pt, brow, 0.36, 0.11)));
+            if let Some(m) = &g.mesh {
+                for k in 0..2 {
+                    keep = keep.min(1.0 - m.eyes[k].mask(pt, 0.07 * g.ed, 0.05 * g.ed));
+                    keep = keep.min(1.0 - m.brows[k].mask(pt, 0.04 * g.ed, 0.04 * g.ed));
+                }
+                keep = keep.min(1.0 - m.lips_out.mask(pt, 0.03 * g.ed, 0.04 * g.ed));
+            } else {
+                for (k, e) in g.eyes.iter().enumerate() {
+                    keep = keep.min(smoothstep(0.7, 1.4, g.ell(pt, *e, 0.30, 0.17)));
+                    let brow = g.at(*e, if k == 0 { -0.04 } else { 0.04 }, 0.30);
+                    keep = keep.min(smoothstep(0.6, 1.3, g.ell(pt, brow, 0.36, 0.11)));
+                }
+                keep = keep.min(smoothstep(0.65, 1.3, g.ell(pt, g.at(mm, 0.0, -0.02), mw * 0.58, 0.24)));
             }
-            keep = keep.min(smoothstep(0.65, 1.3, g.ell(pt, g.at(mm, 0.0, -0.02), mw * 0.58, 0.24)));
             // Skin colour by hue (the same in light and shadow, with or without make-up).
             let sat = (ncb * ncb + ncr * ncr).sqrt();
             let dh = {
@@ -966,7 +1081,7 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
 fn retouch_eyes(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
     let k = (amount / 100.0).clamp(0.0, 1.0);
     let r = (g.ed * 0.42).ceil() as i64;
-    for e in g.eyes {
+    for (ei, e) in g.eyes.into_iter().enumerate() {
         let (x0, y0) = ((e.0 as i64 - r).max(0), (e.1 as i64 - r).max(0));
         let (x1, y1) = ((e.0 as i64 + r).min(img.width() as i64), (e.1 as i64 + r).min(img.height() as i64));
         if x1 - x0 < 4 || y1 - y0 < 4 {
@@ -978,7 +1093,10 @@ fn retouch_eyes(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
         for y in 0..h {
             for x in 0..w {
                 let pt = ((x0 as u32 + x) as f32 + 0.5, (y0 as u32 + y) as f32 + 0.5);
-                let m = 1.0 - smoothstep(0.55, 1.0, g.ell(pt, e, 0.27, 0.15));
+                let m = match &g.mesh {
+                    Some(mg) => mg.eyes[ei].mask(pt, -0.01 * g.ed, 0.02 * g.ed),
+                    None => 1.0 - smoothstep(0.55, 1.0, g.ell(pt, e, 0.27, 0.15)),
+                };
                 if m <= 0.0 {
                     continue;
                 }
@@ -1002,7 +1120,15 @@ fn retouch_eyes(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
         for y in 0..h {
             for x in 0..w {
                 let pt = ((x0 as u32 + x) as f32 + 0.5, (y0 as u32 + y) as f32 + 0.5);
-                let m = 1.0 - smoothstep(0.5, 1.0, g.ell(pt, e, 0.24, 0.13));
+                let m = match &g.mesh {
+                    // The iris, inside the lids.
+                    Some(mg) => {
+                        let (c, ir) = mg.iris[ei];
+                        let d = ((pt.0 - c.0).powi(2) + (pt.1 - c.1).powi(2)).sqrt();
+                        (1.0 - smoothstep(ir * 0.9, ir * 1.25, d)) * mg.eyes[ei].mask(pt, 0.0, 0.015 * g.ed)
+                    }
+                    None => 1.0 - smoothstep(0.5, 1.0, g.ell(pt, e, 0.24, 0.13)),
+                };
                 if m <= 0.0 {
                     continue;
                 }
@@ -1026,6 +1152,12 @@ fn retouch_teeth(img: &mut RgbImage, g: &FaceGeo, amount: f32, yellow: bool) {
     if mw < 0.2 {
         return;
     }
+    // A closed mouth shows no teeth.
+    if let Some(m) = &g.mesh {
+        if m.lips_in.area() < (0.04 * g.ed).powi(2) * 4.0 {
+            return;
+        }
+    }
     let r = (g.ed * mw * 0.6).ceil() as i64;
     let (x0, y0) = ((mm.0 as i64 - r).max(0), (mm.1 as i64 - r).max(0));
     let (x1, y1) = ((mm.0 as i64 + r).min(img.width() as i64), (mm.1 as i64 + r).min(img.height() as i64));
@@ -1034,7 +1166,11 @@ fn retouch_teeth(img: &mut RgbImage, g: &FaceGeo, amount: f32, yellow: bool) {
     for y in y0..y1 {
         for x in x0..x1 {
             let pt = (x as f32 + 0.5, y as f32 + 0.5);
-            if g.ell(pt, mm, mw * 0.5, 0.2) <= 1.0 {
+            let inside = match &g.mesh {
+                Some(m) => m.lips_in.sd(pt) < 0.0,
+                None => g.ell(pt, mm, mw * 0.5, 0.2) <= 1.0,
+            };
+            if inside {
                 let p = img.get_pixel(x as u32, y as u32);
                 ys.push(ycc(p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0).0);
             }
@@ -1048,7 +1184,10 @@ fn retouch_teeth(img: &mut RgbImage, g: &FaceGeo, amount: f32, yellow: bool) {
     for y in y0..y1 {
         for x in x0..x1 {
             let pt = (x as f32 + 0.5, y as f32 + 0.5);
-            let place = 1.0 - smoothstep(0.7, 1.0, g.ell(pt, mm, mw * 0.5, 0.2));
+            let place = match &g.mesh {
+                Some(m) => m.lips_in.mask(pt, 0.0, 0.015 * g.ed),
+                None => 1.0 - smoothstep(0.7, 1.0, g.ell(pt, mm, mw * 0.5, 0.2)),
+            };
             if place <= 0.0 {
                 continue;
             }
@@ -1087,7 +1226,10 @@ fn retouch_lips(img: &mut RgbImage, g: &FaceGeo, amount: f32) {
     for y in y0..y1 {
         for x in x0..x1 {
             let pt = (x as f32 + 0.5, y as f32 + 0.5);
-            let place = 1.0 - smoothstep(0.6, 1.0, g.ell(pt, mm, mw * 0.6, 0.3));
+            let place = match &g.mesh {
+                Some(m) => m.lips_out.mask(pt, 0.0, 0.02 * g.ed) * (1.0 - m.lips_in.mask(pt, 0.0, 0.015 * g.ed)),
+                None => 1.0 - smoothstep(0.6, 1.0, g.ell(pt, mm, mw * 0.6, 0.3)),
+            };
             if place <= 0.0 {
                 continue;
             }
@@ -1505,7 +1647,8 @@ fn apply_background(img: &mut RgbImage, alpha: &Plane, s: &Settings) -> Option<G
 
 /// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
 /// (only needed for a background change).
-pub fn render(img: &RgbImage, faces: &[RawFace], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
+/// `meshes[i]` is the 478-point mesh of `faces[i]` (empty when none).
+pub fn render(img: &RgbImage, faces: &[RawFace], meshes: &[Vec<(f32, f32)>], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
     let person = person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize);
     let mut out = img.clone();
     if !s.tone_is_identity() {
@@ -1518,8 +1661,11 @@ pub fn render(img: &RgbImage, faces: &[RawFace], bodies: &[crate::pose::Skeleton
     }
     colour_pass(&mut out, s);
     if s.needs_faces() {
-        for f in faces {
-            let Some(g) = FaceGeo::new(f) else { continue };
+        for (fi, f) in faces.iter().enumerate() {
+            let Some(mut g) = FaceGeo::new(f) else { continue };
+            if let Some(m) = meshes.get(fi).filter(|m| !m.is_empty()) {
+                g = g.with_mesh(m);
+            }
             if s.skin_work() {
                 retouch_skin(&mut out, &g, s, person);
             }
@@ -1743,7 +1889,7 @@ mod tests {
     #[test]
     fn identity_settings_change_nothing() {
         let img = RgbImage::from_fn(30, 20, |x, y| image::Rgb([(x * 8) as u8, (y * 12) as u8, 90]));
-        let r = render(&img, &[], &[], None, &Settings::default());
+        let r = render(&img, &[], &[], &[], None, &Settings::default());
         assert_eq!(r.rgb, img);
         assert!(r.alpha.is_none());
     }
@@ -1754,7 +1900,7 @@ mod tests {
         let mut a = Plane::new(10, 10, 0.0);
         a.d[0] = 1.0;
         let s = Settings { background: Background::Color, bg_color: "#ff0000".into(), ..Default::default() };
-        let r = render(&img, &[], &[], Some(&a), &s);
+        let r = render(&img, &[], &[], &[], Some(&a), &s);
         assert_eq!(r.rgb.get_pixel(0, 0).0, [10, 200, 10]);
         assert_eq!(r.rgb.get_pixel(5, 5).0, [255, 0, 0]);
     }

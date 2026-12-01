@@ -14,6 +14,9 @@ fn main() -> anyhow::Result<()> {
     let pose = rawpick_core::pose::PoseModel::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/pose_estimation_mediapipe_2023mar.onnx")))?;
     let bodies: Vec<_> = if s.needs_body() { faces.iter().take(1).filter_map(|f| pose.skeleton(&img, [f.x, f.y, f.w, f.h])).collect() } else { vec![] };
     eprintln!("bodies {} {:?}", bodies.len(), bodies.first().map(|b| [11usize,12,13,14,23,24].iter().map(|i| (b.pts[*i].x as i32, b.pts[*i].y as i32, (b.pts[*i].vis*100.0) as i32)).collect::<Vec<_>>()));
+    let mesh = rawpick_core::mesh::MeshModel::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models")))?;
+    let meshes: Vec<Vec<(f32, f32)>> = if std::env::var("NOMESH").is_ok() { vec![] } else { faces.iter().map(|f| mesh.points(&img, [f.x, f.y, f.w, f.h]).unwrap_or_default()).collect() };
+    eprintln!("meshes {:?}", meshes.iter().map(|m| m.len()).collect::<Vec<_>>());
     let mut person = None;
     if a.get(3).map(|x| x != "x").unwrap_or(false) {
         let t = Instant::now();
@@ -25,7 +28,7 @@ fn main() -> anyhow::Result<()> {
         person = Some(retouch::refine_mask(&img, &low));
     }
     let t = Instant::now();
-    let r = retouch::render(&img, &faces, &bodies, person.as_ref(), &s);
+    let r = retouch::render(&img, &faces, &meshes, &bodies, person.as_ref(), &s);
     eprintln!("render {:?}", t.elapsed());
     match r.to_rgba() { Some(x) => x.save(&a[2])?, None => r.rgb.save(&a[2])? }
     Ok(())
