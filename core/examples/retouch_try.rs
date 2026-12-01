@@ -11,6 +11,8 @@ fn main() -> anyhow::Result<()> {
     let det = FaceDetector::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/face_detection_yunet_2023mar.onnx")))?;
     let faces = det.detect(&img, 0.6)?;
     eprintln!("faces {:?} in {:?}", faces.iter().map(|f| (f.x as i32, f.y as i32, f.w as i32)).collect::<Vec<_>>(), t.elapsed());
+    let pose = rawpick_core::pose::PoseModel::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/pose_estimation_mediapipe_2023mar.onnx")))?;
+    let bodies: Vec<_> = if s.needs_body() { faces.iter().take(1).filter_map(|f| pose.skeleton(&img, [f.x, f.y, f.w, f.h])).collect() } else { vec![] };
     let mut person = None;
     if a.get(3).map(|x| x != "x").unwrap_or(false) {
         let t = Instant::now();
@@ -22,7 +24,7 @@ fn main() -> anyhow::Result<()> {
         person = Some(retouch::refine_mask(&img, &low));
     }
     let t = Instant::now();
-    let r = retouch::render(&img, &faces, person.as_ref(), &s);
+    let r = retouch::render(&img, &faces, &bodies, person.as_ref(), &s);
     eprintln!("render {:?}", t.elapsed());
     match r.to_rgba() { Some(x) => x.save(&a[2])?, None => r.rgb.save(&a[2])? }
     Ok(())

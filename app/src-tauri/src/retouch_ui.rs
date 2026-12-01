@@ -16,6 +16,7 @@ struct State {
     cache: Mutex<Option<Cached>>,
     det: Mutex<Option<Arc<FaceDetector>>>,
     seg: Mutex<Option<Arc<Segmenter>>>,
+    pose: Mutex<Option<Arc<rawpick_core::pose::PoseModel>>>,
     /// Newest preview asked for: older ones still running give up.
     ticket: AtomicU32,
 }
@@ -25,6 +26,7 @@ struct Cached {
     img: image::RgbImage,
     faces: Vec<RawFace>,
     person: Option<Plane>,
+    bodies: Option<Vec<rawpick_core::pose::Skeleton>>,
 }
 
 fn st() -> &'static State {
@@ -44,16 +46,37 @@ fn seg_ready(app: &App) -> bool {
     std::fs::metadata(seg_path(app)).map(|m| m.len() == retouch::SEG_BYTES).unwrap_or(false)
 }
 
+fn face_model_path(app: &App) -> Option<PathBuf> {
+    app.handle.get().and_then(|h| find_model(h, &app.data_dir)).or_else(|| {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models").join(FACE_MODEL);
+        p.exists().then_some(p)
+    })
+}
+
 fn detector(app: &App) -> Option<Arc<FaceDetector>> {
     let mut d = st().det.lock().unwrap();
     if d.is_none() {
-        let path = app.handle.get().and_then(|h| find_model(h, &app.data_dir)).or_else(|| {
-            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models").join(FACE_MODEL);
-            p.exists().then_some(p)
-        })?;
-        *d = FaceDetector::load(&path).ok().map(Arc::new);
+        *d = FaceDetector::load(&face_model_path(app)?).ok().map(Arc::new);
     }
     d.clone()
+}
+
+/// The body landmark model sits next to the face model.
+fn pose_model(app: &App) -> Option<Arc<rawpick_core::pose::PoseModel>> {
+    let mut d = st().pose.lock().unwrap();
+    if d.is_none() {
+        let p = face_model_path(app)?.parent()?.join(rawpick_core::pose::MODEL);
+        *d = rawpick_core::pose::PoseModel::load(&p).ok().map(Arc::new);
+    }
+    d.clone()
+}
+
+/// Body landmarks of the largest people (the main subjects).
+fn bodies_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<rawpick_core::pose::Skeleton> {
+    let Some(pm) = pose_model(app) else { return vec![] };
+    let mut big: Vec<&RawFace> = faces.iter().collect();
+    big.sort_by(|a, b| b.w.partial_cmp(&a.w).unwrap_or(std::cmp::Ordering::Equal));
+    big.into_iter().take(1).filter_map(|f| pm.skeleton(img, [f.x, f.y, f.w, f.h])).filter(|s| s.conf > 0.5).collect()
 }
 
 fn segmenter(app: &App) -> Option<Arc<Segmenter>> {
@@ -75,7 +98,7 @@ fn faces_of(app: &App, img: &image::RgbImage) -> Vec<RawFace> {
 
 /// Whether the person mask is used: a new background, or lighter skin over the whole body.
 fn wants_person(s: &Settings) -> bool {
-    s.needs_mask() || s.skin_light > 0.0 || s.even_tone > 0.0
+    s.needs_mask() || s.needs_hair() || s.skin_light > 0.0 || s.even_tone > 0.0 || s.body_even > 0.0 || s.blemish_body > 0.0
 }
 
 /// Person mask at the size of `img`.
@@ -146,6 +169,7 @@ pub struct PreviewOut {
     before: String,
     faces: usize,
     person: bool,
+    body: bool,
 }
 
 pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<PreviewOut, String> {
@@ -156,7 +180,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
     let before = dir.join(format!("{key}-goc.jpg"));
     let mut cache = st().cache.lock().unwrap();
     if st().ticket.load(Ordering::SeqCst) != ticket {
-        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false });
+        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false });
     }
     if cache.as_ref().map(|c| c.path != path).unwrap_or(true) {
         let pv = preview::load(&path, PREVIEW_LONG).map_err(|e| format!("{e:#}"))?;
@@ -165,14 +189,18 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
         if !before.exists() {
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
-        *cache = Some(Cached { path: path.clone(), img, faces, person: None });
+        *cache = Some(Cached { path: path.clone(), img, faces, person: None, bodies: None });
     }
     let c = cache.as_mut().unwrap();
     if wants_person(&s) && c.person.is_none() {
         c.person = person_mask(app, &c.img);
     }
+    if s.needs_body() && c.bodies.is_none() {
+        c.bodies = Some(bodies_of(app, &c.img, &c.faces));
+    }
     let person = if wants_person(&s) { c.person.as_ref() } else { None };
-    let r = retouch::render(&c.img, &c.faces, person, &s);
+    let bodies = if s.needs_body() { c.bodies.clone().unwrap_or_default() } else { vec![] };
+    let r = retouch::render(&c.img, &c.faces, &bodies, person, &s);
     let (bytes, ext) = match r.to_rgba() {
         Some(rgba) => {
             let mut out = vec![];
@@ -192,7 +220,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
     }
     let out = dir.join(format!("xem-{key}-{ticket}.{ext}"));
     write_atomic(&out, &bytes)?;
-    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces: c.faces.len(), person: person.is_some() })
+    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces: c.faces.len(), person: person.is_some(), body: !bodies.is_empty() })
 }
 
 /// Download the person model (176 MB, once), with progress in the busy box.
@@ -248,7 +276,8 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
             let img = rawpick_core::convert::decode_full(p).map_err(|e| format!("{e:#}"))?;
             let faces = if s.needs_faces() { faces_of(app, &img) } else { vec![] };
             let person = if wants_person(&s) { person_mask(app, &img) } else { None };
-            let r = retouch::render(&img, &faces, person.as_ref(), &s);
+            let bodies = if s.needs_body() { bodies_of(app, &img, &faces) } else { vec![] };
+            let r = retouch::render(&img, &faces, &bodies, person.as_ref(), &s);
             drop(person);
             let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "anh".into());
             let (bytes, ext) = match r.to_rgba() {
