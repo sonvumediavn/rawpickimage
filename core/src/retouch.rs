@@ -1218,20 +1218,157 @@ fn skin_mask(img: &RgbImage, g: &FaceGeo, t: &SkinTone, (x0, y0, w, h): (u32, u3
     }
     let r = (g.ed * 0.04).round().max(1.0) as usize;
     z.skin = soft_blur(&z.skin, r);
+    // A glasses frame, hair across the face, a chain: no skin, though the segmenter often calls
+    // a clear frame skin. Out of the mask, so no step blurs, fills or recolours them.
+    let guard = thin_lines(img, &z.skin, g.ed, (x0, y0, w, h));
+    z.skin = z.skin.map2(&guard, |s, k| s * (1.0 - k));
     // Smooth and whole inside, following the picture's edges (no blotches).
     let guide = {
         let c = planes_of(img, x0, y0, w, h);
         c[0].map2(&c[1], |r, g| 0.299 * r + 0.587 * g).map2(&c[2], |a, b| a + 0.114 * b)
     };
     let t = guided(&guide, &soft_blur(&z.tone, (g.ed * 0.03).round().max(1.0) as usize), (g.ed * 0.15).round().max(2.0) as usize, 0.004);
-    z.tone = Plane { w: t.w, h: t.h, d: t.d.iter().zip(&z.tone.d).map(|(b, _)| smoothstep(0.15, 0.7, *b)).collect() };
+    z.tone = Plane { w: t.w, h: t.h, d: t.d.iter().zip(&guard.d).map(|(b, k)| smoothstep(0.15, 0.7, *b) * (1.0 - k)).collect() };
     z
+}
+
+/// Thin lines over the skin that are not skin: off-colour (a clear or metal glasses frame, a
+/// strand of hair), much brighter (the frame's shine) or much darker (a black frame) than the
+/// skin around, long and thin. A wrinkle is a darker line of the skin's own colour: it stays.
+/// 1 on the line, soft at its edge.
+fn thin_lines(img: &RgbImage, skin: &Plane, ed: f32, (x0, y0, w, h): (u32, u32, u32, u32)) -> Plane {
+    let (wu, hu) = (w as usize, h as usize);
+    let n = wu * hu;
+    let c = planes_of(img, x0, y0, w, h);
+    let mut yp = Plane::new(wu, hu, 0.0);
+    let mut ub = Plane::new(wu, hu, 0.0);
+    let mut vr = Plane::new(wu, hu, 0.0);
+    for i in 0..n {
+        let (y, cb, cr) = ycc(c[0].d[i], c[1].d[i], c[2].d[i]);
+        let (u, v) = nchroma(y, cb, cr);
+        yp.d[i] = y;
+        ub.d[i] = u;
+        vr.d[i] = v;
+    }
+    let r = (ed * 0.15).round().max(3.0) as usize;
+    let mb = soft_blur(skin, r);
+    let (ry, ru, rv) = (masked_blur(&yp, skin, &mb, r), masked_blur(&ub, skin, &mb, r), masked_blur(&vr, skin, &mb, r));
+    let cand: Vec<bool> = (0..n)
+        .map(|i| {
+            if skin.d[i] <= 0.15 {
+                return false;
+            }
+            let dc = ((ub.d[i] - ru.d[i]).powi(2) + (vr.d[i] - rv.d[i]).powi(2)).sqrt();
+            let dl = yp.d[i] - ry.d[i];
+            dc > 0.07 || dl > 0.07 || dl < -0.2
+        })
+        .collect();
+    let mut guard = Plane::new(wu, hu, 0.0);
+    let mut seen = vec![false; n];
+    let mut stack = vec![];
+    let mut comp = vec![];
+    for s in 0..n {
+        if !cand[s] || seen[s] {
+            continue;
+        }
+        comp.clear();
+        stack.push(s);
+        seen[s] = true;
+        let (mut bx0, mut by0, mut bx1, mut by1) = (usize::MAX, usize::MAX, 0, 0);
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            let (x, y) = (i % wu, i / wu);
+            bx0 = bx0.min(x);
+            by0 = by0.min(y);
+            bx1 = bx1.max(x);
+            by1 = by1.max(y);
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx < 0 || ny < 0 || nx >= wu as i64 || ny >= hu as i64 {
+                    continue;
+                }
+                let j = ny as usize * wu + nx as usize;
+                if cand[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        let long = (bx1 - bx0 + 1).max(by1 - by0 + 1) as f32;
+        if long > 0.3 * ed && (comp.len() as f32) < 0.3 * long * long {
+            for &i in &comp {
+                guard.d[i] = 1.0;
+            }
+        }
+    }
+    if std::env::var("RT_DEBUG").is_ok() {
+        let img = RgbImage::from_fn(w, h, |x, y| {
+            let i = (y * w + x) as usize;
+            image::Rgb([(guard.d[i] * 255.0) as u8, if cand[i] { 160 } else { 0 }, (skin.d[i] * 120.0) as u8])
+        });
+        let _ = img.save(std::env::temp_dir().join("rt_lines_debug.png"));
+    }
+    // A pixel more around the line, soft.
+    let grown = box_blur(&guard, 1);
+    let grown = Plane { w: wu, h: hu, d: grown.d.iter().map(|v| if *v > 0.0 { 1.0 } else { 0.0 }).collect() };
+    soft_blur(&grown, 1)
 }
 
 /// Mean of `p` over the skin only, `r` wide.
 fn masked_blur(p: &Plane, m: &Plane, mb: &Plane, r: usize) -> Plane {
     let pm = soft_blur(&p.map2(m, |a, b| a * b), r);
     Plane { w: p.w, h: p.h, d: pm.d.iter().zip(&mb.d).zip(&p.d).map(|((a, b), o)| if *b > 1e-3 { a / b } else { *o }).collect() }
+}
+
+/// Radius of the skin's fine texture (pores, grain) for a face `face_w` wide.
+fn texture_radius(face_w: f32) -> usize {
+    (face_w * 0.008).round().max(1.0) as usize
+}
+
+/// The skin's own grain around each pixel: how much its finest detail (pores, fine texture)
+/// swings, over the skin `m` nearby.
+fn grain(lum: &Plane, m: &Plane, face_w: f32) -> Plane {
+    let low = box_blur(lum, texture_radius(face_w));
+    let sq = lum.map2(&low, |a, b| (a - b) * (a - b));
+    let r = (face_w * 0.06).round().max(3.0) as usize;
+    let v = masked_blur(&sq, m, &soft_blur(m, r), r);
+    Plane { w: v.w, h: v.h, d: v.d.iter().map(|x| x.max(0.0).sqrt()).collect() }
+}
+
+/// How many times the grain a mark must be darker than the skin around it to count as a
+/// blemish: fewer on a strong slider.
+fn grain_factor(bl: f32) -> f32 {
+    3.2 - 1.2 * bl
+}
+
+/// Healing-brush sources for the pixels of the spots `sp`: for each, a pixel of clear skin a
+/// little way off (none outside the spots), whose texture is laid over the filled spot so it
+/// keeps the grain of the skin around it.
+fn heal_sources(sp: &Plane, mask: &Plane, face_w: f32) -> Vec<Option<usize>> {
+    let (w, h) = (sp.w as i64, sp.h as i64);
+    let d = (face_w * 0.07).round().max(3.0) as i64;
+    let dirs: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)];
+    (0..sp.d.len())
+        .map(|i| {
+            if sp.d[i] <= 0.0 {
+                return None;
+            }
+            let (x, y) = (i as i64 % w, i as i64 / w);
+            for k in 1..=3 {
+                for (dx, dy) in dirs {
+                    let (sx, sy) = (x + dx * d * k, y + dy * d * k);
+                    if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                        continue;
+                    }
+                    let j = (sy * w + sx) as usize;
+                    if sp.d[j] < 0.05 && mask.d[j] > 0.6 {
+                        return Some(j);
+                    }
+                }
+            }
+            None
+        })
+        .collect()
 }
 
 /// All the skin work for one face: blemishes, smoothing, wrinkles, even tone, dark circles,
@@ -1249,7 +1386,22 @@ fn find_spots(lum: &Plane, mask: &Plane, tm: &Plane, face_w: f32, bl: f32, blb: 
     let spots = (bl > 0.0 || blb > 0.0).then(|| {
         let base = masked_blur(lum, &spot_mask, &mb_s, (face_w * 0.04).round().max(2.0) as usize);
         let t = 0.03 - 0.016 * bl.max(blb);
-        let sp = base.map2(lum, |b, l| smoothstep(t, t + 0.035, b - l));
+        // Pores and the skin's own grain are no blemishes: a spot has to stand out of the grain
+        // around it, or textured skin comes out flat as wax.
+        let gr = grain(lum, &spot_mask, face_w);
+        let ks = grain_factor(bl.max(blb));
+        let sp = Plane { w: lum.w, h: lum.h, d: (0..n).map(|i| {
+            let th = t.max(ks * gr.d[i]);
+            smoothstep(th, th + 0.035, base.d[i] - lum.d[i])
+        }).collect() };
+        // Only spot-shaped marks: lines (a glasses frame, hair across the face, wrinkles) and wide
+        // shadows are left alone.
+        let mut hard = Plane { w: sp.w, h: sp.h, d: sp.d.iter().map(|v| if *v > 0.25 { 1.0 } else { 0.0 }).collect() };
+        let dark = base.map2(lum, |b, l| b - l);
+        drop_line_bits(&mut hard, &dark, &|i| 0.5 * t.max(ks * gr.d[i]), &spot_mask, face_w);
+        spot_pass(&mut hard, face_w);
+        let near_kept = box_blur(&hard, (face_w * 0.01).round().max(1.0) as usize);
+        let sp = sp.map2(&near_kept, |s, k| if k > 0.0 { s } else { 0.0 });
         // Grow a little so the edge of the spot goes too.
         let grown = box_blur(&sp, (face_w * 0.008).round().max(1.0) as usize);
         Plane { w: sp.w, h: sp.h, d: grown.d.iter().map(|v| (v * 2.5).min(1.0)).collect() }
@@ -1278,6 +1430,59 @@ fn keep_spots(m: &mut Plane, dark: &Plane, t2: f32, face_w: f32) {
     for (a, b) in m.d.iter_mut().zip(&again.d) {
         if *b > 0.0 {
             *a = 1.0;
+        }
+    }
+}
+
+/// Drops the marks of `hard` that are bits of a line: where the skin is a little darker
+/// (`low_th`) they join up into something long and thin (a wrinkle, a smile fold, a lid crease,
+/// a glasses frame), which is no blemish. A part much darker than the line it sits on (a mole on
+/// a fold) stays.
+fn drop_line_bits(hard: &mut Plane, dark: &Plane, low_th: &dyn Fn(usize) -> f32, area: &Plane, face_w: f32) {
+    let (w, h) = (dark.w, dark.h);
+    let low: Vec<bool> = (0..w * h).map(|i| area.d[i] > 0.3 && dark.d[i] >= low_th(i)).collect();
+    let mut seen = vec![false; w * h];
+    let mut stack = vec![];
+    let mut comp = vec![];
+    for s in 0..w * h {
+        if !low[s] || seen[s] {
+            continue;
+        }
+        comp.clear();
+        stack.push(s);
+        seen[s] = true;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if low[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        let long = (x1 - x0 + 1).max(y1 - y0 + 1) as f32;
+        let line = long > 0.05 * face_w && (comp.len() as f32) < 0.25 * long * long;
+        if !line {
+            continue;
+        }
+        let mut v: Vec<f32> = comp.iter().map(|&i| dark.d[i]).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = v[v.len() / 2];
+        for &i in &comp {
+            if hard.d[i] > 0.0 && dark.d[i] < 2.0 * med {
+                hard.d[i] = 0.0;
+            }
         }
     }
 }
@@ -1413,31 +1618,66 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
     let around = planes_of(img, l, t, w, h).map(|p| box_blur(&p, r));
     const PAST: f32 = 0.03;
     let parse = g.parse.as_deref();
-    let width = img.width() as usize;
-    img.as_mut().par_chunks_mut(width * 3).enumerate().skip(t as usize).take(h as usize).for_each(|(py, row)| {
-        let y = py as u32 - t;
-        let fy = fade(y, h) * k;
-        for x in 0..w {
-            let px = l + x;
-            let mut wgt = fy * fade(x, w);
-            if let Some(p) = parse {
-                wgt *= p.at((px as f32 + 0.5, py as f32 + 0.5)).map(|c| (c[P_FACE] + c[P_BODY]).min(1.0)).unwrap_or(0.0);
-            }
-            if wgt <= 0.002 {
-                continue;
-            }
-            let o = px as usize * 3;
-            let i = (y * w + x) as usize;
-            for ch in 0..3 {
-                let m = (0.5 + (layer_at(&layer, GEN_SIDE, ch, x as f32, y as f32, w, h) - 0.5) * wgt).clamp(0.0, 1.0);
-                let v = row[o + ch] as f32 / 255.0;
-                let mut out = (1.0 - 2.0 * m) * v * v + 2.0 * m * v;
-                let near = around[ch].d[i];
-                out = if out > v { out.min(v.max(near + PAST)) } else { out.max(v.min(near - PAST)) };
-                row[o + ch] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
+    let src = planes_of(img, l, t, w, h);
+    // The change the layer asks for, channel by channel.
+    let (wu, hu) = (w as usize, h as usize);
+    let mut delta = [Plane::new(wu, hu, 0.0), Plane::new(wu, hu, 0.0), Plane::new(wu, hu, 0.0)];
+    let rows: Vec<Vec<Option<[f32; 3]>>> = (0..h)
+        .into_par_iter()
+        .map(|y| {
+            let fy = fade(y, h) * k;
+            (0..w)
+                .map(|x| {
+                    let (px, py) = (l + x, t + y);
+                    let mut wgt = fy * fade(x, w);
+                    if let Some(p) = parse {
+                        wgt *= p.at((px as f32 + 0.5, py as f32 + 0.5)).map(|c| (c[P_FACE] + c[P_BODY]).min(1.0)).unwrap_or(0.0);
+                    }
+                    let mut d = [0f32; 3];
+                    if wgt <= 0.002 {
+                        return None;
+                    }
+                    let i = (y * w + x) as usize;
+                    for (ch, dv) in d.iter_mut().enumerate() {
+                        let m = (0.5 + (layer_at(&layer, GEN_SIDE, ch, x as f32, y as f32, w, h) - 0.5) * wgt).clamp(0.0, 1.0);
+                        let v = src[ch].d[i];
+                        let mut out = (1.0 - 2.0 * m) * v * v + 2.0 * m * v;
+                        let near = around[ch].d[i];
+                        out = if out > v { out.min(v.max(near + PAST)) } else { out.max(v.min(near - PAST)) };
+                        *dv = out - v;
+                    }
+                    Some(d)
+                })
+                .collect()
+        })
+        .collect();
+    let mut on = vec![false; wu * hu];
+    for (y, row) in rows.iter().enumerate() {
+        for (x, d) in row.iter().enumerate() {
+            if let Some(d) = d {
+                on[y * wu + x] = true;
+                for c in 0..3 {
+                    delta[c].d[y * wu + x] = d[c];
+                }
             }
         }
-    });
+    }
+    // Evened light and colour, not wiped grain: of the change, what is finer than a few times
+    // the skin's texture goes in at a quarter, so pores, glasses frames and lashes stay.
+    let r_x = texture_radius(g.ed * 2.4) * 3;
+    for (c, dp) in delta.iter().enumerate() {
+        let low = box_blur(dp, r_x);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let d = low.d[i] + (dp.d[i] - low.d[i]) * 0.25;
+                if on[i] {
+                    let p = img.get_pixel_mut(l + x, t + y);
+                    p[c] = to_u8(src[c].d[i] + d);
+                }
+            }
+        }
+    }
     true
 }
 
@@ -1471,6 +1711,10 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     let r_b = (face_w * 0.05).round().max(3.0) as usize;
     let around = masked_blur(&lum, &spot_mask, &soft_blur(&spot_mask, r_b), (face_w * 0.04).round().max(2.0) as usize);
     let t = 0.03 - 0.016 * bl.max(blb) + 0.012;
+    // On textured skin a mark has to stand out of the grain too: pores are left alone.
+    let gr = grain(&lum, &spot_mask, face_w);
+    let ks = grain_factor(bl.max(blb));
+    let th = |i: usize| t.max(ks * gr.d[i]);
     // A dark mole punches a hole in the skin mask itself: count it as skin when skin is all around.
     let skin_near = box_blur(&Plane { w: w as usize, h: h as usize, d: spot_k.clone() }, (face_w * 0.03).round().max(2.0) as usize);
     // What to fill: away from the eyes, brows, lips and nostrils (dark on purpose).
@@ -1507,7 +1751,7 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 let gy = (((py - ft) as f32 + 0.5) * DET_SIDE as f32 / *fh as f32) as usize;
                 p[gy.min(DET_SIDE - 1) * DET_SIDE + gx.min(DET_SIDE - 1)] >= found_thr
             });
-            if !by_ai && (spot_k[i].max(skin_near.d[i]) <= 0.3 || around.d[i] - lum.d[i] < t) {
+            if !by_ai && (spot_k[i].max(skin_near.d[i]) <= 0.3 || around.d[i] - lum.d[i] < th(i)) {
                 continue;
             }
             let pt = ((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5);
@@ -1515,7 +1759,7 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             let in_nose = ((pt.0 - nose.0 .0).powi(2) + (pt.1 - nose.0 .1).powi(2)).sqrt() < nose.1;
             // Close to the eyes, brows and lips, only a clearly dark mark standing on its own.
             let close = eye < 0.12 * g.ed || brow < 0.06 * g.ed || lip < 0.06 * g.ed;
-            let strong = around.d[i] - lum.d[i] >= t * 1.8;
+            let strong = around.d[i] - lum.d[i] >= th(i) * 1.8;
             if on_feature((eye, brow, lip)) || in_nose {
                 if strong && !in_nose {
                     touch[i] = true;
@@ -1527,7 +1771,7 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 if by_ai {
                     hard_ai.d[i] = 1.0;
                 }
-                if (!close || strong) && around.d[i] - lum.d[i] >= t && spot_k[i].max(skin_near.d[i]) > 0.3 {
+                if (!close || strong) && around.d[i] - lum.d[i] >= th(i) && spot_k[i].max(skin_near.d[i]) > 0.3 {
                     hard.d[i] = 1.0;
                 }
             }
@@ -1540,7 +1784,12 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     let before = hard.d.iter().filter(|v| **v > 0.0).count();
     // Only spot-sized marks: lines (wrinkles, folds) and big dark areas are not blemishes.
     let dark = Plane { w: w as usize, h: h as usize, d: around.d.iter().zip(&lum.d).map(|(a, l)| a - l).collect() };
+    drop_line_bits(&mut hard, &dark, &|i| 0.5 * th(i), &spot_mask, face_w);
+    drop_line_bits(&mut hard_ai, &dark, &|i| 0.5 * th(i), &spot_mask, face_w);
     keep_spots(&mut hard, &dark, t * 1.8, face_w);
+    // What the AI finder marks gets the same test of shape: a glasses frame or a strand of hair
+    // is no blemish.
+    spot_pass(&mut hard_ai, face_w);
     let by_ai = hard_ai.d.iter().zip(hard.d.iter_mut()).filter(|(a, h)| **a > 0.0 && **h == 0.0).map(|(_, h)| *h = 1.0).count();
     if let Some(mut d) = dbg {
         for (i, v) in hard.d.iter().enumerate() {
@@ -1590,6 +1839,12 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         }
         wy += step;
     }
+    // The AI fill gives the right light and colour but smooth skin: its fine detail is swapped
+    // for the grain of clear skin nearby (a healing brush), so a filled mark does not show as a
+    // waxy patch.
+    let r_h = texture_radius(face_w) * 2;
+    let src = heal_sources(&blend, &z.skin, face_w);
+    let low_orig: Vec<Plane> = ch.iter().map(|p| box_blur(p, r_h)).collect();
     let orig = img.clone();
     let fills: Vec<Option<RgbImage>> = jobs
         .par_iter()
@@ -1615,6 +1870,8 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         .collect();
     for (&(wx, wy, cw, chh, lx, ly), fill) in jobs.iter().zip(&fills) {
         let Some(fill) = fill else { continue };
+        let fp = planes_of(fill, 0, 0, side, side);
+        let fill_low: Vec<Plane> = fp.iter().map(|p| box_blur(p, r_h)).collect();
         for y in wy..wy + chh {
             for x in wx..wx + cw {
                 let i = (y * w + x) as usize;
@@ -1626,9 +1883,17 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 if px < lx || py < ly || px >= lx + side || py >= ly + side {
                     continue;
                 }
-                let f = fill.get_pixel(px - lx, py - ly);
+                let fi = ((py - ly) * side + (px - lx)) as usize;
                 let o = orig.get_pixel(px, py);
-                let v = |c: usize| to_u8((o[c] as f32 + (f[c] as f32 - o[c] as f32) * t) / 255.0);
+                let v = |c: usize| {
+                    let tex = match src[i] {
+                        Some(j) => (ch[c].d[j] - low_orig[c].d[j]).clamp(-0.06, 0.06),
+                        None => fp[c].d[fi] - fill_low[c].d[fi],
+                    };
+                    let f = fill_low[c].d[fi] + tex;
+                    let o = o[c] as f32 / 255.0;
+                    to_u8(o + (f - o) * t)
+                };
                 img.put_pixel(px, py, image::Rgb([v(0), v(1), v(2)]));
             }
         }
@@ -1663,9 +1928,11 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     let mb_b = mblur(r_b);
     let (spots, spot_k, spot_mask) = find_spots(&lum, mask, tm, face_w, bl, blb);
     // Shine: brighter than the skin around it.
+    // Only the broad shine: the bright half of the skin's grain is texture, not oil.
     let shine = (oil > 0.0).then(|| {
         let base = masked_blur(&lum, mask, &mb_b, r_b);
-        base.map2(&lum, |b, l| (l - b).max(0.0) * smoothstep(tone.y_mean - 0.02, tone.y_mean + 0.12, l))
+        let soft = box_blur(&lum, texture_radius(face_w));
+        base.map2(&soft, |b, l| (l - b).max(0.0) * smoothstep(tone.y_mean - 0.02, tone.y_mean + 0.12, l))
     });
     let r_e = (face_w * 0.14).round().max(4.0) as usize;
     let mb_e = mblur(r_e);
@@ -1673,19 +1940,26 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     let r_s = (face_w * (0.018 + 0.03 * sm)).round().max(2.0) as usize;
     let eps = (0.012 + 0.035 * sm).powi(2);
     let r_w = (face_w * 0.06).round().max(3.0) as usize;
-    let r_t = (face_w / 260.0).round().max(1.0) as usize;
+    // Pores and fine grain: the band every smoothing step puts back, so skin never turns to wax.
+    let r_t = texture_radius(face_w);
     let mut out: [Plane; 3] = ch.clone();
     // Blemishes first: the smoothing then works on clean skin.
     let mut base: [Plane; 3] = ch.clone();
     if let Some(sp) = &spots {
+        let clean = spot_mask.map2(sp, |m, s| m * (1.0 - s));
+        let mb_clean = soft_blur(&clean, r_b);
+        let src = heal_sources(sp, &spot_mask, face_w);
         for c in 0..3 {
-            let clean = spot_mask.map2(sp, |m, s| m * (1.0 - s));
-            let fill = masked_blur(&ch[c], &clean, &soft_blur(&clean, r_b), r_b);
+            let fill = masked_blur(&ch[c], &clean, &mb_clean, r_b);
             let fine = box_blur(&ch[c], r_t);
             for i in 0..n {
                 let k = (sp.d[i] * spot_k[i]).min(1.0);
                 if k > 0.0 {
-                    let tex = (ch[c].d[i] - fine.d[i]) * 0.3;
+                    // The grain of clear skin nearby (a healing brush), else a trace of its own.
+                    let tex = match src[i] {
+                        Some(j) => (ch[c].d[j] - fill.d[j]).clamp(-0.06, 0.06),
+                        None => (ch[c].d[i] - fine.d[i]) * 0.3,
+                    };
                     base[c].d[i] += (fill.d[i] + tex - base[c].d[i]) * k;
                 }
             }
@@ -1701,11 +1975,13 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     }
     for c in 0..3 {
         let p = &base[c];
+        // Frequency separation: the smoothing works on the skin under its grain, the pores and
+        // fine grain go back over it, so the skin never turns to wax (and an edge the filter
+        // keeps is not sharpened twice).
         let fine = box_blur(p, r_t);
-        // Pores and fine grain, put back over the smooth skin.
         let texture = p.map2(&fine, |a, b| a - b);
-        let smooth = (sm > 0.0).then(|| guided(p, p, r_s, eps));
-        let strong = any_wr.then(|| guided(p, p, r_w, 0.05f32.powi(2)));
+        let smooth = (sm > 0.0).then(|| guided(&fine, &fine, r_s, eps));
+        let strong = any_wr.then(|| guided(&fine, &fine, r_w, 0.05f32.powi(2)));
         for i in 0..n {
             let m = mask.d[i];
             if m < 0.003 {
@@ -1713,7 +1989,7 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             }
             let mut v = p.d[i];
             if let Some(sp) = &smooth {
-                let target = sp.d[i] + texture.d[i] * (0.9 - 0.3 * sm);
+                let target = sp.d[i] + texture.d[i] * (0.95 - 0.3 * sm);
                 v += (target - v) * m * (0.25 + 0.55 * sm);
             }
             if let Some(st) = &strong {
@@ -1726,6 +2002,13 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             out[c].d[i] = v;
         }
     }
+    // Shadows under the eyes and chin lift as a whole: a thin dark line in them (a glasses frame,
+    // the lash line) keeps its edge instead of being filled in.
+    let lum_low = (dc > 0.0 || chn > 0.0).then(|| {
+        let l = out[0].map2(&out[1], |r, g| 0.299 * r + 0.587 * g).map2(&out[2], |a, b| a + 0.114 * b);
+        let r_l = (face_w * 0.03).round().max(2.0) as usize;
+        masked_blur(&l, mask, &mblur(r_l), r_l)
+    });
     // Per pixel colour work in Y Cb Cr.
     for i in 0..n {
         let m = mask.d[i];
@@ -1753,7 +2036,8 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 let ue = z.under_eye.d[i] * m;
                 if ue > 0.0 {
                     // Up to the cheek's brightness, without the purple-brown cast.
-                    yy += (tone.y_mean - yy).max(0.0) * 0.85 * dc * ue;
+                    let low = lum_low.as_ref().map_or(yy, |p| p.d[i]);
+                    yy += (tone.y_mean - low).max(0.0) * 0.85 * dc * ue;
                     cb += (tone.abs.0 - cb) * 0.6 * dc * ue;
                     cr += (tone.abs.1 - cr) * 0.6 * dc * ue;
                 }
@@ -1762,7 +2046,8 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         if chn > 0.0 && z.chin.d[i] > 0.0 {
             // The fold under the chin: its shadow lifted to the neck around it.
             let k = z.chin.d[i] * m * chn;
-            yy += (tone.y_mean * 0.92 - yy).max(0.0) * 0.8 * k;
+            let low = lum_low.as_ref().map_or(yy, |p| p.d[i]);
+            yy += (tone.y_mean * 0.92 - low).max(0.0) * 0.8 * k;
         }
         if hl > 0.0 {
             let c = z.contour.d[i] * m;
@@ -1788,6 +2073,23 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         out[0].d[i] = r;
         out[1].d[i] = g;
         out[2].d[i] = b;
+    }
+    // Last, the grain: what the steps above flattened of the skin's fine texture comes back to
+    // most of it, so the face keeps the same grain as the neck, hands and clothes. Less of it
+    // where a wrinkle slider works.
+    let keep = 0.9 - 0.25 * sm;
+    for c in 0..3 {
+        let of = box_blur(&out[c], r_t);
+        let bf = box_blur(&base[c], r_t);
+        for i in 0..n {
+            let m = mask.d[i];
+            if m < 0.003 {
+                continue;
+            }
+            let cur = out[c].d[i] - of.d[i];
+            let want = (base[c].d[i] - bf.d[i]) * keep * (1.0 - 0.6 * wr[i]);
+            out[c].d[i] += (want - cur) * m * 0.8;
+        }
     }
     for y in 0..h {
         for x in 0..w {
