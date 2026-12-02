@@ -97,6 +97,9 @@ pub struct Settings {
     /// Chỉnh tóc (needs the person mask).
     pub hair_smooth: f32,
     pub hair_flyaway: f32,
+    /// Khử nhiễu (like Neat Image): grain in the brightness, and coloured speckles / blotches.
+    pub denoise: f32,
+    pub denoise_color: f32,
     /// Tự cân sáng (levels).
     pub auto_tone: bool,
     pub exposure: f32,
@@ -167,6 +170,8 @@ impl Default for Settings {
             long_legs: 0.0,
             hair_smooth: 0.0,
             hair_flyaway: 0.0,
+            denoise: 0.0,
+            denoise_color: 0.0,
             auto_tone: false,
             exposure: 0.0,
             contrast: 0.0,
@@ -2805,6 +2810,8 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
 pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
     let person = person_at(img, person);
     let mut out = staged;
+    // Noise first, before any curve or skin step makes it stronger or smears it.
+    crate::denoise::denoise(&mut out, s.denoise, s.denoise_color);
     let geos = face_geos(faces, extras);
     // A learned look stands for the other app's whole colour work: it goes first. Skin takes
     // its own table where the face parser sees skin.

@@ -60,6 +60,10 @@ const RT_TABS = [
       ["exposure", "Độ sáng", "pm"], ["shadows", "Vùng tối", "pm"], ["contrast", "Tương phản", "pm"],
       ["warmth", "Ấm / lạnh", "pm"], ["saturation", "Độ rực màu", "pm"], ["greens", "Cây cỏ xanh tươi", "pm"],
     ] },
+    { id: "noise", title: "Khử nhiễu (kiểu Neat Image)", note: "Cho ảnh ISO cao: đo nhiễu ở vùng phẳng của từng ảnh rồi khử đúng mức đó, giữ vân da và chi tiết vải.", items: [
+      ["denoise", "Khử nhiễu hạt"],
+      ["denoiseColor", "Khử nhiễu màu"],
+    ] },
   ] },
   { id: "bg", icon: "▣", title: "Nền", groups: [{ id: "bg", title: "Nền", items: [] }] },
 ];
