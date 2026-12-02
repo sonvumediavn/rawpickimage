@@ -749,6 +749,8 @@ function applyVerdicts(v) {
 
 function renderSummary() {
   const s = st.summary, t = st.session.timing || { seconds: 0, per_photo_ms: 0, from_cache: 0 };
+  // Every chosen photo (ticked) goes out: say how many on the button.
+  for (const b of ["btnExport", "btnExportSide"]) $(b).textContent = s.selected ? `Xuất ${s.selected} ảnh chọn` : "Xuất ảnh chọn";
   const secs = t.seconds < 60 ? `${t.seconds.toFixed(1)} giây` : `${(t.seconds / 60).toFixed(1)} phút`;
   $("summary").innerHTML = `
     <div class="stat pick"><b>${s.selected}</b><span>đã chọn</span></div>
@@ -822,7 +824,7 @@ function renderGrid() {
       const g = gradeOf(v.score);
       const tip = `${g[1]} · ${sceneLabel(v.scene)}${(v.key_people || []).length ? " · " + v.key_people.map(personName).join(", ") : ""}`;
       return `<div class="card ${k}${st.sel.has(i) ? " ticked" : ""}" data-i="${i}" tabindex="0" title="${esc(tip)}">
-        <div class="th"><span class="tick" role="checkbox" aria-checked="${st.sel.has(i)}" aria-label="Tích ảnh này"></span>${p.thumb ? `<img loading="lazy" src="${fileSrc(p.thumb)}" alt="">` : ""}
+        <div class="th"><span class="tick" role="checkbox" aria-checked="${k === "selected"}" aria-label="Chọn ảnh này để xuất" title="${k === "selected" ? "Đã chọn, sẽ được xuất. Bấm để bỏ chọn" : "Bấm để chọn ảnh này (sẽ được xuất)"}"></span>${p.thumb ? `<img loading="lazy" src="${fileSrc(p.thumb)}" alt="">` : ""}
           <span class="sc ${cls(v.score)}">${v.score.toFixed(1)}</span>${v.overridden ? `<span class="man">sửa tay</span>` : ""}${p.stars > 0 ? `<span class="star">${"★".repeat(p.stars)}</span>` : p.protected ? `<span class="star" title="Khóa bảo vệ trên máy">🔒</span>` : ""}${p.crop ? CROP_BADGE : ""}${(v.key_people || []).length ? `<span class="kp" title="Có nhân vật quan trọng">♛</span>` : ""}</div>
         <div class="cap"><div class="nm">${esc(p.name)}${v.time != null ? " · " + fmtTime(v.time) : ""}</div><div class="why">${esc(topWhy(p, v))}</div></div>
       </div>`;
@@ -841,9 +843,14 @@ function cardClick(i, e) {
     const a = st.view.indexOf(st.anchor), b = st.view.indexOf(i);
     for (const j of st.view.slice(Math.min(a, b), Math.max(a, b) + 1)) st.sel.add(j);
     window.getSelection()?.removeAllRanges();
-  } else if (e.target.closest(".tick") || e.ctrlKey || e.metaKey) {
+  } else if (e.ctrlKey || e.metaKey) {
     if (st.sel.has(i)) st.sel.delete(i); else st.sel.add(i);
     st.anchor = i;
+  } else if (e.target.closest(".tick")) {
+    // The round tick is the choice itself: ticked = chosen = exported.
+    st.anchor = i;
+    toggleChosen(i);
+    return;
   } else {
     openDetail(i);
     return;
@@ -857,7 +864,6 @@ function renderSel() {
     if (c.dataset.i == null) continue;
     const on = st.sel.has(+c.dataset.i);
     c.classList.toggle("ticked", on);
-    c.querySelector(".tick")?.setAttribute("aria-checked", String(on));
   }
   const n = st.sel.size, all = st.view.length;
   $("grid").classList.toggle("ticking", n > 0);
@@ -871,6 +877,20 @@ function renderSel() {
 function tickAll(on) {
   st.sel = on ? new Set(st.view) : new Set();
   renderSel();
+}
+
+/** The tick on a photo: choose it, or take the choice back (to the AI's own call, or to
+ *  «Cần xem lại» when the AI had picked it). */
+async function toggleChosen(i) {
+  const v = st.verdicts[i];
+  if (!v) return;
+  let decision = { kind: "selected" };
+  if (v.decision.kind === "selected") decision = v.ai_decision.kind === "selected" ? { kind: "review" } : null;
+  try {
+    applyVerdicts(await invoke("set_decision", { id: st.sid, idx: i, decision }));
+  } catch (e) {
+    toast(esc(String(e)));
+  }
 }
 
 /** Ticked photos not chosen yet when an export starts: ticking looks like choosing, so offer
