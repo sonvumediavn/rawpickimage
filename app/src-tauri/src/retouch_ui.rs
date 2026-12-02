@@ -1,5 +1,6 @@
-//! «Chỉnh ảnh»: the retouching tab. Previews are made on a ~1600 px copy (faces and the person
-//! mask cached per photo, so moving a slider only re-renders); saving works on the full picture.
+//! «Chỉnh ảnh»: the retouching tab. Previews are made on a ~1600 px copy (faces, the person mask
+//! and the AI parts cached per photo, so moving a slider only re-renders the rest), and on an
+//! ~800 px copy while a slider is being dragged; saving works on the full picture.
 
 use super::*;
 use rawpick_core::faces::{FaceDetector, RawFace};
@@ -7,6 +8,11 @@ use rawpick_core::retouch::{self, Plane, Segmenter, Settings};
 use std::sync::OnceLock;
 
 const PREVIEW_LONG: u32 = 1600;
+/// The quick preview shown while a slider moves: a quarter of the pixels, so about four times
+/// faster; the sharp one follows when the slider is let go.
+const DRAFT_LONG: u32 = 800;
+/// AI results kept per photo (each about 8 MB at 1600 px).
+const AI_KEEP: usize = 3;
 const PRESETS_FILE: &str = "retouch-presets.json";
 /// Colour looks learned from photo pairs or imported, one .cube file each.
 const LOOKS_DIR: &str = "mau-hoc";
@@ -35,6 +41,124 @@ struct Cached {
     extras: Vec<retouch::FaceExtra>,
     person: Option<Plane>,
     bodies: Option<Vec<rawpick_core::pose::Skeleton>>,
+    /// The AI parts of recent previews, newest first: blemishes filled, then the skin model over
+    /// that. Sliders other than theirs re-render from these without running the models again.
+    filled: Vec<(FillKey, Arc<image::RgbImage>)>,
+    staged: Vec<(StageKey, Arc<image::RgbImage>)>,
+    /// The same at the quick preview's size.
+    draft: Option<Draft>,
+}
+
+/// What the AI blemish fill depends on (amounts as bits, so they compare exactly). The person
+/// mask only counts for the body's blemishes: the face's are found the same with or without it.
+#[derive(Clone, Copy, PartialEq)]
+struct FillKey {
+    blemish: u32,
+    body: u32,
+    person: bool,
+}
+
+/// Nothing filled: the untouched picture.
+const NO_FILL: FillKey = FillKey { blemish: 0, body: 0, person: false };
+
+impl FillKey {
+    fn of(s: &Settings, person: bool) -> FillKey {
+        if s.blemish <= 0.0 && s.blemish_body <= 0.0 {
+            return NO_FILL;
+        }
+        FillKey { blemish: s.blemish.max(0.0).to_bits(), body: s.blemish_body.max(0.0).to_bits(), person: person && s.blemish_body > 0.0 }
+    }
+}
+
+/// What the AI parts together depend on.
+#[derive(Clone, Copy, PartialEq)]
+struct StageKey {
+    fill: FillKey,
+    skin_ai: u32,
+}
+
+/// The photo at the quick preview's size, with what was found on it scaled to match.
+struct Draft {
+    img: image::RgbImage,
+    faces: Vec<RawFace>,
+    extras: Vec<retouch::FaceExtra>,
+    person: Option<Plane>,
+    bodies: Option<Vec<rawpick_core::pose::Skeleton>>,
+    staged: Option<(StageKey, image::RgbImage)>,
+}
+
+fn remember<K: PartialEq + Copy>(v: &mut Vec<(K, Arc<image::RgbImage>)>, k: K, img: Arc<image::RgbImage>) {
+    v.retain(|(x, _)| *x != k);
+    v.insert(0, (k, img));
+    v.truncate(AI_KEEP);
+}
+
+fn recall<K: PartialEq>(v: &[(K, Arc<image::RgbImage>)], k: &K) -> Option<Arc<image::RgbImage>> {
+    v.iter().find(|(x, _)| x == k).map(|(_, i)| i.clone())
+}
+
+impl Cached {
+    /// The picture after the AI parts for `s`. While a slider is dragged (`quick`), a blemish
+    /// amount not filled yet is shown without the AI fill (the skin step still takes the spots
+    /// out, only less cleanly) rather than waiting seconds for it; letting go fills it.
+    fn staged(&mut self, s: &Settings, person: bool, ai: Option<&dyn retouch::Inpainter>, quick: bool) -> (StageKey, Arc<image::RgbImage>) {
+        let Some(ai) = ai else {
+            return (StageKey { fill: NO_FILL, skin_ai: 0 }, Arc::new(self.img.clone()));
+        };
+        let mut key = StageKey { fill: FillKey::of(s, person), skin_ai: s.skin_ai.max(0.0).to_bits() };
+        if let Some(i) = recall(&self.staged, &key) {
+            return (key, i);
+        }
+        if quick && key.fill != NO_FILL && recall(&self.filled, &key.fill).is_none() {
+            key.fill = NO_FILL;
+            if let Some(i) = recall(&self.staged, &key) {
+                return (key, i);
+            }
+        }
+        let person = if key.fill.person { self.person.as_ref() } else { None };
+        let filled = if key.fill == NO_FILL {
+            None
+        } else if let Some(i) = recall(&self.filled, &key.fill) {
+            Some(i)
+        } else {
+            let f = Arc::new(retouch::ai_fill_pass(&self.img, &self.faces, &self.extras, person, s, ai));
+            remember(&mut self.filled, key.fill, f.clone());
+            Some(f)
+        };
+        let staged = if s.skin_ai > 0.0 {
+            Arc::new(retouch::ai_skin_pass(filled.as_deref().unwrap_or(&self.img), &self.faces, &self.extras, s, ai))
+        } else {
+            filled.unwrap_or_else(|| Arc::new(self.img.clone()))
+        };
+        remember(&mut self.staged, key, staged.clone());
+        (key, staged)
+    }
+
+    /// The quick preview's copy of the photo, made once.
+    fn draft(&mut self) -> &mut Draft {
+        if self.draft.is_none() {
+            let img = metrics::resize_long(&self.img, DRAFT_LONG);
+            let f = img.width() as f32 / self.img.width() as f32;
+            self.draft = Some(Draft {
+                faces: self.faces.iter().map(|x| x.scaled(f)).collect(),
+                extras: self.extras.iter().map(|x| x.scaled(f)).collect(),
+                person: None,
+                bodies: None,
+                staged: None,
+                img,
+            });
+        }
+        let (w, h) = (self.draft.as_ref().unwrap().img.width(), self.draft.as_ref().unwrap().img.height());
+        let f = w as f32 / self.img.width() as f32;
+        let d = self.draft.as_mut().unwrap();
+        if d.person.is_none() {
+            d.person = self.person.as_ref().map(|p| p.resize(w as usize, h as usize));
+        }
+        if d.bodies.is_none() {
+            d.bodies = self.bodies.as_ref().map(|b| b.iter().map(|x| x.scaled(f)).collect());
+        }
+        d
+    }
 }
 
 fn st() -> &'static State {
@@ -404,7 +528,8 @@ pub struct PreviewOut {
     body: bool,
 }
 
-pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<PreviewOut, String> {
+/// `draft`: a quick, smaller preview while a slider is being dragged.
+pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool) -> Result<PreviewOut, String> {
     let s = with_look(app, s);
     let ticket = st().ticket.fetch_add(1, Ordering::SeqCst) + 1;
     let (path, work) = photo_path(app, id, idx)?;
@@ -423,26 +548,42 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
         if !before.exists() {
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
-        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None });
+        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, filled: vec![], staged: vec![], draft: None });
     }
     let c = cache.as_mut().unwrap();
     if wants_person(&s) && c.person.is_none() {
         c.person = person_mask(app, &c.img);
+        c.draft = None;
     }
     if s.needs_body() && c.bodies.is_none() {
         c.bodies = Some(bodies_of(app, &c.img, &c.faces));
+        c.draft = None;
     }
-    let person = if wants_person(&s) { c.person.as_ref() } else { None };
-    let bodies = if s.needs_body() { c.bodies.clone().unwrap_or_default() } else { vec![] };
+    let use_person = wants_person(&s) && c.person.is_some();
     let ai = inpainter(app);
-    let r = retouch::render(&c.img, &c.faces, &c.extras, &bodies, person, &s, ai.as_deref().map(|m| m as &dyn retouch::Inpainter));
+    let (skey, staged) = c.staged(&s, use_person, ai.as_deref().map(|m| m as &dyn retouch::Inpainter), draft);
+    let (faces, has_body) = (c.faces.len(), s.needs_body() && c.bodies.as_ref().is_some_and(|b| !b.is_empty()));
+    let r = if draft && c.img.width().max(c.img.height()) > DRAFT_LONG {
+        let d = c.draft();
+        if d.staged.as_ref().map(|(k, _)| *k != skey).unwrap_or(true) {
+            d.staged = Some((skey, metrics::resize(&staged, d.img.width(), d.img.height())));
+        }
+        let small = d.staged.as_ref().unwrap().1.clone();
+        let person = if use_person { d.person.as_ref() } else { None };
+        let bodies = if s.needs_body() { d.bodies.clone().unwrap_or_default() } else { vec![] };
+        retouch::render_staged(&d.img, small, &d.faces, &d.extras, &bodies, person, &s)
+    } else {
+        let person = if use_person { c.person.as_ref() } else { None };
+        let bodies = if s.needs_body() { c.bodies.clone().unwrap_or_default() } else { vec![] };
+        retouch::render_staged(&c.img, (*staged).clone(), &c.faces, &c.extras, &bodies, person, &s)
+    };
     let (bytes, ext) = match r.to_rgba() {
         Some(rgba) => {
             let mut out = vec![];
             rgba.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).map_err(|e| e.to_string())?;
             (out, "png")
         }
-        None => (metrics::encode_jpeg(&r.rgb, 90).map_err(|e| format!("{e:#}"))?, "jpg"),
+        None => (metrics::encode_jpeg(&r.rgb, if draft { 85 } else { 90 }).map_err(|e| format!("{e:#}"))?, "jpg"),
     };
     // A new name each time (the page would show the cached old one), older ones cleared.
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -455,7 +596,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<Pr
     }
     let out = dir.join(format!("xem-{key}-{ticket}.{ext}"));
     write_atomic(&out, &bytes)?;
-    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces: c.faces.len(), person: person.is_some(), body: !bodies.is_empty() })
+    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body })
 }
 
 /// Download the person model (176 MB, once), with progress in the busy box.
@@ -468,6 +609,7 @@ pub fn op_fetch(app: &Arc<App>) -> Result<bool, String> {
     // Cached previews were made without it.
     if let Some(c) = st().cache.lock().unwrap().as_mut() {
         c.person = None;
+        c.draft = None;
     }
     Ok(seg_ready(app))
 }

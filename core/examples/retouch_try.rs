@@ -49,6 +49,31 @@ fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     let r = retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s, ai.as_ref().map(|m| m as &dyn retouch::Inpainter));
     eprintln!("render {:?}", t.elapsed());
+    // BENCH=1: what moving a slider costs in the app, which keeps the AI parts.
+    if let (Ok(_), Some(ai)) = (std::env::var("BENCH"), ai.as_ref()) {
+        let t = Instant::now();
+        let filled = retouch::ai_fill_pass(&img, &faces, &extras, person.as_ref(), &s, ai);
+        eprintln!("ai fill {:?}", t.elapsed());
+        let t = Instant::now();
+        let staged = retouch::ai_skin_pass(&filled, &faces, &extras, &s, ai);
+        eprintln!("ai skin, model remembered {:?}", t.elapsed());
+        let mut s2 = s.clone();
+        s2.smooth = (s.smooth + 20.0).min(100.0);
+        let t = Instant::now();
+        let _ = retouch::render_staged(&img, staged.clone(), &faces, &extras, &bodies, person.as_ref(), &s2);
+        eprintln!("other slider, full size {:?}", t.elapsed());
+        let small = rawpick_core::metrics::resize_long(&img, 800);
+        let f = small.width() as f32 / img.width() as f32;
+        let sf: Vec<_> = faces.iter().map(|x| x.scaled(f)).collect();
+        let sx: Vec<_> = extras.iter().map(|x| x.scaled(f)).collect();
+        let sp = person.as_ref().map(|p| p.resize(small.width() as usize, small.height() as usize));
+        let sb: Vec<_> = bodies.iter().map(|b| b.scaled(f)).collect();
+        let t = Instant::now();
+        let st = rawpick_core::metrics::resize(&staged, small.width(), small.height());
+        let d = retouch::render_staged(&small, st, &sf, &sx, &sb, sp.as_ref(), &s2);
+        eprintln!("other slider, quick preview {:?}", t.elapsed());
+        d.rgb.save(format!("{}.draft.png", a[2]))?;
+    }
     match r.to_rgba() { Some(x) => x.save(&a[2])?, None => r.rgb.save(&a[2])? }
     Ok(())
 }

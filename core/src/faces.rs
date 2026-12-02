@@ -17,6 +17,13 @@ pub struct RawFace {
     pub lm: [(f32, f32); 5],
 }
 
+impl RawFace {
+    /// The same face on the picture scaled by `f`.
+    pub fn scaled(&self, f: f32) -> RawFace {
+        RawFace { x: self.x * f, y: self.y * f, w: self.w * f, h: self.h * f, score: self.score, lm: self.lm.map(|(x, y)| (x * f, y * f)) }
+    }
+}
+
 fn iou(a: &RawFace, b: &RawFace) -> f32 {
     let x1 = a.x.max(b.x);
     let y1 = a.y.max(b.y);

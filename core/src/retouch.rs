@@ -331,36 +331,73 @@ impl Plane {
     }
 }
 
-/// Mean over a (2r+1)² box, edges averaged over the pixels that exist. O(1) per pixel.
+/// Mean over a (2r+1)² box, edges averaged over the pixels that exist. O(1) per pixel, on
+/// every core: nearly every skin step is a few of these, so they set the speed of a preview.
 pub fn box_blur(p: &Plane, r: usize) -> Plane {
     if r == 0 || p.w == 0 || p.h == 0 {
         return p.clone();
     }
     let (w, h) = (p.w, p.h);
+    // Small planes on one thread: handing them out costs more than it saves.
+    let par = w * h >= 1 << 16;
+    // Along each row: a running sum (in f64, so long rows do not drift).
     let mut tmp = vec![0f32; w * h];
-    let mut row = vec![0f64; w + 1];
-    for y in 0..h {
-        let src = &p.d[y * w..(y + 1) * w];
-        for x in 0..w {
-            row[x + 1] = row[x] + src[x] as f64;
+    let row = |(dst, src): (&mut [f32], &[f32])| {
+        let mut acc = 0f64;
+        for v in &src[..(r + 1).min(w)] {
+            acc += *v as f64;
         }
         for x in 0..w {
-            let a = x.saturating_sub(r);
-            let b = (x + r + 1).min(w);
-            tmp[y * w + x] = ((row[b] - row[a]) / (b - a) as f64) as f32;
+            let n = (x + r + 1).min(w) - x.saturating_sub(r);
+            dst[x] = (acc / n as f64) as f32;
+            if x + r + 1 < w {
+                acc += src[x + r + 1] as f64;
+            }
+            if x >= r {
+                acc -= src[x - r] as f64;
+            }
         }
+    };
+    if par {
+        tmp.par_chunks_mut(w).zip(p.d.par_chunks(w)).for_each(row);
+    } else {
+        tmp.chunks_mut(w).zip(p.d.chunks(w)).for_each(row);
     }
+    // Down the columns: a band of rows at a time, the whole width at once, so memory is read
+    // row by row (a column at a time misses the cache on every pixel).
     let mut out = vec![0f32; w * h];
-    let mut col = vec![0f64; h + 1];
-    for x in 0..w {
-        for y in 0..h {
-            col[y + 1] = col[y] + tmp[y * w + x] as f64;
+    let band = if par { (h / (rayon::current_num_threads() * 3)).max(2 * r + 1).max(16) } else { h };
+    let col = |(bi, dst): (usize, &mut [f32])| {
+        let y0 = bi * band;
+        let rows = dst.len() / w;
+        let mut acc = vec![0f64; w];
+        for y in y0.saturating_sub(r)..(y0 + r + 1).min(h) {
+            for (a, v) in acc.iter_mut().zip(&tmp[y * w..(y + 1) * w]) {
+                *a += *v as f64;
+            }
         }
-        for y in 0..h {
-            let a = y.saturating_sub(r);
-            let b = (y + r + 1).min(h);
-            out[y * w + x] = ((col[b] - col[a]) / (b - a) as f64) as f32;
+        for k in 0..rows {
+            let y = y0 + k;
+            let inv = 1.0 / ((y + r + 1).min(h) - y.saturating_sub(r)) as f64;
+            for (o, a) in dst[k * w..(k + 1) * w].iter_mut().zip(&acc) {
+                *o = (*a * inv) as f32;
+            }
+            if y + r + 1 < h {
+                for (a, v) in acc.iter_mut().zip(&tmp[(y + r + 1) * w..(y + r + 2) * w]) {
+                    *a += *v as f64;
+                }
+            }
+            if y >= r {
+                for (a, v) in acc.iter_mut().zip(&tmp[(y - r) * w..(y - r + 1) * w]) {
+                    *a -= *v as f64;
+                }
+            }
         }
+    };
+    if par {
+        out.par_chunks_mut(w * band).enumerate().for_each(col);
+    } else {
+        out.chunks_mut(w * band).enumerate().for_each(col);
     }
     Plane { w, h, d: out }
 }
@@ -530,6 +567,13 @@ pub struct FaceExtra {
     pub parse: Option<std::sync::Arc<Parse>>,
 }
 
+impl FaceExtra {
+    /// The same on the picture scaled by `f`.
+    pub fn scaled(&self, f: f32) -> FaceExtra {
+        FaceExtra { mesh: self.mesh.iter().map(|(x, y)| (x * f, y * f)).collect(), parse: self.parse.as_ref().map(|p| std::sync::Arc::new(p.scaled(f))) }
+    }
+}
+
 /// Classes of the MediaPipe multiclass selfie segmenter.
 pub const P_BG: usize = 0;
 pub const P_HAIR: usize = 1;
@@ -541,6 +585,7 @@ const P_SIDE: usize = 256;
 pub const PARSE_MODEL: &str = "selfie_multiclass_256x256.onnx";
 
 /// Class probabilities on a square grid laid over the picture around one face.
+#[derive(Clone)]
 pub struct Parse {
     x0: f32,
     y0: f32,
@@ -550,6 +595,11 @@ pub struct Parse {
 }
 
 impl Parse {
+    /// The same map on the picture scaled by `f`.
+    pub fn scaled(&self, f: f32) -> Parse {
+        Parse { x0: self.x0 * f, y0: self.y0 * f, k: self.k * f, p: self.p.clone() }
+    }
+
     /// Class probabilities at a picture point; None outside the grid.
     pub fn at(&self, pt: (f32, f32)) -> Option<[f32; 6]> {
         let gx = (pt.0 - self.x0) / self.k - 0.5;
@@ -2672,14 +2722,9 @@ fn apply_background(img: &mut RgbImage, alpha: &Plane, s: &Settings) -> Option<G
 
 // ------------------------------------------------------------------ the whole edit
 
-/// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
-/// (only needed for a background change).
-/// `extras[i]` is what else is known about `faces[i]` (mesh, skin map); may be shorter.
-/// `ai` fills blemishes and moles when given (else they are blended away from the skin around).
-pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, ai: Option<&dyn Inpainter>) -> Rendered {
-    let person = person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize);
-    let mut out = img.clone();
-    let geos: Vec<FaceGeo> = faces
+/// Where each face is, with what else is known about it.
+fn face_geos(faces: &[RawFace], extras: &[FaceExtra]) -> Vec<FaceGeo> {
+    faces
         .iter()
         .enumerate()
         .filter_map(|(fi, f)| {
@@ -2692,34 +2737,75 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
             }
             Some(g)
         })
-        .collect();
-    // The skin models take a second or two a face: the biggest few faces only.
-    let big: Vec<usize> = {
-        let mut v: Vec<usize> = (0..geos.len()).filter(|k| geos[*k].ed > 16.0).collect();
-        v.sort_by(|a, b| geos[*b].ed.partial_cmp(&geos[*a].ed).unwrap_or(std::cmp::Ordering::Equal));
-        v.truncate(4);
-        v
-    };
-    // Blemishes the AI fills are taken out first, on the untouched colours.
-    let mut ai_done = vec![false; geos.len()];
-    if let Some(ai) = ai {
-        if s.needs_faces() {
-            for (k, g) in geos.iter().enumerate() {
-                if g.ed > 14.0 {
-                    ai_done[k] = ai_blemishes(&mut out, g, s, person, ai, big.contains(&k));
-                }
+        .collect()
+}
+
+/// The skin models take a second or two a face: the biggest few faces only.
+fn big_faces(geos: &[FaceGeo]) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..geos.len()).filter(|k| geos[*k].ed > 16.0).collect();
+    v.sort_by(|a, b| geos[*b].ed.partial_cmp(&geos[*a].ed).unwrap_or(std::cmp::Ordering::Equal));
+    v.truncate(4);
+    v
+}
+
+fn person_at<'a>(img: &RgbImage, person: Option<&'a Plane>) -> Option<&'a Plane> {
+    person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize)
+}
+
+/// The first part of an edit, the slow one: the AI fills blemishes and moles, on the untouched
+/// colours. It depends on the picture, the person mask, `blemish` and `blemish_body` only, so the
+/// app keeps it while the other sliders move (see `render_staged`).
+pub fn ai_fill_pass(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], person: Option<&Plane>, s: &Settings, ai: &dyn Inpainter) -> RgbImage {
+    let person = person_at(img, person);
+    let mut out = img.clone();
+    if s.needs_faces() && (s.blemish > 0.0 || s.blemish_body > 0.0) {
+        let geos = face_geos(faces, extras);
+        let big = big_faces(&geos);
+        for (k, g) in geos.iter().enumerate() {
+            if g.ed > 14.0 {
+                ai_blemishes(&mut out, g, s, person, ai, big.contains(&k));
             }
         }
     }
-    // The skin model's light and shade, on the untouched colours as it was trained, once the
-    // blemishes are out.
+    out
+}
+
+/// The second AI part: the skin model's light and shade over `filled` (what `ai_fill_pass`
+/// gave), on the untouched colours as it was trained. Depends on `skin_ai` as well.
+pub fn ai_skin_pass(filled: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], s: &Settings, ai: &dyn Inpainter) -> RgbImage {
+    let mut out = filled.clone();
     // The model's own layer is mild: the slider's 70 (the presets) is about twice it, which
     // stayed clean on every test face; 100 is three times, where a jaw shadow starts to flatten.
-    if let (Some(ai), true) = (ai, s.skin_ai > 0.0) {
-        for k in &big {
-            ai_skin(&mut out, &geos[*k], s.skin_ai * 0.03, ai);
+    if s.skin_ai > 0.0 {
+        let geos = face_geos(faces, extras);
+        for k in big_faces(&geos) {
+            ai_skin(&mut out, &geos[k], s.skin_ai * 0.03, ai);
         }
     }
+    out
+}
+
+/// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
+/// (only needed for a background change).
+/// `extras[i]` is what else is known about `faces[i]` (mesh, skin map); may be shorter.
+/// `ai` fills blemishes and moles when given (else they are blended away from the skin around).
+pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, ai: Option<&dyn Inpainter>) -> Rendered {
+    let staged = match ai {
+        Some(ai) => {
+            let filled = ai_fill_pass(img, faces, extras, person, s, ai);
+            ai_skin_pass(&filled, faces, extras, s, ai)
+        }
+        None => img.clone(),
+    };
+    render_staged(img, staged, faces, extras, bodies, person, s)
+}
+
+/// The rest of an edit, after the AI parts: `staged` is what `ai_skin_pass` gave (or `img`
+/// itself without the AI), `img` the untouched picture.
+pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
+    let person = person_at(img, person);
+    let mut out = staged;
+    let geos = face_geos(faces, extras);
     // A learned look stands for the other app's whole colour work: it goes first. Skin takes
     // its own table where the face parser sees skin.
     if let Some(l) = &s.lut {
@@ -2740,9 +2826,8 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
     }
     colour_pass(&mut out, s);
     if s.needs_faces() {
-        for (k, g) in geos.iter().enumerate() {
+        for g in geos.iter() {
             // What the AI left (spots right by the eyes, lips, nose) the skin step still softens.
-            let _ = ai_done[k];
             if s.skin_work() {
                 retouch_skin(&mut out, g, s, person);
             }
@@ -2949,6 +3034,27 @@ mod tests {
         let p = Plane::new(17, 9, 0.4);
         let b = soft_blur(&p, 5);
         assert!(b.d.iter().all(|v| (v - 0.4).abs() < 1e-5));
+    }
+
+    /// The fast blur (running sums, bands of rows on every core) against the plain definition,
+    /// small planes and ones big enough to be split, radii past the edges included.
+    #[test]
+    fn box_blur_matches_plain_mean() {
+        for (w, h, r) in [(7, 5, 2), (5, 9, 12), (300, 260, 3), (301, 257, 40), (256, 300, 140)] {
+            let p = Plane { w, h, d: (0..w * h).map(|i| ((i * 7919) % 1009) as f32 / 1009.0 - 0.3).collect() };
+            let b = box_blur(&p, r);
+            for &(x, y) in &[(0, 0), (w - 1, h - 1), (w / 2, h / 3), (r.min(w - 1), (h - 1).min(r + 1)), (w - 1, 0)] {
+                let (x0, x1, y0, y1) = (x.saturating_sub(r), (x + r).min(w - 1), y.saturating_sub(r), (y + r).min(h - 1));
+                let mut sum = 0f64;
+                for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        sum += p.at(xx, yy) as f64;
+                    }
+                }
+                let want = sum / ((x1 - x0 + 1) * (y1 - y0 + 1)) as f64;
+                assert!((b.at(x, y) as f64 - want).abs() < 1e-5, "{w}x{h} r{r} at {x},{y}: {} vs {want}", b.at(x, y));
+            }
+        }
     }
 
     #[test]

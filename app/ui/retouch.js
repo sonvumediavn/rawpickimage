@@ -85,6 +85,8 @@ const rt = {
   open: false, info: null, s: null, list: [], at: 0, pro: true, audience: "chung", tab: "beauty",
   linked: {}, look: "Gốc", closed: {},
   timer: null, busy: false, again: false, before: "", after: "", hold: false,
+  // The next preview is a quick one (a slider is being dragged); the one shown is one.
+  draft: false, shownDraft: false, splitShown: false, waitTimer: null,
 };
 
 function rtDefaults() {
@@ -254,8 +256,10 @@ function wireRtPanel() {
         if (other) { other.value = v; other.previousElementSibling.textContent = v; }
       }
       if (RT_COLOR_KEYS.includes(k)) rt.look = "";
-      rtRender();
+      // While dragging: a quick, smaller preview follows the slider; letting go makes the sharp one.
+      rtRender(false, true);
     };
+    inp.onchange = () => rtRender(true);
   }
   for (const c of P.querySelectorAll("input[data-sw]")) c.onchange = () => {
     const k = c.dataset.sw;
@@ -345,23 +349,29 @@ function renderRtStrip() {
   $("rtName").textContent = `${P[rt.list[rt.at]].name} · ${rt.at + 1}/${rt.list.length}`;
 }
 
-/** Ask for a new preview; only one runs at a time, the newest settings win. */
-function rtRender(now = false) {
+/** Ask for a new preview; only one runs at a time, the newest settings win. `draft`: a quick,
+ *  smaller one while a slider is dragged (the sharp one follows on release). */
+function rtRender(now = false, draft = false) {
   clearTimeout(rt.timer);
-  rt.timer = setTimeout(rtRun, now ? 0 : 180);
+  rt.draft = draft;
+  rt.timer = setTimeout(rtRun, now ? 0 : draft ? 20 : 180);
 }
 
 async function rtRun() {
   if (!rt.open) return;
   if (rt.busy) { rt.again = true; return; }
   rt.busy = true;
-  $("rtWait").hidden = false;
+  const draft = rt.draft;
+  // Quick previews come and go too fast for the badge: only when one takes a while.
+  clearTimeout(rt.waitTimer);
+  rt.waitTimer = setTimeout(() => { $("rtWait").hidden = false; }, draft ? 400 : 0);
   const idx = rt.list[rt.at];
   try {
-    const r = await invoke("retouch_preview", { id: st.sid, idx, settings: rt.s });
+    const r = await invoke("retouch_preview", { id: st.sid, idx, settings: rt.s, draft });
     if (r.path && rt.list[rt.at] === idx) {
       rt.before = fileSrc(r.before);
       rt.after = fileSrc(r.path);
+      rt.shownDraft = draft;
       rtShow();
       $("rtFaces").textContent = (r.faces ? `${r.faces} khuôn mặt` : "Không thấy khuôn mặt: chỉ chỉnh màu và nền") + (r.body ? " · thấy dáng người" : "");
     }
@@ -369,13 +379,22 @@ async function rtRun() {
     toast("Lỗi khi chỉnh ảnh: " + esc(e), 8000);
   }
   rt.busy = false;
+  clearTimeout(rt.waitTimer);
   $("rtWait").hidden = true;
   if (rt.again) { rt.again = false; rtRun(); }
 }
 
 function rtShow() {
   const split = $("rtSplit").getAttribute("aria-pressed") === "true";
-  $("rtA").src = rt.hold ? rt.before : rt.after;
+  const a = $("rtA");
+  // A quick preview is smaller: it takes the sharp one's place at the same size on screen.
+  if (!rt.shownDraft || rt.hold || split !== rt.splitShown) a.style.width = a.style.height = "";
+  else if (!a.style.width) {
+    const b = a.getBoundingClientRect();
+    if (b.width > 0) { a.style.width = `${b.width}px`; a.style.height = `${b.height}px`; }
+  }
+  rt.splitShown = split;
+  a.src = rt.hold ? rt.before : rt.after;
   $("rtB").src = rt.before;
   $("rtB").hidden = !split;
   $("rtView").classList.toggle("split", split);
