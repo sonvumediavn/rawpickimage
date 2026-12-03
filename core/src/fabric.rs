@@ -1,0 +1,473 @@
+//! «Là phẳng quần áo»: creases and folds on clothes softened, in the spirit of Retouch4me
+//! Fabric, on the CPU.
+//!
+//! A crease is mostly light and shade: the cloth is the same, it only faces the light at
+//! another angle. So the work is on the brightness, as its logarithm (shading multiplies the
+//! light; the logarithm makes that a sum), in two parts: the fine one (the weave, stitches, a
+//! thin crease line) stays as it is; the rest, a base that an edge-keeping blur leaves with
+//! sharp seams, pocket edges and print outlines, is smoothed across gentle slopes only (Gastal
+//! and Oliveira's domain transform, where a steep step stops the smoothing). A fold's soft
+//! shading spreads out; a seam, a lapel, a button or a print does not. Coloured cloth is also
+//! deeper in colour in its shadows: that is evened out too, without ever carrying one colour
+//! onto another (the leaves of a bouquet onto a white dress).
+//!
+//! Where: the clothes the face parser finds in a square nine faces wide around each of the
+//! biggest faces (down to the knees of someone standing), less what the person mask calls
+//! background when there is one. Sizes go by the face, so the 1600 px preview and the 24 MP
+//! file come out alike: the work is done at no more than 80 px per eye distance, and only the
+//! change is brought up to the picture's size.
+
+use crate::faces::RawFace;
+use crate::retouch::{guided, Parse, Plane, P_CLOTHES};
+use image::RgbImage;
+use rayon::prelude::*;
+
+/// Working resolution: at most this many pixels per eye distance.
+const UNIT_MAX: f32 = 80.0;
+/// Brightness works as ln(brightness + LOG_EPS): the noise of deep shadows is not a fold.
+const LOG_EPS: f32 = 0.02;
+/// Colour works as chroma / (brightness + NC_EPS): the colour of the cloth, light or shaded.
+const NC_EPS: f32 = 0.08;
+/// Steepness (per pixel at 80 px per eye distance) up to which a slope of the base is a fold to
+/// smooth; beyond it, an edge to keep. For the log brightness and for the colour.
+const SLOPE: f32 = 0.08;
+const SLOPE_C: f32 = 0.08;
+/// How hard a step beyond those stops the smoothing (the domain transform's range scale).
+const RANGE: f32 = 0.05;
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn side(f: &RawFace) -> f32 {
+    f.w.max(f.h)
+}
+
+/// Soften the creases of the clothes around each face (with its clothes map from
+/// `FaceParser::parse_body`), the biggest face first. `amount` 0–1. `person`, the person mask
+/// at the picture's size, keeps the work off the background when given.
+pub fn iron(img: &mut RgbImage, parts: &[(&RawFace, &Parse)], person: Option<&Plane>, amount: f32) {
+    let k = amount.clamp(0.0, 1.0);
+    if k <= 0.0 || parts.is_empty() || img.width() < 16 || img.height() < 16 {
+        return;
+    }
+    let person = person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize);
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|a, b| side(parts[*b].0).partial_cmp(&side(parts[*a].0)).unwrap_or(std::cmp::Ordering::Equal));
+    for (n, &i) in order.iter().enumerate() {
+        // What a bigger face's map already covered is done.
+        let done: Vec<&Parse> = order[..n].iter().map(|&j| parts[j].1).collect();
+        one(img, parts[i].0, parts[i].1, &done, person, k);
+    }
+}
+
+/// Four values per pixel: the channels the smoothing carries together.
+struct Quad {
+    w: usize,
+    h: usize,
+    d: Vec<[f32; 4]>,
+}
+
+impl Quad {
+    fn transpose(&self) -> Quad {
+        let (w, h) = (self.w, self.h);
+        let mut out = vec![[0f32; 4]; w * h];
+        // Blocks of 32 columns: rows are read in order, 32 output rows written in step.
+        out.par_chunks_mut(h * 32).enumerate().for_each(|(bi, blk)| {
+            let x0 = bi * 32;
+            let nx = blk.len() / h;
+            for y in 0..h {
+                for (k, v) in self.d[y * w + x0..y * w + x0 + nx].iter().enumerate() {
+                    blk[k * h + y] = *v;
+                }
+            }
+        });
+        Quad { w: h, h: w, d: out }
+    }
+}
+
+fn transpose(p: &Plane) -> Plane {
+    let (w, h) = (p.w, p.h);
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(h * 32).enumerate().for_each(|(bi, blk)| {
+        let x0 = bi * 32;
+        let nx = blk.len() / h;
+        for y in 0..h {
+            for (k, v) in p.d[y * w + x0..y * w + x0 + nx].iter().enumerate() {
+                blk[k * h + y] = *v;
+            }
+        }
+    });
+    Plane { w: h, h: w, d: out }
+}
+
+/// Median along each row over 2r+1 pixels.
+fn median_rows(p: &Plane, r: usize) -> Plane {
+    let w = p.w;
+    let mut out = vec![0f32; p.d.len()];
+    out.par_chunks_mut(w).zip(p.d.par_chunks(w)).for_each(|(dst, src)| {
+        let mut buf = Vec::with_capacity(2 * r + 1);
+        for x in 0..w {
+            buf.clear();
+            buf.extend_from_slice(&src[x.saturating_sub(r)..(x + r + 1).min(w)]);
+            let mid = buf.len() / 2;
+            dst[x] = *buf.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1;
+        }
+    });
+    Plane { w, h: p.h, d: out }
+}
+
+/// Median over rows, then over columns: the weave, specks and thin lines go, while a step
+/// (a print's outline, a seam's side, a lapel) stays as sharp as it was.
+fn median2(p: &Plane, r: usize) -> Plane {
+    transpose(&median_rows(&transpose(&median_rows(p, r)), r))
+}
+
+/// One recursive pass along every row, there and back: each pixel takes after its neighbour
+/// as much as exp(c·distance) says (`d`: distance to the left neighbour, 1 when flat).
+fn rows(j: &mut Quad, d: &Plane, c: f32) {
+    let w = j.w;
+    j.d.par_chunks_mut(w).zip(d.d.par_chunks(w)).for_each(|(row, dr)| {
+        let v: Vec<f32> = dr.iter().map(|x| (c * x).exp()).collect();
+        for x in 1..w {
+            let (a, p) = (v[x], row[x - 1]);
+            let q = &mut row[x];
+            for ch in 0..4 {
+                q[ch] += a * (p[ch] - q[ch]);
+            }
+        }
+        for x in (0..w.saturating_sub(1)).rev() {
+            let (a, n) = (v[x + 1], row[x + 1]);
+            let q = &mut row[x];
+            for ch in 0..4 {
+                q[ch] += a * (n[ch] - q[ch]);
+            }
+        }
+    });
+}
+
+/// Gastal and Oliveira's recursive domain-transform filter (three rounds): a blur of `sigma`
+/// pixels that the distances `dx` (to the left neighbour) and `dy_t` (to the upper one, given
+/// transposed) stretch at edges.
+fn domain_filter(j: Quad, dx: &Plane, dy_t: &Plane, sigma: f32) -> Quad {
+    const N: i32 = 3;
+    let mut j = j;
+    for it in 0..N {
+        let sh = sigma * 3f32.sqrt() * 2f32.powi(N - it - 1) / (4f32.powi(N) - 1.0).sqrt();
+        let c = -std::f32::consts::SQRT_2 / sh;
+        rows(&mut j, dx, c);
+        let mut t = j.transpose();
+        rows(&mut t, dy_t, c);
+        j = t.transpose();
+    }
+    j
+}
+
+/// The picture pixels whose centres fall in working cell `g` along one axis: [start, end).
+fn cells(g: usize, sc: f32, origin: f32, limit: u32) -> (u32, u32) {
+    let a = ((g as f32 / sc - 0.5).ceil() + origin).max(0.0) as u32;
+    let b = (((g + 1) as f32 / sc - 0.5).ceil() + origin).max(0.0) as u32;
+    (a.min(limit), b.min(limit))
+}
+
+#[inline]
+fn ycc(p: &[u8]) -> (f32, f32, f32) {
+    let (r, g, b) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    (y, (b - y) * 0.564, (r - y) * 0.713)
+}
+
+/// One face's clothes.
+fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: Option<&Plane>, k: f32) {
+    // A face box is about 3.2 eye distances (turned heads too, unlike the eyes): the unit.
+    let unit = side(f) / 3.2;
+    if unit < 5.0 {
+        return;
+    }
+    let (iw, ih) = (img.width(), img.height());
+    let [bx0, by0, bx1, by1] = parse.bounds();
+    let (rx0, ry0) = (bx0.max(0.0).floor(), by0.max(0.0).floor());
+    let (rx1, ry1) = (bx1.min(iw as f32).ceil(), by1.min(ih as f32).ceil());
+    if rx1 - rx0 < 16.0 || ry1 - ry0 < 16.0 {
+        return;
+    }
+    let sc = (UNIT_MAX / unit).min(1.0);
+    let u = unit * sc;
+    let sigma = (0.25 + 0.15 * k) * u;
+    let r = (0.075 * u).round().max(1.0) as usize;
+    // The clothes map on the working grid over the whole square.
+    let (gw, gh) = (((rx1 - rx0) * sc).ceil() as usize, ((ry1 - ry0) * sc).ceil() as usize);
+    let mut m = vec![0f32; gw * gh];
+    m.par_chunks_mut(gw).enumerate().for_each(|(j, row)| {
+        for (i, v) in row.iter_mut().enumerate() {
+            let pt = (rx0 + (i as f32 + 0.5) / sc, ry0 + (j as f32 + 0.5) / sc);
+            let mut c = parse.at(pt).map(|p| smoothstep(0.3, 0.7, p[P_CLOTHES])).unwrap_or(0.0);
+            if c <= 0.0 {
+                continue;
+            }
+            for d in done {
+                if let Some(p) = d.at(pt) {
+                    c *= 1.0 - smoothstep(0.3, 0.7, p[P_CLOTHES]);
+                }
+            }
+            if let Some(pm) = person {
+                let (x, y) = ((pt.0 as usize).min(pm.w - 1), (pt.1 as usize).min(pm.h - 1));
+                c *= smoothstep(0.2, 0.5, pm.d[y * pm.w + x]);
+            }
+            *v = c;
+        }
+    });
+    // Only around the clothes found, with room for the smoothing to reach.
+    let (mut i0, mut j0, mut i1, mut j1) = (gw, gh, 0usize, 0usize);
+    for j in 0..gh {
+        for i in 0..gw {
+            if m[j * gw + i] > 0.01 {
+                i0 = i0.min(i);
+                i1 = i1.max(i + 1);
+                j0 = j0.min(j);
+                j1 = j1.max(j + 1);
+            }
+        }
+    }
+    if i1 <= i0 || j1 <= j0 {
+        return;
+    }
+    let margin = (2.5 * sigma) as usize + r + 2;
+    let (i0, j0) = (i0.saturating_sub(margin), j0.saturating_sub(margin));
+    let (i1, j1) = ((i1 + margin).min(gw), (j1 + margin).min(gh));
+    let (w, h) = (i1 - i0, j1 - j0);
+    if w < 4 || h < 4 {
+        return;
+    }
+    let mask = Plane { w, h, d: (0..h).flat_map(|j| m[(j0 + j) * gw + i0..(j0 + j) * gw + i1].to_vec()).collect() };
+    drop(m);
+    // The picture on that grid (each cell the mean of the pixels in it): log brightness and
+    // the colour per brightness.
+    let xr: Vec<(u32, u32)> = (i0..i1).map(|i| cells(i, sc, rx0, iw)).collect();
+    let raw: &[u8] = img.as_raw();
+    let stride = iw as usize * 3;
+    let mut lum = Plane::new(w, h, 0.0);
+    let mut ncb = Plane::new(w, h, 0.0);
+    let mut ncr = Plane::new(w, h, 0.0);
+    lum.d.par_chunks_mut(w).zip(ncb.d.par_chunks_mut(w)).zip(ncr.d.par_chunks_mut(w)).enumerate().for_each(|(j, ((lrow, brow), rrow))| {
+        let (ya, yb) = cells(j0 + j, sc, ry0, ih);
+        for (i, (xa, xb)) in xr.iter().enumerate() {
+            let mut acc = [0f32; 3];
+            let mut n = 0f32;
+            for y in ya..yb {
+                for x in *xa..*xb {
+                    let o = y as usize * stride + x as usize * 3;
+                    let p = &raw[o..o + 3];
+                    acc[0] += p[0] as f32;
+                    acc[1] += p[1] as f32;
+                    acc[2] += p[2] as f32;
+                    n += 1.0;
+                }
+            }
+            let px = if n > 0.0 { [(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8] } else { [0, 0, 0] };
+            let (yy, cb, cr) = ycc(&px);
+            lrow[i] = (yy + LOG_EPS).ln();
+            brow[i] = cb / (yy + NC_EPS);
+            rrow[i] = cr / (yy + NC_EPS);
+        }
+    });
+    // Bases: weave and thin lines out, seams and print outlines kept sharp. The guide is a
+    // median (no weave, steps as sharp as shot): with the picture itself as guide the weave
+    // would ride along on every steep fold and be smoothed away with it; with a blur, print
+    // outlines would smear, the smoothing would leak across them and leave a coloured halo.
+    let rm = (0.05 * u).round().max(1.0) as usize;
+    let base = |p: &Plane, eps: f32| guided(&median2(p, rm), p, r, eps);
+    let low = base(&lum, 0.01);
+    let lb = base(&ncb, 0.0025);
+    let lr = base(&ncr, 0.0025);
+    drop((lum, ncb, ncr));
+    // How far apart neighbours are: 1 on a gentle slope, far beyond a steep one.
+    let kd = sigma / RANGE;
+    let norm = u / UNIT_MAX;
+    let dist = |a: usize, b: usize| -> f32 {
+        let gl = (low.d[a] - low.d[b]).abs() * norm;
+        let gc = ((lb.d[a] - lb.d[b]).abs() + (lr.d[a] - lr.d[b]).abs()) * norm;
+        1.0 + kd * ((gl - SLOPE).max(0.0) + (gc - SLOPE_C).max(0.0))
+    };
+    let mut dx = Plane::new(w, h, 1.0);
+    let mut dy = Plane::new(w, h, 1.0);
+    dx.d.par_chunks_mut(w).zip(dy.d.par_chunks_mut(w)).enumerate().for_each(|(y, (xrow, yrow))| {
+        for x in 0..w {
+            let i = y * w + x;
+            if x > 0 {
+                xrow[x] = dist(i, i - 1);
+            }
+            if y > 0 {
+                yrow[x] = dist(i, i - w);
+            }
+        }
+    });
+    let dy_t = transpose(&dy);
+    drop(dy);
+    // Smooth the bases over the clothes only (each value weighted by the clothes map, then
+    // divided by the smoothed map).
+    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i] * mask.d[i], lb.d[i] * mask.d[i], lr.d[i] * mask.d[i], mask.d[i]]).collect() };
+    let q = domain_filter(q, &dx, &dy_t, sigma);
+    drop((dx, dy_t));
+    // The change per cell: to the log brightness, a factor on the colour, and a colour shift.
+    let change: Vec<[f32; 4]> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let mm = mask.d[i] * k;
+            if mm <= 1e-3 {
+                return [0.0, 1.0, 0.0, 0.0];
+            }
+            let s = q.d[i];
+            let den = s[3].max(1e-4);
+            let dl = ((s[0] / den - low.d[i]) * mm).clamp(-0.5, 0.6);
+            let (b0, r0) = (lb.d[i], lr.d[i]);
+            let (db, dr) = ((s[1] / den - b0) * mm, (s[2] / den - r0) * mm);
+            let (b1, r1) = (b0 + db, r0 + dr);
+            let (m0, m1) = ((b0 * b0 + r0 * r0).sqrt(), (b1 * b1 + r1 * r1).sqrt());
+            // How saturated: always follows (a white dress next to green leaves stays white).
+            let fac = ((m1 + 0.01) / (m0 + 0.01)).clamp(0.7, 1.3);
+            // The hue too, but only where both are clearly coloured and close (an orange suit
+            // redder in its folds), never from one colour to another.
+            let cos = (b0 * b1 + r0 * r1) / (m0 * m1 + 1e-6);
+            let wh = smoothstep(0.05, 0.12, m0.min(m1)) * smoothstep(0.77, 0.94, cos);
+            [dl, fac * (1.0 - wh) + wh, db * wh, dr * wh]
+        })
+        .collect();
+    drop((q, low, lb, lr, mask));
+    // Onto the picture, the change brought up to its size.
+    let (xa, xb) = (xr[0].0, xr[w - 1].1);
+    let (ya, yb) = (cells(j0, sc, ry0, ih).0, cells(j1 - 1, sc, ry0, ih).1);
+    let at = |cx: f32, cy: f32| -> [f32; 4] {
+        let fx = cx.clamp(0.0, (w - 1) as f32);
+        let fy = cy.clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let mut o = [0f32; 4];
+        for c in 0..4 {
+            let v = |x: usize, y: usize| change[y * w + x][c];
+            o[c] = (v(x0, y0) * (1.0 - tx) + v(x1, y0) * tx) * (1.0 - ty) + (v(x0, y1) * (1.0 - tx) + v(x1, y1) * tx) * ty;
+        }
+        o
+    };
+    let buf: &mut [u8] = img;
+    buf.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
+        if (y as u32) < ya || (y as u32) >= yb {
+            return;
+        }
+        let cy = (y as f32 - ry0 + 0.5) * sc - 0.5 - j0 as f32;
+        for x in xa..xb {
+            let cx = (x as f32 - rx0 + 0.5) * sc - 0.5 - i0 as f32;
+            let [dl, a, eb, er] = at(cx, cy);
+            if dl.abs() < 1e-4 && (a - 1.0).abs() < 1e-4 && eb.abs() < 1e-5 && er.abs() < 1e-5 {
+                continue;
+            }
+            let o = x as usize * 3;
+            let (yy, cb, cr) = ycc(&row[o..o + 3]);
+            let y2 = ((yy + LOG_EPS) * dl.exp() - LOG_EPS).clamp(0.0, 1.0);
+            let (nb, nr) = (cb / (yy + NC_EPS) * a + eb, cr / (yy + NC_EPS) * a + er);
+            let (cb2, cr2) = (nb * (y2 + NC_EPS), nr * (y2 + NC_EPS));
+            let rr = y2 + 1.403 * cr2;
+            let bb = y2 + 1.773 * cb2;
+            let gg = (y2 - 0.299 * rr - 0.114 * bb) / 0.587;
+            for (c, v) in [rr, gg, bb].into_iter().enumerate() {
+                row[o + c] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retouch::P_SIDE;
+
+    const W: u32 = 400;
+    const H: u32 = 400;
+    /// Where the clothes start.
+    const TOP: u32 = 140;
+
+    /// A grey "jacket" under a light wall: folds (soft stripes of light and shade, 40 px
+    /// apart), a weave (one-pixel checker) and a dark printed square with sharp edges.
+    fn jacket() -> RgbImage {
+        RgbImage::from_fn(W, H, |x, y| {
+            if y < TOP {
+                return image::Rgb([200, 180, 160]);
+            }
+            let fold = 1.0 + 0.25 * ((x as f32 + 0.6 * y as f32) / 6.5).sin();
+            let weave = if (x + y) % 2 == 0 { 1.06 } else { 0.94 };
+            let print = (x >= 220 && x < 280 && y >= 230 && y < 290) as u8 as f32;
+            let v = (130.0 * (1.0 - 0.6 * print) * fold * weave).clamp(0.0, 255.0) as u8;
+            image::Rgb([v, v, v])
+        })
+    }
+
+    fn lum(im: &RgbImage, x: u32, y: u32) -> f32 {
+        let p = im.get_pixel(x, y);
+        0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+    }
+
+    fn ironed(amount: f32) -> (RgbImage, RgbImage) {
+        let img = jacket();
+        // A face 160 px tall: 50 px per eye distance. Its clothes map: clothes below TOP.
+        let face = RawFace { x: 120.0, y: 0.0, w: 160.0, h: 160.0, score: 0.9, lm: [(175.0, 70.0), (225.0, 70.0), (200.0, 95.0), (180.0, 120.0), (220.0, 120.0)] };
+        let k = 440.0 / P_SIDE as f32;
+        let grid = (0..P_SIDE * P_SIDE)
+            .map(|i| {
+                let y = -20.0 + ((i / P_SIDE) as f32 + 0.5) * k;
+                let mut p = [0f32; 6];
+                p[if y > TOP as f32 + 3.0 { P_CLOTHES } else { 0 }] = 1.0;
+                p
+            })
+            .collect();
+        let parse = Parse::new(-20.0, -20.0, k, grid).unwrap();
+        let mut out = img.clone();
+        iron(&mut out, &[(&face, &parse)], None, amount);
+        (img, out)
+    }
+
+    #[test]
+    fn folds_go_weave_and_print_stay() {
+        let (img, out) = ironed(1.0);
+        // The folds: the spread of 2×2 means (no weave in them) along a row.
+        let spread = |im: &RgbImage| {
+            let v: Vec<f32> = (20..200).step_by(2).map(|x| (lum(im, x, 330) + lum(im, x + 1, 330) + lum(im, x, 331) + lum(im, x + 1, 331)) / 4.0).collect();
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        let (before, after) = (spread(&img), spread(&out));
+        assert!(after < before * 0.4, "folds {before} → {after}");
+        // The weave: one-pixel contrast stays.
+        let weave = |im: &RgbImage| (20..200).map(|x| (lum(im, x, 340) - lum(im, x + 1, 340)).abs()).sum::<f32>();
+        assert!(weave(&out) > weave(&img) * 0.8, "weave {} → {}", weave(&img), weave(&out));
+        // The print stays as dark against the cloth (folds are on both, so over whole areas)...
+        let mean = |im: &RgbImage, x0: u32, x1: u32| {
+            let mut s = 0.0;
+            for y in 240..280 {
+                for x in x0..x1 {
+                    s += lum(im, x, y);
+                }
+            }
+            s / (40 * (x1 - x0)) as f32
+        };
+        let contrast = |im: &RgbImage| (mean(im, 150, 200) / mean(im, 230, 270)).ln();
+        assert!(contrast(&out) > contrast(&img) * 0.93, "print {} → {}", contrast(&img), contrast(&out));
+        // ...with its edge as sharp: the steepest step across it, row by row.
+        let edge = |im: &RgbImage| (240..280).map(|y| (214..226).map(|x| (lum(im, x, y) - lum(im, x + 2, y)).abs()).fold(0f32, f32::max)).sum::<f32>() / 40.0;
+        assert!(edge(&out) > edge(&img) * 0.85, "print edge {} → {}", edge(&img), edge(&out));
+        // Above the clothes: untouched.
+        for y in 0..TOP - 4 {
+            for x in 0..W {
+                assert_eq!(img.get_pixel(x, y), out.get_pixel(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn amount_zero_changes_nothing() {
+        let (img, out) = ironed(0.0);
+        assert!(img.as_raw() == out.as_raw());
+    }
+}

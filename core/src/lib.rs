@@ -24,6 +24,7 @@ pub mod webref;
 pub mod convert;
 pub mod retouch;
 pub mod denoise;
+pub mod fabric;
 pub mod lut;
 pub mod post;
 pub mod mesh;

@@ -100,6 +100,8 @@ pub struct Settings {
     /// Khử nhiễu (like Neat Image): grain in the brightness, and coloured speckles / blotches.
     pub denoise: f32,
     pub denoise_color: f32,
+    /// Là phẳng quần áo (like Retouch4me Fabric): creases and folds on clothes.
+    pub fabric: f32,
     /// Tự cân sáng (levels).
     pub auto_tone: bool,
     pub exposure: f32,
@@ -172,6 +174,7 @@ impl Default for Settings {
             hair_flyaway: 0.0,
             denoise: 0.0,
             denoise_color: 0.0,
+            fabric: 0.0,
             auto_tone: false,
             exposure: 0.0,
             contrast: 0.0,
@@ -248,7 +251,7 @@ impl Settings {
     }
 
     pub fn needs_faces(&self) -> bool {
-        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.face_shape() || self.needs_body() || self.needs_hair()
+        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.face_shape() || self.needs_body() || self.needs_hair() || self.fabric > 0.0
     }
 
     pub fn needs_mask(&self) -> bool {
@@ -570,12 +573,16 @@ pub struct FaceExtra {
     /// The 478 mesh points (empty when the mesh found no face).
     pub mesh: Vec<(f32, f32)>,
     pub parse: Option<std::sync::Arc<Parse>>,
+    /// The clothes over the whole body (`FaceParser::parse_body`), for «Là phẳng quần áo»;
+    /// only made when that slider is used.
+    pub clothes: Option<std::sync::Arc<Parse>>,
 }
 
 impl FaceExtra {
     /// The same on the picture scaled by `f`.
     pub fn scaled(&self, f: f32) -> FaceExtra {
-        FaceExtra { mesh: self.mesh.iter().map(|(x, y)| (x * f, y * f)).collect(), parse: self.parse.as_ref().map(|p| std::sync::Arc::new(p.scaled(f))) }
+        let sc = |p: &Option<std::sync::Arc<Parse>>| p.as_ref().map(|p| std::sync::Arc::new(p.scaled(f)));
+        FaceExtra { mesh: self.mesh.iter().map(|(x, y)| (x * f, y * f)).collect(), parse: sc(&self.parse), clothes: sc(&self.clothes) }
     }
 }
 
@@ -585,7 +592,7 @@ pub const P_HAIR: usize = 1;
 pub const P_BODY: usize = 2;
 pub const P_FACE: usize = 3;
 pub const P_CLOTHES: usize = 4;
-const P_SIDE: usize = 256;
+pub const P_SIDE: usize = 256;
 /// MediaPipe multiclass selfie segmenter (Apache-2.0), converted to ONNX.
 pub const PARSE_MODEL: &str = "selfie_multiclass_256x256.onnx";
 
@@ -600,6 +607,17 @@ pub struct Parse {
 }
 
 impl Parse {
+    /// A map from its grid: `P_SIDE`² cells of class probabilities, `k` picture pixels each,
+    /// the first at (`x0`, `y0`).
+    pub fn new(x0: f32, y0: f32, k: f32, p: Vec<[f32; 6]>) -> Option<Parse> {
+        (p.len() == P_SIDE * P_SIDE && k > 0.0).then_some(Parse { x0, y0, k, p })
+    }
+
+    /// The square it covers, in picture pixels: [x0, y0, x1, y1].
+    pub fn bounds(&self) -> [f32; 4] {
+        [self.x0, self.y0, self.x0 + self.k * P_SIDE as f32, self.y0 + self.k * P_SIDE as f32]
+    }
+
     /// The same map on the picture scaled by `f`.
     pub fn scaled(&self, f: f32) -> Parse {
         Parse { x0: self.x0 * f, y0: self.y0 * f, k: self.k * f, p: self.p.clone() }
@@ -825,13 +843,24 @@ impl FaceParser {
     /// Skin, hair and clothes around `f`: a square five faces wide, from above the hair down to
     /// the chest and hands.
     pub fn parse(&self, img: &RgbImage, f: &RawFace) -> Option<Parse> {
+        self.parse_square(img, f, 5.0, 0.3)
+    }
+
+    /// The clothes of the person under `f`: a square nine faces wide, from above the head down
+    /// to the knees of someone standing (coarser than `parse`, the whole outfit).
+    pub fn parse_body(&self, img: &RgbImage, f: &RawFace) -> Option<Parse> {
+        self.parse_square(img, f, 9.0, 0.2)
+    }
+
+    /// A square `mul` faces wide, its top `up` of the side above the face's centre.
+    fn parse_square(&self, img: &RgbImage, f: &RawFace, mul: f32, up: f32) -> Option<Parse> {
         use tract_onnx::prelude::*;
         let s = f.w.max(f.h);
         if s < 24.0 {
             return None;
         }
-        let side = s * 5.0;
-        let (x0, y0) = (f.x + f.w / 2.0 - side / 2.0, f.y + f.h / 2.0 - side * 0.3);
+        let side = s * mul;
+        let (x0, y0) = (f.x + f.w / 2.0 - side / 2.0, f.y + f.h / 2.0 - side * up);
         let k = side / P_SIDE as f32;
         let (iw, ih) = (img.width() as f32, img.height() as f32);
         // Average the picture over each cell (area sampling), black outside it.
@@ -2812,6 +2841,11 @@ pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras
     let mut out = staged;
     // Noise first, before any curve or skin step makes it stronger or smears it.
     crate::denoise::denoise(&mut out, s.denoise, s.denoise_color);
+    // Clothes next, on the colours as shot (the faces find them).
+    if s.fabric > 0.0 {
+        let parts: Vec<(&RawFace, &Parse)> = faces.iter().zip(extras).filter_map(|(f, x)| Some((f, x.clothes.as_deref()?))).collect();
+        crate::fabric::iron(&mut out, &parts, person, s.fabric / 100.0);
+    }
     let geos = face_geos(faces, extras);
     // A learned look stands for the other app's whole colour work: it goes first. Skin takes
     // its own table where the face parser sees skin.

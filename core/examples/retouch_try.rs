@@ -29,6 +29,7 @@ fn main() -> anyhow::Result<()> {
         .map(|f| retouch::FaceExtra {
             mesh: if std::env::var("NOMESH").is_ok() { vec![] } else { mesh.points(&img, [f.x, f.y, f.w, f.h]).unwrap_or_default() },
             parse: if std::env::var("NOPARSE").is_ok() { None } else { parser.parse(&img, f).map(std::sync::Arc::new) },
+            clothes: if s.fabric > 0.0 { parser.parse_body(&img, f).map(std::sync::Arc::new) } else { None },
         })
         .collect();
     eprintln!("extras {:?} in {:?}", extras.iter().map(|x| (x.mesh.len(), x.parse.is_some())).collect::<Vec<_>>(), t.elapsed());

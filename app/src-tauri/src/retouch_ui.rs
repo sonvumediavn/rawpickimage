@@ -41,6 +41,8 @@ struct Cached {
     extras: Vec<retouch::FaceExtra>,
     person: Option<Plane>,
     bodies: Option<Vec<rawpick_core::pose::Skeleton>>,
+    /// The clothes maps are in `extras` (made the first time «Là phẳng quần áo» is used).
+    clothes: bool,
     /// The AI parts of recent previews, newest first: blemishes filled, then the skin model over
     /// that. Sliders other than theirs re-render from these without running the models again.
     filled: Vec<(FillKey, Arc<image::RgbImage>)>,
@@ -247,8 +249,19 @@ fn extras_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<retouch
         .map(|(i, f)| retouch::FaceExtra {
             mesh: m.as_ref().and_then(|m| m.points(img, [f.x, f.y, f.w, f.h])).unwrap_or_default(),
             parse: if big.contains(&i) { p.as_ref().and_then(|p| p.parse(img, f)).map(Arc::new) } else { None },
+            clothes: None,
         })
         .collect()
+}
+
+/// The clothes over the whole body of the biggest few people, for «Là phẳng quần áo».
+fn add_clothes(app: &App, img: &image::RgbImage, faces: &[RawFace], extras: &mut [retouch::FaceExtra]) {
+    let Some(p) = parser(app) else { return };
+    let mut by_size: Vec<usize> = (0..faces.len().min(extras.len())).collect();
+    by_size.sort_by(|a, b| faces[*b].w.partial_cmp(&faces[*a].w).unwrap_or(std::cmp::Ordering::Equal));
+    for i in by_size.into_iter().take(4) {
+        extras[i].clothes = p.parse_body(img, &faces[i]).map(Arc::new);
+    }
 }
 
 /// Body landmarks of the largest people (the main subjects).
@@ -276,9 +289,10 @@ fn faces_of(app: &App, img: &image::RgbImage) -> Vec<RawFace> {
     detector(app).and_then(|d| d.detect(img, 0.6).ok()).unwrap_or_default().into_iter().filter(|f| f.w >= min).collect()
 }
 
-/// Whether the person mask is used: a new background, or lighter skin over the whole body.
+/// Whether the person mask is used: a new background, lighter skin over the whole body, or
+/// clothes (it keeps the ironing off the background).
 fn wants_person(s: &Settings) -> bool {
-    s.needs_mask() || s.needs_hair() || s.skin_light > 0.0 || s.even_tone > 0.0 || s.body_even > 0.0 || s.blemish_body > 0.0
+    s.needs_mask() || s.needs_hair() || s.skin_light > 0.0 || s.even_tone > 0.0 || s.body_even > 0.0 || s.blemish_body > 0.0 || s.fabric > 0.0
 }
 
 /// Person mask at the size of `img`.
@@ -548,7 +562,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
         if !before.exists() {
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
-        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, filled: vec![], staged: vec![], draft: None });
+        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None });
     }
     let c = cache.as_mut().unwrap();
     if wants_person(&s) && c.person.is_none() {
@@ -557,6 +571,11 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     }
     if s.needs_body() && c.bodies.is_none() {
         c.bodies = Some(bodies_of(app, &c.img, &c.faces));
+        c.draft = None;
+    }
+    if s.fabric > 0.0 && !c.clothes {
+        add_clothes(app, &c.img, &c.faces, &mut c.extras);
+        c.clothes = true;
         c.draft = None;
     }
     let use_person = wants_person(&s) && c.person.is_some();
@@ -653,7 +672,10 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
         let mut one = || -> Result<(), String> {
             let img = rawpick_core::convert::decode_full(p).map_err(|e| format!("{e:#}"))?;
             let faces = if s.needs_faces() { faces_of(app, &img) } else { vec![] };
-            let extras = extras_of(app, &img, &faces);
+            let mut extras = extras_of(app, &img, &faces);
+            if s.fabric > 0.0 {
+                add_clothes(app, &img, &faces, &mut extras);
+            }
             let person = if wants_person(&s) { person_mask(app, &img) } else { None };
             let bodies = if s.needs_body() { bodies_of(app, &img, &faces) } else { vec![] };
             let ai = inpainter(app);

@@ -46,6 +46,9 @@ const RT_TABS = [
       ["hairSmooth", "Tóc mượt"],
       ["hairFlyaway", "Xoá tóc con"],
     ] },
+    { id: "clothes", title: "Quần áo (kiểu Retouch4me Fabric)", note: "AI tìm quần áo của người trong ảnh, giảm nếp nhăn và nếp gấp nhưng giữ vân vải, đường may, hoạ tiết.", items: [
+      ["fabric", "Là phẳng quần áo"],
+    ] },
     { id: "face", title: "Tái tạo gương mặt", note: "Trái / phải theo ảnh. Bấm 🔗 để chỉnh hai bên cùng lúc.", items: [
       ["Thon mặt", "slimLeft", "slimRight", "pair"],
       ["Điểm thái dương", "templesLeft", "templesRight", "pair"],
