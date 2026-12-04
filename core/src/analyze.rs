@@ -384,6 +384,16 @@ pub fn collect_with(dir: &Path, recursive: bool, skip_ours: bool) -> std::io::Re
             out.push((main.clone(), files.clone()));
         }
     }
+    // The same photo copied into a subfolder (a set of picks Sơn copied out earlier): count it
+    // once, where it sits highest in the folder tree. Same file name and same size is a copy;
+    // an edited copy differs in size and stays.
+    out.sort_by_key(|(p, _)| (p.components().count(), p.clone()));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|(p, _)| {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        size == 0 || seen.insert((name, size))
+    });
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
@@ -572,4 +582,23 @@ fn far_faces(path: &Path, hi: &image::RgbImage, raw: &[faces::RawFace], det: &fa
         }
     }
     Some((big, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_in_a_subfolder_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("261202_Le trao hoc bong Thai lan");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("HANU9600.JPG"), vec![1u8; 300]).unwrap();
+        std::fs::write(dir.path().join("HANU9601.JPG"), vec![1u8; 300]).unwrap();
+        std::fs::write(sub.join("HANU9600.JPG"), vec![1u8; 300]).unwrap();
+        // Edited after the copy: another photo.
+        std::fs::write(sub.join("HANU9601.JPG"), vec![1u8; 280]).unwrap();
+        let got: Vec<_> = collect(dir.path(), true).unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(got, vec![sub.join("HANU9601.JPG"), dir.path().join("HANU9600.JPG"), dir.path().join("HANU9601.JPG")]);
+    }
 }

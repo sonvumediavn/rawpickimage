@@ -457,9 +457,11 @@ fn learned_override(d: Decision, p: f32, trust: f32, score: f32, s: &Settings, n
 fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String>, fixes: &mut Vec<String>) -> Decision {
     let fix = s.options.fix_instead_of_reject;
     let review_floor = s.threshold - s.review_margin;
+    // A photo with a fault the export can mend. Below the pick score it waits in review with the
+    // fix; at the pick score it is chosen, the fix noted (Sơn: if the AI likes it, it is ticked).
     let rescue = |fixes: &mut Vec<String>, what: String| {
         fixes.push(what);
-        Decision::Review
+        (score < s.threshold).then_some(Decision::Review)
     };
     if a.people.closed_eyes && s.options.reject_closed_eyes {
         return Decision::Rejected(Reason::ClosedEyes);
@@ -467,10 +469,12 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
     if a.scores.exposure < 2.5 {
         let bright = a.exposure.mean > 118.0 || a.exposure.clip_hi > 0.08;
         let salvageable = a.scores.exposure >= 1.2 && a.exposure.clip_hi < 0.12 && a.exposure.clip_lo < 0.25;
-        if fix && salvageable && score >= review_floor - 2.0 {
-            return rescue(fixes, if bright { "Giảm phơi sáng khoảng 1 stop từ file RAW".into() } else { "Tăng phơi sáng, kéo vùng tối từ file RAW".into() });
+        if !(fix && salvageable && score >= review_floor - 2.0) {
+            return Decision::Rejected(if bright { Reason::Overexposed } else { Reason::Underexposed });
         }
-        return Decision::Rejected(if bright { Reason::Overexposed } else { Reason::Underexposed });
+        if let Some(d) = rescue(fixes, if bright { "Giảm phơi sáng khoảng 1 stop từ file RAW".into() } else { "Tăng phơi sáng, kéo vùng tối từ file RAW".into() }) {
+            return d;
+        }
     }
     // After exposure: a very dark or blown frame also measures as soft.
     if a.scores.sharp < 2.5 {
@@ -485,16 +489,20 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
         }
     }
     if a.scores.comp < 3.0 {
-        if fix && a.comp.border_pen > 1.0 && score >= review_floor - 1.0 {
-            return rescue(fixes, "Chủ thể sát mép: thử crop lại cho thoáng".into());
+        if !(fix && a.comp.border_pen > 1.0 && score >= review_floor - 1.0) {
+            return Decision::Rejected(Reason::Composition);
         }
-        return Decision::Rejected(Reason::Composition);
+        if let Some(d) = rescue(fixes, "Chủ thể sát mép: thử crop lại cho thoáng".into()) {
+            return d;
+        }
     }
     if a.scores.noise < 2.0 {
-        if fix && score >= review_floor - 1.0 {
-            return rescue(fixes, "Khử nhiễu khi xuất ảnh".into());
+        if !(fix && score >= review_floor - 1.0) {
+            return Decision::Rejected(Reason::Noise);
         }
-        return Decision::Rejected(Reason::Noise);
+        if let Some(d) = rescue(fixes, "Khử nhiễu khi xuất ảnh".into()) {
+            return d;
+        }
     }
     if score >= s.threshold && s.options.review_open_mouth && lead_mouth_open(a) {
         notes.push("Nhân vật chính đang há miệng, khẩu hình chưa đẹp: để bạn xem lại".into());
@@ -516,8 +524,7 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
     }
     if score >= s.threshold {
         if !fixes.is_empty() {
-            notes.push("Đạt điểm chọn nhưng cần sửa nhẹ trước khi giao".into());
-            return Decision::Review;
+            notes.push("Đạt điểm chọn: đã chọn, nhớ sửa nhẹ trước khi giao".into());
         }
         Decision::Selected
     } else if score >= review_floor {
@@ -531,7 +538,19 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
 fn lead_mouth_open(a: &Analysis) -> bool {
     let mut main: Vec<_> = a.people.faces.iter().filter(|f| f.main && !f.small).collect();
     main.sort_by(|x, y| (y.bbox[2] * y.bbox[3]).total_cmp(&(x.bbox[2] * x.bbox[3])));
-    main.iter().take(2).any(|f| f.mouth_bad)
+    main.iter().take(2).any(|f| f.mouth_bad && !holds_mic(a, f))
+}
+
+/// Holding a microphone up to the mouth: a singer, an MC. Singing and talking is what the photo
+/// is about, so an open mouth is the moment, not a fault. Read from the wrists (body pose): a
+/// hand just under the chin, in line with the face. A speaker at a lectern has the microphone on
+/// a stand and the hands on the desk, far lower.
+fn holds_mic(a: &Analysis, f: &crate::faces::FaceInfo) -> bool {
+    let Some(b) = &f.body else { return false };
+    // Wrists are in fractions of the photo's width; the face box's y and h in fractions of its height.
+    let k = 1.0 / a.signature.aspect.max(0.1);
+    let (x, y, w, h) = (f.bbox[0], f.bbox[1] * k, f.bbox[2], f.bbox[3] * k);
+    b.hands.iter().any(|&(hx, hy)| hx > x - w * 0.5 && hx < x + w * 1.5 && hy > y + h * 0.7 && hy < y + h * 2.0)
 }
 
 /// Group consecutive near-identical photos; keep the best `keep_per_series`.
@@ -539,6 +558,12 @@ fn lead_mouth_open(a: &Analysis) -> bool {
 /// same picture (it is not fooled by a turned head, a small pan or zoom, or a flash that did not
 /// fire) with the same people in the same places. `gap` = seconds between them, when known.
 fn same_shot(a: &Analysis, b: &Analysis, gap: Option<f64>) -> bool {
+    // Under a second apart: the camera firing on continuous drive. Nobody is replaced in that
+    // time; faces found or fingerprinted differently (a hall of small faces, dancers turning)
+    // are the detector, not other people (HANU9627/9629 0.9 s, 9809/9810 0.7 s).
+    if gap.is_some_and(|g| g <= ONE_PRESS) && (crate::visual::similarity_content(&a.embed, &b.embed) >= SAME_SHOT_BURST || metrics::similar(&a.signature, &b.signature)) {
+        return true;
+    }
     // Someone at the same spot is another person (the next student shaking the same leader's
     // hand, the next group): never one shot, however alike the pictures are.
     if other_people(a, b) {
@@ -642,6 +667,8 @@ const SAME_SHOT: f32 = 0.86;
 const SAME_SHOT_UNTIMED: f32 = 0.94;
 /// Frames this close (seconds) are one press of the shutter, people moving or not.
 const BURST_GAP: f64 = 2.0;
+/// Frames this close (seconds) come from one press of the shutter.
+const ONE_PRESS: f64 = 1.0;
 const SAME_SHOT_BURST: f32 = 0.78;
 /// Within one press of the shutter, a frame where the detector found other faces still counts
 /// when the picture is practically the same.
@@ -670,7 +697,7 @@ fn lead_mid_word(a: &Analysis) -> bool {
     if a.people.faces.iter().filter(|f| f.main && !f.small).count() > 2 {
         return false;
     }
-    a.people.faces.iter().filter(|f| f.main && !f.small && !f.hand_marks.contains(&crate::eyes::Mark::Mouth)).any(|f| f.talking() || f.lopsided())
+    a.people.faces.iter().filter(|f| f.main && !f.small && !f.hand_marks.contains(&crate::eyes::Mark::Mouth) && !holds_mic(a, f)).any(|f| f.talking() || f.lopsided())
 }
 
 /// The person the photo is about (alone, or one of two) bows the head or looks down: reading
@@ -1247,9 +1274,13 @@ mod tests {
         let mut s = Settings::default();
         assert_eq!(cull(&items, &s, None)[0].decision, Decision::Rejected(Reason::Tilted));
         s.options.fix_instead_of_reject = true;
+        // A good photo that only needs straightening is chosen, the fix noted.
         let v = cull(&items, &s, None);
-        assert_eq!(v[0].decision, Decision::Review);
+        assert_eq!(v[0].decision, Decision::Selected, "{:?}", v[0].notes);
         assert!(v[0].fixes[0].starts_with("Xoay thẳng"));
+        // Below the pick score it waits in review with the fix.
+        s.threshold = v[0].score + 0.5;
+        assert_eq!(cull(&items, &s, None)[0].decision, Decision::Review);
     }
 
     #[test]
@@ -1328,6 +1359,22 @@ mod tests {
         let v = cull(&refs, &Settings::default(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["g0-2", "g1-2", "g2-2"], "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series, x.score)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn frames_under_a_second_apart_are_one_shot_though_the_faces_differ() {
+        // Dancers on stage, 0.9 s apart: turning, their face fingerprints do not match.
+        let mut a = shot("HANU9627", 500.0, 9.3, 3, 0.97, 1, 3);
+        let mut b = shot("HANU9629", 500.9, 9.2, 3, 0.97, 2, 3);
+        for (k, f) in a.people.faces.iter_mut().enumerate() {
+            f.id = person(70 + k as u32);
+        }
+        for (k, f) in b.people.faces.iter_mut().enumerate() {
+            f.id = person(80 + k as u32);
+        }
+        assert!(other_people(&a, &b), "the test needs faces the fingerprints tell apart");
+        let v = cull(&[Some(&a), Some(&b)], &Settings::default(), None);
+        assert_eq!(v.iter().filter(|x| x.decision == Decision::Selected).count(), 1, "{:?}", v.iter().map(|x| (x.decision, x.series)).collect::<Vec<_>>());
     }
 
     fn person(k: u32) -> Vec<i8> {
@@ -1612,6 +1659,19 @@ mod tests {
         let mut s = Settings::default();
         s.options.mouth_mid_word = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
+        // A singer holding the microphone up to the mouth: singing is the moment (HANU0090).
+        // The same mouth with the hands down on a lectern is still for review.
+        let mut sing = shot("sing", 3000.0, 9.0, 8, 1.0, 5, 1);
+        sing.people.faces[0].shape = vec![0u8; 52];
+        sing.people.faces[0].lips = 0.2;
+        sing.people.faces[0].mouth_bad = true;
+        sing.people.faces[0].body = Some(crate::pose::Body { hands: vec![(0.13, 0.28)], ..Default::default() });
+        let mut lectern = sing.clone();
+        lectern.people.faces[0].body = Some(crate::pose::Body { hands: vec![(0.13, 0.45)], ..Default::default() });
+        let mut s = Settings::default();
+        s.options.review_open_mouth = true;
+        assert_eq!(cull(&[Some(&sing)], &s, None)[0].decision, Decision::Selected);
+        assert_eq!(cull(&[Some(&lectern)], &s, None)[0].decision, Decision::Review);
     }
 
     #[test]
