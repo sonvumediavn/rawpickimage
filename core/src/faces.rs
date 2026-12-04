@@ -260,7 +260,27 @@ impl FaceInfo {
     /// The head may stay upright, so the head angle misses it; the eye model, half sure the eyes
     /// are closed, does not. Only eyes seen well enough, and not where Sơn said they are open.
     pub fn eyes_down(&self) -> bool {
-        self.eye_seen && !self.closed && !self.by_hand && (self.p_closed >= 0.2 || self.eye_p.is_some_and(|p| p >= 0.3) || self.mesh_looks_down())
+        if !self.eye_seen || self.closed || self.by_hand {
+            return false;
+        }
+        // The mesh, when it read the face, sees the lids better than the eye patch does.
+        if self.mesh_eyes_open() {
+            return self.mesh_looks_down();
+        }
+        self.p_closed >= 0.2 || self.eye_p.is_some_and(|p| p >= 0.3) || self.mesh_looks_down()
+    }
+
+    /// The face mesh read this face and sees the eyes clearly open. The eye network looks at a
+    /// small patch around one landmark; on a medium face (guests walking in, a row of people
+    /// a few metres away) that landmark can sit on the brow or the lash line, and the patch then
+    /// reads as a closed eye. The mesh fits 478 points to the whole face and is not fooled.
+    pub fn mesh_eyes_open(&self) -> bool {
+        self.blend2(crate::mesh::EYE_BLINK).is_some_and(|b| b < MESH_OPEN)
+    }
+
+    /// The face mesh sees the lids shut.
+    pub fn mesh_eyes_shut(&self) -> bool {
+        self.blend2(crate::mesh::EYE_BLINK).is_some_and(|b| b >= 0.5)
     }
 
     /// Angry, disgusted, afraid or sad (0–1): the faces nobody wants in an event photo.
@@ -292,6 +312,15 @@ pub struct People {
     #[serde(default)]
     pub hands_meet: bool,
 }
+
+/// MediaPipe eyeBlink (both eyes averaged) below which the eyes are open: open eyes read about
+/// 0.05–0.3, a squint or lids lowered on notes 0.4–0.55, shut eyes 0.6 and more.
+const MESH_OPEN: f32 = 0.35;
+/// Inner-lip gap over mouth width (from the mesh) below which the mouth is not open: closed
+/// about 0.02, a word 0.09, a broad smile 0.17.
+const MESH_LIPS_APART: f32 = 0.1;
+/// Face width (share of the photo's width) under which the eye patch alone cannot reject a photo.
+const FAR_EYES: f32 = 0.035;
 
 /// Fraction of a short vertical band through the eye that is iris/pupil-dark. Landmark models
 /// happily place an eye on a closed lid; the pixels do not lie: an open eye shows a tall dark iris,
@@ -560,6 +589,10 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
                 Some(v) => v,
                 // Too small to see the mouth or head reliably.
                 None if f.small => false,
+                // The pixel guess of an open mouth (a dark gap between the lips) also fires on a
+                // shadow under the lip of a face a few metres away: when the mesh measured the
+                // lips, they must really be apart.
+                None if m == Mark::Mouth && !f.shape.is_empty() && f.lips < MESH_LIPS_APART => false,
                 None => book.p_mark(m, &mark_features(m, f.mouth_open, f.yaw, f.pitch)) >= 0.5,
             };
         }
@@ -608,6 +641,21 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
             None if f.eye_seen => book.p_closed(&f.eye_features()),
             None => 0.0,
         };
+        if hand.is_none() {
+            if f.p_closed >= 0.2 && f.mesh_eyes_open() {
+                f.p_closed = 0.15;
+            } else if f.eye_p.is_some_and(|p| (0.4..=0.6).contains(&p)) && f.eye_open < 0.02 {
+                // The network cannot tell (a coin toss) and the pixel measure found no iris at
+                // all, as on a face in bright sun or half turned: nothing says the eyes are shut.
+                f.p_closed = f.p_closed.min(0.29);
+            }
+            // A face a few metres away (guests walking in, a row on stage): the eye patch is a
+            // couple of dozen pixels and wrong too often to throw the photo away on it. Only the
+            // mesh seeing the lids shut, or Sơn, says it is a blink; otherwise it costs points.
+            if f.p_closed >= 0.5 && f.bbox[2] < FAR_EYES && !f.mesh_eyes_shut() {
+                f.p_closed = 0.45;
+            }
+        }
         f.closed = f.p_closed >= 0.5;
         if f.closed {
             s -= 6.0;
@@ -847,5 +895,36 @@ mod tests {
             let p = assess(&img, &Gray::from_rgb(&img), &[face]);
             assert_eq!(p.closed_eyes, !open, "open={open} ratio={}", p.faces[0].eye_open);
         }
+    }
+
+    #[test]
+    fn the_mesh_overrules_the_eye_patch_on_guests_walking_in() {
+        // Three guests at the door, faces 3 % of the frame: the eye network is sure two of them
+        // blink (its patch sat on the brow). The mesh sees one with open eyes, one really blinking.
+        let mk = |x: f32, blink: u8, lips: f32| {
+            let mut shape = vec![0u8; 52];
+            shape[crate::mesh::EYE_BLINK[0]] = blink;
+            shape[crate::mesh::EYE_BLINK[1]] = blink;
+            FaceInfo { bbox: [x, 0.3, 0.03, 0.05], main: true, eye_seen: true, eye_p: Some(0.99), eye_open: 0.1, eye_min: 0.05, mouth_open: 0.6, shape, lips, base: 9.0, ..Default::default() }
+        };
+        let book = crate::eyes::EyeBook::default();
+        let p = judge(vec![mk(0.2, 40, 0.03), mk(0.5, 50, 0.04), mk(0.8, 50, 0.02)], &book, None);
+        assert!(!p.closed_eyes, "{:?}", p.notes);
+        assert!(p.faces.iter().all(|f| !f.closed && !f.eyes_down() && !f.mouth_bad), "{:?}", p.notes);
+        let p = judge(vec![mk(0.2, 40, 0.03), mk(0.5, 190, 0.03)], &book, None);
+        assert!(p.closed_eyes && p.faces[1].closed && !p.faces[0].closed);
+        // No mesh reading on a face a few metres away: a lowered score, not a rejected photo.
+        let mut f = mk(0.2, 0, 0.0);
+        f.shape.clear();
+        let p = judge(vec![f.clone()], &book, None);
+        assert!(!p.closed_eyes && p.faces[0].issues.contains(&"mắt lim dim".to_string()), "{:?}", p.notes);
+        // A closer face: the eye network still decides on its own.
+        f.bbox[2] = 0.06;
+        assert!(judge(vec![f.clone()], &book, None).closed_eyes);
+        // ...unless it cannot tell and the pixels found no iris at all (HANU9130).
+        f.eye_p = Some(0.5);
+        f.eye_open = 0.0;
+        f.eye_min = 0.0;
+        assert!(!judge(vec![f], &book, None).closed_eyes);
     }
 }
