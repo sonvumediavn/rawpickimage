@@ -328,6 +328,9 @@ const MESH_OPEN: f32 = 0.35;
 const MESH_LIPS_APART: f32 = 0.1;
 /// Face width (share of the photo's width) under which the eye patch alone cannot reject a photo.
 const FAR_EYES: f32 = 0.035;
+/// Face width (share of the photo's width) under which the mesh may overrule the eye network.
+/// Guests walking in measure 0.02–0.05; a portrait 0.15 and more.
+const MESH_OVER_NET: f32 = 0.08;
 
 /// Fraction of a short vertical band through the eye that is iris/pupil-dark. Landmark models
 /// happily place an eye on a closed lid; the pixels do not lie: an open eye shows a tall dark iris,
@@ -649,7 +652,9 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
             None => 0.0,
         };
         if hand.is_none() {
-            if f.p_closed >= 0.2 && f.mesh_eyes_open() {
+            // Only where the eye patch is small: on a close face the network reads the lids well,
+            // and the mesh misses eyes shut in a broad smile (the cheeks push its points up).
+            if f.p_closed >= 0.2 && f.bbox[2] < MESH_OVER_NET && f.mesh_eyes_open() {
                 f.p_closed = 0.15;
             } else if f.eye_p.is_some_and(|p| (0.4..=0.6).contains(&p)) && f.eye_open < 0.02 {
                 // The network cannot tell (a coin toss) and the pixel measure found no iris at
@@ -920,6 +925,11 @@ mod tests {
         assert!(p.faces.iter().all(|f| !f.closed && !f.eyes_down() && !f.mouth_bad), "{:?}", p.notes);
         let p = judge(vec![mk(0.2, 40, 0.03), mk(0.5, 190, 0.03)], &book, None);
         assert!(p.closed_eyes && p.faces[1].closed && !p.faces[0].closed);
+        // A close face with the eyes shut in a broad smile: the mesh reads them open, the eye
+        // network is right (tests/data/chan-dung-nham-mat.jpg: blink 0.19, network 0.99998).
+        let mut near = mk(0.2, 49, 0.17);
+        near.bbox[2] = 0.18;
+        assert!(judge(vec![near], &book, None).closed_eyes);
         // No mesh reading on a face a few metres away: a lowered score, not a rejected photo.
         let mut f = mk(0.2, 0, 0.0);
         f.shape.clear();
