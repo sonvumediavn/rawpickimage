@@ -1,6 +1,7 @@
 //! «Chỉnh ảnh»: the retouching tab. Previews are made on a ~1600 px copy (faces, the person mask
 //! and the AI parts cached per photo, so moving a slider only re-renders the rest), and on an
-//! ~800 px copy while a slider is being dragged; saving works on the full picture.
+//! ~800 px copy while a slider is being dragged; saving works on the full picture. Zoomed in,
+//! the part on screen is cut from a render at full size ([`op_detail`]).
 
 use super::*;
 use rawpick_core::faces::{FaceDetector, RawFace};
@@ -18,6 +19,9 @@ const PRESETS_FILE: &str = "retouch-presets.json";
 const LOOKS_DIR: &str = "mau-hoc";
 /// The person mask is refined at most this big, then scaled up (memory on 24 MP+ photos).
 const MASK_LONG: u32 = 3000;
+/// The sharp view while zoomed in renders the photo at most this big (a 45 MP frame at full
+/// size would need gigabytes for the AI parts and the masks).
+const DETAIL_LONG: u32 = 5000;
 
 #[derive(Default)]
 struct State {
@@ -32,6 +36,21 @@ struct State {
     looks: Mutex<std::collections::HashMap<String, LookTables>>,
     /// Newest preview asked for: older ones still running give up.
     ticket: AtomicU32,
+    /// The photo at full size for the zoomed-in view, and the newest such ask.
+    zoom: Mutex<Option<Zoom>>,
+    zticket: AtomicU32,
+}
+
+/// The sharp view while zoomed in: the photo decoded at full size (up to [`DETAIL_LONG`]) with
+/// what the preview found on it scaled up (no second detection, so both agree), its AI parts
+/// (only the newest: they are big), and the newest edit of it, so panning only cuts out another
+/// part.
+struct Zoom {
+    c: Cached,
+    /// The preview's findings are in `c` (faces, extras, and the person mask, bodies and clothes
+    /// once the preview had them).
+    synced: bool,
+    shown: Option<(String, Arc<retouch::Rendered>)>,
 }
 
 struct Cached {
@@ -49,6 +68,8 @@ struct Cached {
     staged: Vec<(StageKey, Arc<image::RgbImage>)>,
     /// The same at the quick preview's size.
     draft: Option<Draft>,
+    /// The photo's own size, which «100%» refers to.
+    full: (u32, u32),
 }
 
 /// What the AI blemish fill depends on (amounts as bits, so they compare exactly). The person
@@ -540,6 +561,8 @@ pub struct PreviewOut {
     faces: usize,
     person: bool,
     body: bool,
+    /// The photo's own size in pixels (what «100%» means when zoomed in).
+    full: [u32; 2],
 }
 
 /// `draft`: a quick, smaller preview while a slider is being dragged.
@@ -552,17 +575,25 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     let before = dir.join(format!("{key}-goc.jpg"));
     let mut cache = st().cache.lock().unwrap();
     if st().ticket.load(Ordering::SeqCst) != ticket {
-        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false });
+        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false, full: [0, 0] });
     }
     if cache.as_ref().map(|c| c.path != path).unwrap_or(true) {
+        // Another photo: the big copy of the last one goes (never waiting for it: a zoomed
+        // render may be running).
+        if let Ok(mut z) = st().zoom.try_lock() {
+            if z.as_ref().is_some_and(|z| z.c.path != path) {
+                *z = None;
+            }
+        }
         let pv = preview::load(&path, PREVIEW_LONG).map_err(|e| format!("{e:#}"))?;
+        let full = (pv.native_w, pv.native_h);
         let img = if pv.rgb.width().max(pv.rgb.height()) > PREVIEW_LONG { metrics::resize_long(&pv.rgb, PREVIEW_LONG) } else { pv.rgb };
         let faces = faces_of(app, &img);
         let extras = extras_of(app, &img, &faces);
         if !before.exists() {
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
-        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None });
+        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full });
     }
     let c = cache.as_mut().unwrap();
     if wants_person(&s) && c.person.is_none() {
@@ -615,7 +646,165 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     }
     let out = dir.join(format!("xem-{key}-{ticket}.{ext}"));
     write_atomic(&out, &bytes)?;
-    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body })
+    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body, full: [c.full.0, c.full.1] })
+}
+
+#[derive(Serialize)]
+pub struct DetailOut {
+    /// That part of the photo, sharp (JPEG, or PNG for a transparent background); None when a
+    /// newer one was asked, or the photo has no preview yet.
+    path: Option<String>,
+    /// The part it shows, [x, y, w, h] as fractions of the photo.
+    crop: [f32; 4],
+    /// Shown at the render's own pixels: zooming further in shows nothing more.
+    sharpest: bool,
+}
+
+/// The part `crop` ([x, y, w, h], fractions of the photo) of the edit at full size, at most
+/// `long` pixels on its long side: the sharp view while zoomed in. `before`: of the untouched
+/// photo instead. Uses what the preview of the same photo found, so it follows a preview.
+pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4], long: u32, before: bool) -> Result<DetailOut, String> {
+    let s = with_look(app, s);
+    // Only the edited view waits its turn: the untouched one is a quick cut. A newer ask, or a
+    // new preview (a slider moved: this edit is old), stops it so the preview gets the processor.
+    let ticket = if before { 0 } else { st().zticket.fetch_add(1, Ordering::SeqCst) + 1 };
+    let shown = st().ticket.load(Ordering::SeqCst);
+    let newer = || !before && (st().zticket.load(Ordering::SeqCst) != ticket || st().ticket.load(Ordering::SeqCst) != shown);
+    let Some(crop) = rawpick_core::crop::clean(crop) else {
+        return Ok(DetailOut { path: None, crop, sharpest: false });
+    };
+    let none = || Ok(DetailOut { path: None, crop, sharpest: false });
+    let (path, work) = photo_path(app, id, idx)?;
+    let mut zoom = st().zoom.lock().unwrap();
+    if newer() {
+        return none();
+    }
+    if zoom.as_ref().map(|z| z.c.path != path).unwrap_or(true) {
+        *zoom = None;
+        let pv = preview::load(&path, DETAIL_LONG).map_err(|e| format!("{e:#}"))?;
+        let full = (pv.native_w, pv.native_h);
+        let img = if pv.rgb.width().max(pv.rgb.height()) > DETAIL_LONG { metrics::resize_long(&pv.rgb, DETAIL_LONG) } else { pv.rgb };
+        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full };
+        *zoom = Some(Zoom { c, synced: false, shown: None });
+    }
+    let z = zoom.as_mut().unwrap();
+    // What the preview found, scaled up (taken under its lock, scaled after).
+    let found = {
+        let cache = st().cache.lock().unwrap();
+        let Some(p) = cache.as_ref().filter(|p| p.path == path) else {
+            return none();
+        };
+        let bodies = if z.c.bodies.is_none() { p.bodies.clone() } else { None };
+        let parts = (!z.synced || (p.clothes && !z.c.clothes)).then(|| (p.faces.clone(), p.extras.clone(), p.clothes));
+        (p.img.width(), bodies, parts)
+    };
+    let (pw, bodies, parts) = found;
+    let f = z.c.img.width() as f32 / pw.max(1) as f32;
+    if let Some((faces, extras, clothes)) = parts {
+        z.c.faces = faces.iter().map(|x| x.scaled(f)).collect();
+        z.c.extras = extras.iter().map(|x| x.scaled(f)).collect();
+        z.c.clothes = clothes;
+        z.c.filled.clear();
+        z.c.staged.clear();
+        z.synced = true;
+        z.shown = None;
+    }
+    if let Some(b) = bodies {
+        z.c.bodies = Some(b.iter().map(|x| x.scaled(f)).collect());
+        z.shown = None;
+    }
+    // The person's outline is found again at this size, as saving does: the preview's, blown
+    // up, would show softer hair edges than the saved photo has.
+    if !before && wants_person(&s) && z.c.person.is_none() {
+        if newer() {
+            return none();
+        }
+        z.c.person = person_mask(app, &z.c.img);
+        z.shown = None;
+    }
+    let shown = if before {
+        None
+    } else {
+        let key = serde_json::to_string(&s).unwrap_or_default();
+        match &z.shown {
+            Some((k, r)) if *k == key => Some(r.clone()),
+            _ => {
+                z.shown = None;
+                let use_person = wants_person(&s) && z.c.person.is_some();
+                let ai = inpainter(app);
+                if newer() {
+                    return none();
+                }
+                let (_, staged) = z.c.staged(&s, use_person, ai.as_deref().map(|m| m as &dyn retouch::Inpainter), false);
+                // Each is the size of the photo: keep only the newest.
+                z.c.filled.truncate(1);
+                z.c.staged.truncate(1);
+                let person = if use_person { z.c.person.as_ref() } else { None };
+                let bodies = if s.needs_body() { z.c.bodies.clone().unwrap_or_default() } else { vec![] };
+                let Some(r) = retouch::render_staged_or_stop(&z.c.img, (*staged).clone(), &z.c.faces, &z.c.extras, &bodies, person, &s, &newer) else {
+                    return none();
+                };
+                let r = Arc::new(r);
+                z.shown = Some((key, r.clone()));
+                Some(r)
+            }
+        }
+    };
+    let (iw, ih) = z.c.img.dimensions();
+    let x0 = ((crop[0] * iw as f32).floor() as u32).min(iw - 1);
+    let y0 = ((crop[1] * ih as f32).floor() as u32).min(ih - 1);
+    let x1 = (((crop[0] + crop[2]) * iw as f32).ceil() as u32).clamp(x0 + 1, iw);
+    let y1 = (((crop[1] + crop[3]) * ih as f32).ceil() as u32).clamp(y0 + 1, ih);
+    let used = [x0 as f32 / iw as f32, y0 as f32 / ih as f32, (x1 - x0) as f32 / iw as f32, (y1 - y0) as f32 / ih as f32];
+    let long = long.clamp(64, DETAIL_LONG);
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let sharpest = cw.max(ch) <= long;
+    let (ow, oh) = if sharpest {
+        (cw, ch)
+    } else {
+        let k = long as f32 / cw.max(ch) as f32;
+        (((cw as f32 * k).round() as u32).max(1), ((ch as f32 * k).round() as u32).max(1))
+    };
+    let cut = |img: &image::RgbImage| {
+        let part = image::imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+        if sharpest { part } else { metrics::resize(&part, ow, oh) }
+    };
+    let (bytes, ext) = match shown.as_deref() {
+        None => (metrics::encode_jpeg(&cut(&z.c.img), 92).map_err(|e| format!("{e:#}"))?, "jpg"),
+        Some(r) => match &r.alpha {
+            None => (metrics::encode_jpeg(&cut(&r.rgb), 92).map_err(|e| format!("{e:#}"))?, "jpg"),
+            Some(a) => {
+                let rgb = cut(&r.rgb);
+                let mut a = image::imageops::crop_imm(a, x0, y0, cw, ch).to_image();
+                if !sharpest {
+                    a = image::imageops::resize(&a, ow, oh, image::imageops::FilterType::Triangle);
+                }
+                let part = retouch::Rendered { rgb, alpha: Some(a) }.to_rgba().ok_or("PNG")?;
+                let mut out = vec![];
+                part.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+                (out, "png")
+            }
+        },
+    };
+    if newer() {
+        return none();
+    }
+    drop(zoom);
+    // Its own name each time, the older ones of the same side cleared (the other side's may
+    // still be on its way to the page).
+    let dir = work.join("retouch");
+    let side = if before { "goc" } else { "sua" };
+    let prefix = format!("zoom-{side}-");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let out = dir.join(format!("{prefix}{}-{}.{ext}", rawpick_core::analyze::file_key(&path), rand_u32()));
+    write_atomic(&out, &bytes)?;
+    Ok(DetailOut { path: Some(out.display().to_string()), crop: used, sharpest })
 }
 
 /// Download the person model (176 MB, once), with progress in the busy box.

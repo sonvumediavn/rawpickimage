@@ -341,10 +341,20 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .rthead { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .rthead .grow { flex: 1; }
 .rthead button[aria-pressed="true"] { background: var(--pencil-soft); border-color: var(--pencil); }
-.rtview { position: relative; display: flex; gap: 6px; align-items: center; justify-content: center; min-height: 0; padding: 10px; overflow: hidden; }
-.rtview img { max-width: 100%; max-height: 100%; object-fit: contain; min-width: 0; }
-.rtview.split img { max-width: calc(50% - 3px); }
-.rtview.transparent img#rtA { background: repeating-conic-gradient(#555 0 25%, #777 0 50%) 0 0 / 20px 20px; }
+/* Each pane holds a stage the size of the fitted photo; zooming scales and moves the stage
+   (retouch.js rtLayout), and a sharp cut of the visible part (.rtz) lies on top of the preview. */
+.rtview { position: relative; display: flex; gap: 6px; min-height: 0; padding: 10px; overflow: hidden; user-select: none; touch-action: none; }
+.rtpane { position: relative; flex: 1 1 0; min-width: 0; overflow: hidden; }
+.rtpane[hidden] { display: none; }
+.rtstage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.rtstage img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; }
+.rtstage img.under { visibility: hidden; }
+.rtstage .rtz { pointer-events: none; }
+.rtstage .rtz[hidden] { display: none; }
+.rtview.zoomed .rtpane { cursor: grab; }
+.rtview.dragging .rtpane { cursor: grabbing; }
+/* Squares stay 20 px on screen at any zoom. */
+.rtview.transparent #rtStageA { background: repeating-conic-gradient(#555 0 25%, #777 0 50%) 0 0 / calc(20px / var(--rtz, 1)) calc(20px / var(--rtz, 1)); }
 .rtwait { position: absolute; top: 14px; right: 14px; background: rgba(0,0,0,.6); color: #fff; padding: 4px 10px; border-radius: 12px; font-size: 12px; }
 .rtstrip { display: flex; gap: 6px; overflow-x: auto; padding: 8px 12px; border-top: 1px solid var(--line); }
 .rtth { flex: 0 0 auto; width: 84px; height: 60px; padding: 0; border: 2px solid transparent; border-radius: 4px; background: var(--surface); color: var(--muted); font-size: 10px; overflow: hidden; cursor: pointer; }

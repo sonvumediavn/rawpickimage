@@ -93,7 +93,27 @@ const rt = {
   linked: {}, look: "Gốc", closed: {},
   timer: null, busy: false, again: false, before: "", after: "", hold: false,
   // The next preview is a quick one (a slider is being dragged); the one shown is one.
-  draft: false, shownDraft: false, splitShown: false, waitTimer: null,
+  draft: false, shownDraft: false, waitTimer: null,
+  // The settings the preview on screen was made with (JSON), and the photo's own size.
+  shownKey: "", full: [0, 0],
+  // Settings copied with Ctrl+C, to paste on other photos.
+  clip: null,
+};
+
+/* Zoom. Both panes (the edit, and the original beside it for «So sánh») show the same part of
+ * the photo: zoom `z` (1 = the whole photo fits the pane) with the photo point (u, v), in
+ * fractions, at the pane's centre. Zoomed in, the part on screen comes sharp from a full-size
+ * render (retouch_detail) and lies over the preview, which has only ~1600 px. */
+const rz = {
+  z: 1, u: 0.5, v: 0.5,
+  // The fitted photo (CSS px) and the pane.
+  bw: 0, bh: 0, pw: 0, ph: 0,
+  drag: null, timer: null,
+  // Sharp cuts of the edit ("sua") and of the untouched photo ("goc"):
+  // { idx, key, crop: [x, y, w, h], long, sharpest, src, alpha }.
+  tile: { sua: null, goc: null },
+  busy: { sua: false, goc: false },
+  again: { sua: false, goc: false },
 };
 
 function rtDefaults() {
@@ -123,9 +143,11 @@ async function openRetouch(list, at = 0) {
   rt.list = list; rt.at = Math.max(0, Math.min(at, list.length - 1));
   if (!rt.s) { rt.look = "Gốc"; rtApplyAudience(); }
   rt.open = true;
+  rtZoomReset();
   $("retouch").hidden = false;
   renderRtPanel();
   renderRtStrip();
+  rtLayout();
   rtRender(true);
 }
 
@@ -350,7 +372,7 @@ function renderRtStrip() {
     const p = P[i];
     return `<button class="rtth${k === rt.at ? " on" : ""}" data-k="${k}" title="${esc(p.name)}">${p.thumb ? `<img src="${fileSrc(p.thumb)}" alt="">` : esc(p.name)}</button>`;
   }).join("");
-  for (const b of $("rtStrip").children) b.onclick = () => { rt.at = +b.dataset.k; renderRtStrip(); rtRender(true); };
+  for (const b of $("rtStrip").children) b.onclick = () => rtGo(+b.dataset.k);
   const cur = $("rtStrip").children[rt.at];
   if (cur) cur.scrollIntoView({ block: "nearest", inline: "center" });
   $("rtName").textContent = `${P[rt.list[rt.at]].name} · ${rt.at + 1}/${rt.list.length}`;
@@ -373,12 +395,20 @@ async function rtRun() {
   clearTimeout(rt.waitTimer);
   rt.waitTimer = setTimeout(() => { $("rtWait").hidden = false; }, draft ? 400 : 0);
   const idx = rt.list[rt.at];
+  const key = JSON.stringify(rt.s);
   try {
     const r = await invoke("retouch_preview", { id: st.sid, idx, settings: rt.s, draft });
+    if (r.path && rt.list[rt.at] === idx) {
+      const after = fileSrc(r.path);
+      // Swapped in once decoded: no blank flash, and a new photo's shape and picture change together.
+      await rtDecoded(after);
+    }
     if (r.path && rt.list[rt.at] === idx) {
       rt.before = fileSrc(r.before);
       rt.after = fileSrc(r.path);
       rt.shownDraft = draft;
+      rt.shownKey = key;
+      if (r.full && r.full[0] > 0 && r.full[1] > 0) rt.full = r.full;
       rtShow();
       $("rtFaces").textContent = (r.faces ? `${r.faces} khuôn mặt` : "Không thấy khuôn mặt: chỉ chỉnh màu và nền") + (r.body ? " · thấy dáng người" : "");
     }
@@ -389,23 +419,243 @@ async function rtRun() {
   clearTimeout(rt.waitTimer);
   $("rtWait").hidden = true;
   if (rt.again) { rt.again = false; rtRun(); }
+  else rtTileSoon(120);
+}
+
+/** Wait until the picture at `src` is loaded and decoded (never fails: shown when it loads). */
+async function rtDecoded(src) {
+  try {
+    const im = new Image();
+    im.src = src;
+    await im.decode();
+  } catch (_) { /* the <img> loads it itself */ }
+}
+
+function rtSplitOn() {
+  return $("rtSplit").getAttribute("aria-pressed") === "true";
 }
 
 function rtShow() {
-  const split = $("rtSplit").getAttribute("aria-pressed") === "true";
-  const a = $("rtA");
-  // A quick preview is smaller: it takes the sharp one's place at the same size on screen.
-  if (!rt.shownDraft || rt.hold || split !== rt.splitShown) a.style.width = a.style.height = "";
-  else if (!a.style.width) {
-    const b = a.getBoundingClientRect();
-    if (b.width > 0) { a.style.width = `${b.width}px`; a.style.height = `${b.height}px`; }
-  }
-  rt.splitShown = split;
-  a.src = rt.hold ? rt.before : rt.after;
-  $("rtB").src = rt.before;
-  $("rtB").hidden = !split;
+  const split = rtSplitOn();
+  // Both pictures fill a stage the photo's shape, so a quick (smaller) preview shows at the
+  // same size as the sharp one.
+  const src = rt.hold ? rt.before : rt.after;
+  if (src && $("rtA").getAttribute("src") !== src) $("rtA").src = src;
+  if (rt.before && $("rtB").getAttribute("src") !== rt.before) $("rtB").src = rt.before;
+  $("rtPaneB").hidden = !split;
   $("rtView").classList.toggle("split", split);
   $("rtView").classList.toggle("transparent", rt.s.background === "transparent");
+  rtLayout();
+}
+
+/* ---------------------------------------------------------------- zoom */
+
+function rtZoomReset() {
+  rz.z = 1; rz.u = rz.v = 0.5; rz.bw = 0;
+  rz.drag = null;
+  $("rtView").classList.remove("dragging");
+}
+
+/** Show photo `k` of the strip, at fit. */
+function rtGo(k) {
+  if (k < 0 || k >= rt.list.length) return;
+  rt.at = k;
+  rtZoomReset();
+  renderRtStrip();
+  rtLayout();
+  rtRender(true);
+}
+
+/** The photo's shape (width / height). */
+function rtAspect() {
+  if (rt.full[0] > 0 && rt.full[1] > 0) return rt.full[0] / rt.full[1];
+  const a = $("rtA");
+  return a.naturalWidth && a.naturalHeight ? a.naturalWidth / a.naturalHeight : 0;
+}
+
+/** The zoom at which one pixel of the photo is one pixel of the screen. */
+function rtScale100() {
+  if (!rz.bw || !rt.full[0]) return 1;
+  return Math.max(1, rt.full[0] / rz.bw / (window.devicePixelRatio || 1));
+}
+
+function rtMaxZoom() {
+  return Math.max(8, rtScale100() * 4);
+}
+
+/** Keep the photo over the whole pane when zoomed in (centred along a side where it is smaller). */
+function rtClamp() {
+  rz.z = Math.min(Math.max(rz.z, 1), rtMaxZoom());
+  const keep = (c, size, box) => {
+    const w = rz.z * size;
+    if (w <= box + 0.5) return 0.5;
+    const m = box / (2 * w);
+    return Math.min(Math.max(c, m), 1 - m);
+  };
+  rz.u = keep(rz.u, rz.bw, rz.pw);
+  rz.v = keep(rz.v, rz.bh, rz.ph);
+}
+
+/** Place both stages for the current zoom, and the sharp cuts on them. */
+function rtLayout() {
+  const pane = $("rtPaneA");
+  const pw = pane.clientWidth, ph = pane.clientHeight, ar = rtAspect();
+  if (!pw || !ph || !ar) return;
+  const was = rz.bw;
+  rz.pw = pw; rz.ph = ph;
+  rz.bw = Math.min(pw, ph * ar);
+  rz.bh = rz.bw / ar;
+  // Zoomed in, the pane changing size («So sánh», the window) keeps the magnification (100%
+  // stays 100%), not the share of the pane.
+  if (was > 0 && rz.z > 1.001 && Math.abs(was - rz.bw) > 0.5) rz.z = Math.max(1, (rz.z * was) / rz.bw);
+  rtClamp();
+  const tx = pw / 2 - rz.z * rz.u * rz.bw, ty = ph / 2 - rz.z * rz.v * rz.bh;
+  for (const id of ["rtStageA", "rtStageB"]) {
+    const s = $(id).style;
+    s.width = `${rz.bw}px`;
+    s.height = `${rz.bh}px`;
+    s.transform = `translate(${tx}px, ${ty}px) scale(${rz.z})`;
+  }
+  const zoomed = rz.z > 1.001;
+  $("rtView").classList.toggle("zoomed", zoomed);
+  $("rtView").style.setProperty("--rtz", String(rz.z));
+  $("rtZPct").textContent = zoomed ? `${Math.round((rz.z / rtScale100()) * 100)}%` : "Vừa khung";
+  rtTiles();
+}
+
+/** The part of the photo on screen, [x, y, w, h] in fractions. */
+function rtVisible() {
+  const w = rz.pw / (rz.z * rz.bw), h = rz.ph / (rz.z * rz.bh);
+  const x0 = Math.max(0, rz.u - w / 2), y0 = Math.max(0, rz.v - h / 2);
+  const x1 = Math.min(1, rz.u + w / 2), y1 = Math.min(1, rz.v + h / 2);
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+/** Zoom to `z`, keeping the photo point under `at` (pane pixels; the centre when null) still. */
+function rtZoomTo(z, at) {
+  if (!rz.bw) return;
+  const mx = at ? at[0] : rz.pw / 2, my = at ? at[1] : rz.ph / 2;
+  const tx = rz.pw / 2 - rz.z * rz.u * rz.bw, ty = rz.ph / 2 - rz.z * rz.v * rz.bh;
+  const px = (mx - tx) / (rz.z * rz.bw), py = (my - ty) / (rz.z * rz.bh);
+  rz.z = Math.min(Math.max(z, 1), rtMaxZoom());
+  rz.u = px + (rz.pw / 2 - mx) / (rz.z * rz.bw);
+  rz.v = py + (rz.ph / 2 - my) / (rz.z * rz.bh);
+  rtLayout();
+  rtTileSoon();
+}
+
+/** 100% at `at`, or back to the whole photo when already there. */
+function rtZoom100(at) {
+  const s = rtScale100();
+  if (rz.z > 1.001 && Math.abs(rz.z - s) / s < 0.05) rtZoomTo(1, null);
+  else rtZoomTo(s, at);
+}
+
+/** Move the photo by (dx, dy) screen pixels. */
+function rtPan(dx, dy) {
+  if (rz.z <= 1.001 || !rz.bw) return;
+  rz.u -= dx / (rz.z * rz.bw);
+  rz.v -= dy / (rz.z * rz.bh);
+  rtLayout();
+  rtTileSoon();
+}
+
+/** A pointer event's place in the pane it is over (the original is the left pane in «So sánh»). */
+function rtAt(e) {
+  let r = $("rtPaneA").getBoundingClientRect();
+  if (!$("rtPaneB").hidden) {
+    const b = $("rtPaneB").getBoundingClientRect();
+    if (e.clientX < b.right + 3) r = b;
+  }
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+
+/** The sharp cut the view needs: what is on screen plus a margin (a small pan needs nothing
+ *  new), at the screen's pixels. */
+function rtTileWanted() {
+  if (!rt.open || rz.z <= 1.001 || !rz.bw || !rt.full[0]) return null;
+  const vis = rtVisible();
+  const mx = vis[2] * 0.25, my = vis[3] * 0.25;
+  const x0 = Math.max(0, vis[0] - mx), y0 = Math.max(0, vis[1] - my);
+  const x1 = Math.min(1, vis[0] + vis[2] + mx), y1 = Math.min(1, vis[1] + vis[3] + my);
+  const crop = [x0, y0, x1 - x0, y1 - y0];
+  const long = Math.ceil(Math.max(crop[2] * rz.bw, crop[3] * rz.bh) * rz.z * (window.devicePixelRatio || 1));
+  return { crop, long };
+}
+
+/** `t` covers what is on screen. */
+function rtCovers(t) {
+  if (!t) return false;
+  const v = rtVisible(), c = t.crop, e = 1e-4;
+  return v[0] >= c[0] - e && v[1] >= c[1] - e && v[0] + v[2] <= c[0] + c[2] + e && v[1] + v[3] <= c[1] + c[3] + e;
+}
+
+/** `t` is of this photo (and these settings when `key` is given), covers the screen and is
+ *  sharp enough for this zoom. */
+function rtTileFits(t, idx, key) {
+  if (!t || t.idx !== idx || (key != null && t.key !== key) || !rtCovers(t)) return false;
+  const need = Math.max(t.crop[2] * rz.bw, t.crop[3] * rz.bh) * rz.z * (window.devicePixelRatio || 1);
+  return t.sharpest || t.long >= need * 0.9;
+}
+
+/** Lay the sharp cuts that belong to what is on screen over the previews. */
+function rtTiles() {
+  const idx = rt.list[rt.at];
+  const zoomed = rz.z > 1.001;
+  const sua = rz.tile.sua, goc = rz.tile.goc;
+  const suaOk = zoomed && sua && sua.idx === idx && sua.key === rt.shownKey ? sua : null;
+  const gocOk = zoomed && goc && goc.idx === idx ? goc : null;
+  const put = (img, t) => {
+    img.hidden = !t;
+    if (!t) return;
+    if (img.getAttribute("src") !== t.src) img.src = t.src;
+    const s = img.style;
+    s.left = `${t.crop[0] * 100}%`;
+    s.top = `${t.crop[1] * 100}%`;
+    s.width = `${t.crop[2] * 100}%`;
+    s.height = `${t.crop[3] * 100}%`;
+  };
+  // Held down, the original takes the edit's place.
+  const a = rt.hold ? gocOk : suaOk;
+  put($("rtZA"), a);
+  put($("rtZB"), gocOk);
+  // A see-through cut must not show the blurry preview through it.
+  $("rtA").classList.toggle("under", !!(a && a.alpha && rtCovers(a)));
+}
+
+function rtTileSoon(ms = 200) {
+  clearTimeout(rz.timer);
+  rz.timer = setTimeout(rtTileFetch, ms);
+}
+
+/** Ask for the sharp cuts the view lacks: the edit's (only for a sharp preview, so both agree),
+ *  and the original's when it is on screen. */
+function rtTileFetch() {
+  const w = rtTileWanted();
+  if (!w) return;
+  const idx = rt.list[rt.at];
+  if (!rt.shownDraft && !rt.busy && rt.shownKey && !rtTileFits(rz.tile.sua, idx, rt.shownKey)) rtTileGet("sua", idx, rt.shownKey, w);
+  if ((rtSplitOn() || rt.hold) && !rtTileFits(rz.tile.goc, idx, null)) rtTileGet("goc", idx, null, w);
+}
+
+async function rtTileGet(side, idx, key, w) {
+  if (rz.busy[side]) { rz.again[side] = true; return; }
+  rz.busy[side] = true;
+  try {
+    const settings = key ? JSON.parse(key) : rt.s;
+    const r = await invoke("retouch_detail", { id: st.sid, idx, settings, crop: w.crop, longSide: w.long, before: side === "goc" });
+    if (r.path && rt.open && rt.list[rt.at] === idx) {
+      const src = fileSrc(r.path);
+      await rtDecoded(src);
+      rz.tile[side] = { idx, key, crop: r.crop, long: w.long, sharpest: r.sharpest, src, alpha: /\.png$/i.test(r.path) };
+      rtTiles();
+    }
+  } catch (e) {
+    // The preview is still there; the sharp cut is extra.
+    console.warn("retouch_detail", e);
+  }
+  rz.busy[side] = false;
+  if (rz.again[side]) { rz.again[side] = false; rtTileFetch(); }
 }
 
 async function rtApply(which) {
@@ -418,18 +668,70 @@ async function rtApply(which) {
   const m = meta();
   const ok = await ask(`Chỉnh ${idxs.length} ảnh với cài đặt đang dùng và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${rt.s.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Áp dụng chỉnh ảnh", ok: "Chỉnh và lưu" });
   if (!ok) return;
+  void P;
+  await rtSaveMany(idxs, rt.s);
+}
+
+/** Retouch photos `idxs` with `settings` into «… anh chinh». */
+async function rtSaveMany(idxs, settings) {
   busy(true, `Đang chỉnh ${idxs.length} ảnh…`);
   try {
-    const r = await invoke("retouch_save", { id: st.sid, idxs, settings: rt.s, quality: 95 });
+    const r = await invoke("retouch_save", { id: st.sid, idxs, settings, quality: 95 });
     busy(false);
     toast(`Đã lưu ${r.saved} ảnh đã chỉnh${r.errors.length ? `, <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""} · <a id="openRt">Mở thư mục</a>`, 15000);
     const a = document.getElementById("openRt");
     if (a) a.onclick = () => T.opener.openPath(r.out_dir);
-    void P;
   } catch (e) {
     busy(false);
     toast("Lỗi: " + esc(e), 10000);
   }
+}
+
+/* ---------------------------------------------------------------- copy and paste settings */
+
+const RT_CLIP = "retouchClip";
+
+/** The settings copied last (kept across restarts). */
+function rtClip() {
+  if (!rt.clip) {
+    try {
+      const j = localStorage.getItem(RT_CLIP);
+      if (j) rt.clip = JSON.parse(j);
+    } catch (_) { /* storage off */ }
+  }
+  return rt.clip && rt.clip.settings ? rt.clip : null;
+}
+
+function rtCopy() {
+  rt.clip = { settings: Object.assign({}, rt.s), look: rt.look, audience: rt.audience };
+  try { localStorage.setItem(RT_CLIP, JSON.stringify(rt.clip)); } catch (_) { /* storage off */ }
+  $("btnPasteRt").hidden = false;
+  toast("Đã sao chép cài đặt chỉnh ảnh. Ở lưới ảnh, tích các ảnh khác rồi bấm <b>Ctrl+V</b> (hoặc nút «Dán chỉnh ảnh») để chỉnh và lưu các ảnh đó. Ở đây, Ctrl+V dùng lại cài đặt này.", 9000);
+}
+
+/** Ctrl+V in «Chỉnh ảnh»: the copied settings on the sliders. */
+function rtPasteHere() {
+  const c = rtClip();
+  if (!c) { toast("Chưa sao chép cài đặt nào: bấm Ctrl+C (hoặc «Sao chép») ở ảnh đã chỉnh ưng ý trước."); return; }
+  rt.s = Object.assign(rtDefaults(), c.settings);
+  rt.look = c.look || "Gốc";
+  if (c.audience && RT_AUDIENCE[c.audience]) rt.audience = c.audience;
+  renderRtPanel();
+  rtRender(true);
+  toast("Đã dán cài đặt chỉnh ảnh đã sao chép.");
+}
+
+/** Ctrl+V in the grid: the ticked photos retouched with the copied settings and saved. */
+async function rtPasteSel() {
+  const c = rtClip();
+  if (!c) { toast("Chưa sao chép cài đặt chỉnh ảnh nào: mở «Chỉnh ảnh», chỉnh một ảnh ưng ý rồi bấm Ctrl+C."); return; }
+  const idxs = st.view.filter((i) => st.sel.has(i));
+  if (!idxs.length) { toast("Tích các ảnh cần chỉnh trước (Ctrl+bấm từng ảnh, Shift+bấm cả dải), rồi bấm Ctrl+V."); return; }
+  const m = meta();
+  const look = c.look && c.look !== "Gốc" ? ` (màu «${c.look}»)` : "";
+  const ok = await ask(`Chỉnh ${idxs.length} ảnh đang tích bằng cài đặt đã sao chép${look} và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${c.settings.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Dán chỉnh ảnh", ok: "Chỉnh và lưu" });
+  if (!ok) return;
+  await rtSaveMany(idxs, c.settings);
 }
 
 async function rtSavePreset() {
@@ -466,20 +768,85 @@ function wireRetouch() {
   $("rtApplyBtn").onclick = (e) => { e.stopPropagation(); $("rtApplyMenu").hidden = !$("rtApplyMenu").hidden; };
   for (const b of $("rtApplyMenu").querySelectorAll("button")) b.onclick = () => { $("rtApplyMenu").hidden = true; rtApply(b.dataset.w); };
   document.addEventListener("click", () => { $("rtApplyMenu").hidden = true; });
-  $("rtSplit").onclick = () => { const on = $("rtSplit").getAttribute("aria-pressed") !== "true"; $("rtSplit").setAttribute("aria-pressed", String(on)); rtShow(); };
-  const hold = (on) => { rt.hold = on; rtShow(); };
+  $("rtSplit").onclick = () => { $("rtSplit").setAttribute("aria-pressed", String(!rtSplitOn())); rtShow(); rtTileSoon(0); };
+  const hold = (on) => { if (rt.hold === on) return; rt.hold = on; rtShow(); if (on) rtTileSoon(0); };
   $("rtHold").onpointerdown = () => hold(true);
   $("rtHold").onpointerup = $("rtHold").onpointerleave = () => hold(false);
+  $("rtCopy").onclick = rtCopy;
+  $("btnPasteRt").onclick = rtPasteSel;
+  $("btnPasteRt").hidden = !rtClip();
+  wireRtZoom();
   document.addEventListener("keydown", (e) => {
     if (!rt.open || document.querySelector(".modal.ask") || !$("busy").hidden) return;
     // The grid's shortcuts (P, X, arrows…) are not for this screen.
     e.stopPropagation();
-    if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-    if (e.key === "Escape") closeRetouch();
-    else if (e.key === "ArrowRight" && rt.at < rt.list.length - 1) { rt.at++; renderRtStrip(); rtRender(true); e.preventDefault(); }
-    else if (e.key === "ArrowLeft" && rt.at > 0) { rt.at--; renderRtStrip(); rtRender(true); e.preventDefault(); }
-    else if (e.key === "\\" && !e.repeat) hold(true);
+    const t = e.target;
+    // Typing stays typing; on a slider the arrows move the slider.
+    if (t && t.matches && t.matches("textarea, select, input:not([type=range]):not([type=checkbox]):not([type=radio])")) return;
+    const onSlider = !!(t && t.matches && t.matches("input[type=range]"));
+    const k = e.key;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      const c = e.code === "KeyC" ? "c" : e.code === "KeyV" ? "v" : k.toLowerCase();
+      if (c === "c" && !String(window.getSelection() || "")) { rtCopy(); e.preventDefault(); }
+      else if (c === "v") { rtPasteHere(); e.preventDefault(); }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (k === "Escape") closeRetouch();
+    else if (!onSlider && k === "ArrowRight") { rtGo(rt.at + 1); e.preventDefault(); }
+    else if (!onSlider && k === "ArrowLeft") { rtGo(rt.at - 1); e.preventDefault(); }
+    else if (k === "\\" && !e.repeat) hold(true);
+    else if (k === "+" || k === "=") { rtZoomTo(rz.z * 1.5, null); e.preventDefault(); }
+    else if (k === "-" || k === "_") { rtZoomTo(rz.z / 1.5, null); e.preventDefault(); }
+    else if (k === "0") { rtZoomTo(1, null); e.preventDefault(); }
+    else if (k === "1" || k === "z") { rtZoom100(null); e.preventDefault(); }
   }, true);
   document.addEventListener("keyup", (e) => { if (rt.open && e.key === "\\") hold(false); });
+}
+
+/** Wheel to zoom where the pointer is, drag to move, double-click for 100% or the whole photo. */
+function wireRtZoom() {
+  const view = $("rtView");
+  view.addEventListener("wheel", (e) => {
+    if (e.target.closest(".zoombar")) return;
+    e.preventDefault();
+    if (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 0.5 && rz.z > 1.001) {
+      // Two-finger sideways or diagonal swipe on a trackpad: move.
+      rtPan(-e.deltaX, -e.deltaY);
+      return;
+    }
+    rtZoomTo(rz.z * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), rtAt(e));
+  }, { passive: false });
+  view.addEventListener("pointerdown", (e) => {
+    if (rz.z <= 1.001 || e.button !== 0 || e.target.closest(".zoombar")) return;
+    rz.drag = { x: e.clientX, y: e.clientY };
+    view.setPointerCapture(e.pointerId);
+    view.classList.add("dragging");
+  });
+  view.addEventListener("pointermove", (e) => {
+    if (!rz.drag) return;
+    const dx = e.clientX - rz.drag.x, dy = e.clientY - rz.drag.y;
+    rz.drag.x = e.clientX;
+    rz.drag.y = e.clientY;
+    rtPan(dx, dy);
+  });
+  const end = () => {
+    if (!rz.drag) return;
+    rz.drag = null;
+    view.classList.remove("dragging");
+    rtTileSoon(0);
+  };
+  view.addEventListener("pointerup", end);
+  view.addEventListener("pointercancel", end);
+  view.addEventListener("dblclick", (e) => { if (!e.target.closest(".zoombar")) rtZoom100(rtAt(e)); });
+  $("rtZIn").onclick = () => rtZoomTo(rz.z * 1.5, null);
+  $("rtZOut").onclick = () => rtZoomTo(rz.z / 1.5, null);
+  $("rtZFit").onclick = () => rtZoomTo(1, null);
+  $("rtZ100").onclick = () => rtZoom100(null);
+  // A new photo's shape before its size is known, and the window or «So sánh» resizing the pane.
+  $("rtA").addEventListener("load", () => { if (rt.open && !rt.full[0]) rtLayout(); });
+  const relayout = () => { if (rt.open) { rtLayout(); rtTileSoon(); } };
+  if (window.ResizeObserver) new ResizeObserver(relayout).observe($("rtPaneA"));
+  else window.addEventListener("resize", relayout);
 }
 wireRetouch();

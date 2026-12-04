@@ -2837,14 +2837,30 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
 /// The rest of an edit, after the AI parts: `staged` is what `ai_skin_pass` gave (or `img`
 /// itself without the AI), `img` the untouched picture.
 pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
+    render_staged_or_stop(img, staged, faces, extras, bodies, person, s, &|| false).expect("never stopped")
+}
+
+/// [`render_staged`] that gives up between its steps (None) once `stop` says so: a big render
+/// nobody waits for any more frees the processor for the next one.
+#[allow(clippy::too_many_arguments)]
+pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, stop: &dyn Fn() -> bool) -> Option<Rendered> {
     let person = person_at(img, person);
     let mut out = staged;
+    if stop() {
+        return None;
+    }
     // Noise first, before any curve or skin step makes it stronger or smears it.
     crate::denoise::denoise(&mut out, s.denoise, s.denoise_color);
     // Clothes next, on the colours as shot (the faces find them).
     if s.fabric > 0.0 {
+        if stop() {
+            return None;
+        }
         let parts: Vec<(&RawFace, &Parse)> = faces.iter().zip(extras).filter_map(|(f, x)| Some((f, x.clothes.as_deref()?))).collect();
         crate::fabric::iron(&mut out, &parts, person, s.fabric / 100.0);
+    }
+    if stop() {
+        return None;
     }
     let geos = face_geos(faces, extras);
     // A learned look stands for the other app's whole colour work: it goes first. Skin takes
@@ -2868,6 +2884,9 @@ pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras
     colour_pass(&mut out, s);
     if s.needs_faces() {
         for g in geos.iter() {
+            if stop() {
+                return None;
+            }
             // What the AI left (spots right by the eyes, lips, nose) the skin step still softens.
             if s.skin_work() {
                 retouch_skin(&mut out, g, s, person);
@@ -2894,6 +2913,9 @@ pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras
             }
         }
     }
+    if stop() {
+        return None;
+    }
     // Body last: it moves pixels, the person mask no longer fits after it, so the background
     // goes first when both are asked.
     let alpha = match person {
@@ -2902,10 +2924,13 @@ pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras
     };
     if s.needs_body() {
         if let Some(sk) = bodies.iter().max_by(|a, b| a.conf.partial_cmp(&b.conf).unwrap_or(std::cmp::Ordering::Equal)) {
+            if stop() {
+                return None;
+            }
             reshape_body(&mut out, sk, s);
         }
     }
-    Rendered { rgb: out, alpha }
+    Some(Rendered { rgb: out, alpha })
 }
 
 // ------------------------------------------------------------------ person segmentation

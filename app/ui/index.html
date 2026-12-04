@@ -196,6 +196,7 @@
         <button class="btn sm" data-bulk="rejected" title="Phím X">Loại <kbd>X</kbd></button>
         <button class="btn sm" data-bulk="ai" title="Trả về quyết định của AI (phím U)">Theo AI <kbd>U</kbd></button>
         <button class="btn sm" data-bulk="clear" title="Phím Esc">Bỏ tích</button>
+        <button class="btn sm" id="btnPasteRt" hidden title="Chỉnh các ảnh đang tích bằng cài đặt chỉnh ảnh đã sao chép rồi lưu (Ctrl+V)">Dán chỉnh ảnh <kbd>Ctrl+V</kbd></button>
         <span class="note">Ctrl+bấm để tích từng ảnh, Shift+bấm để tích cả dải. Ô tròn ở góc ảnh là chọn để xuất</span>
       </div>
       <div class="grid" id="grid"></div>
@@ -303,8 +304,16 @@
       <button class="btn sm" id="rtClose" aria-label="Đóng">✕</button>
     </div>
     <div class="rtview" id="rtView">
-      <img id="rtB" alt="Ảnh gốc" hidden><img id="rtA" alt="Ảnh đã chỉnh">
+      <div class="rtpane" id="rtPaneB" hidden><div class="rtstage" id="rtStageB"><img id="rtB" alt="Ảnh gốc" draggable="false"><img class="rtz" id="rtZB" alt="" draggable="false" hidden></div></div>
+      <div class="rtpane" id="rtPaneA"><div class="rtstage" id="rtStageA"><img id="rtA" alt="Ảnh đã chỉnh" draggable="false"><img class="rtz" id="rtZA" alt="" draggable="false" hidden></div></div>
       <div class="rtwait" id="rtWait" hidden>Đang xử lý…</div>
+      <div class="zoombar rtzbar" role="toolbar" aria-label="Phóng to thu nhỏ" title="Lăn chuột để phóng to, kéo để xem chỗ khác, nhấp đúp để xem 100%">
+        <button class="btn sm" id="rtZOut" title="Thu nhỏ (phím −)">−</button>
+        <span id="rtZPct">Vừa khung</span>
+        <button class="btn sm" id="rtZIn" title="Phóng to (phím +)">+</button>
+        <button class="btn sm" id="rtZFit" title="Vừa khung (phím 0)">Vừa khung</button>
+        <button class="btn sm" id="rtZ100" title="Xem 100% điểm ảnh để soi da, nhiễu, tóc (phím 1 hoặc nhấp đúp)">100%</button>
+      </div>
     </div>
     <div class="rtstrip" id="rtStrip"></div>
   </div>
@@ -314,6 +323,7 @@
     <div class="rtfoot">
       <button class="btn sm" id="rtResetAll" title="Bỏ hết chỉnh sửa">↺</button>
       <button class="btn sm" id="rtQuick" title="Làm đẹp tự nhiên theo mặc định">Chỉnh nhanh</button>
+      <button class="btn sm" id="rtCopy" title="Sao chép cài đặt đang dùng (Ctrl+C), rồi tích ảnh khác ở lưới và bấm Ctrl+V để chỉnh và lưu các ảnh đó">Sao chép</button>
       <button class="btn sm" id="rtSave">Lưu cài đặt mới</button>
       <span class="rtapply">
         <button class="btn sm primary" id="rtApplyBtn">Áp dụng vào ▾</button>

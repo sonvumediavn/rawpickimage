@@ -2409,6 +2409,8 @@ struct Args {
     settings: Option<rawpick_core::retouch::Settings>,
     presets: Option<serde_json::Value>,
     draft: bool,
+    /// «Chỉnh ảnh» zoomed in: the untouched photo instead of the edit.
+    before: bool,
 }
 
 fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
@@ -2466,6 +2468,7 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "big_preview" => json(op_big_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.full)?),
         "retouch_info" => json(retouch_ui::op_info(app)),
         "retouch_preview" => json(retouch_ui::op_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), a.draft)?),
+        "retouch_detail" => json(retouch_ui::op_detail(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), need(a.crop, "crop")?, a.long_side.unwrap_or(2000), a.before)?),
         "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
         "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95))?),
         "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
