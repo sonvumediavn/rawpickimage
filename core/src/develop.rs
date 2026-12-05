@@ -1036,6 +1036,34 @@ fn grey_of_l(l: f32) -> f32 {
 /// Work out the develop sliders that make `img` look like the sample `want`. Skin is left out
 /// of the measurements when `skin` tells where it is (the caller moves skin on its own).
 pub fn fit(img: &RgbImage, want: &Style, skin: Option<&dyn Fn(u32, u32) -> f32>) -> Develop {
+    // Remembered: dragging any other slider renders the same photo with the same sample again.
+    static MEMO: std::sync::Mutex<Vec<(u64, Develop)>> = std::sync::Mutex::new(Vec::new());
+    let key = {
+        let mut h = crc32fast::Hasher::new();
+        h.update(&img.width().to_le_bytes());
+        h.update(&img.height().to_le_bytes());
+        let raw = img.as_raw();
+        let step = (raw.len() / 4096).max(1);
+        for i in (0..raw.len()).step_by(step) {
+            h.update(&[raw[i]]);
+        }
+        h.update(serde_json::to_string(want).unwrap_or_default().as_bytes());
+        h.update(&[skin.is_some() as u8]);
+        h.finalize() as u64
+    };
+    if let Some(d) = MEMO.lock().unwrap().iter().find(|m| m.0 == key).map(|m| m.1.clone()) {
+        return d;
+    }
+    let d = fit_now(img, want, skin);
+    let mut m = MEMO.lock().unwrap();
+    m.push((key, d.clone()));
+    if m.len() > 8 {
+        m.remove(0);
+    }
+    d
+}
+
+fn fit_now(img: &RgbImage, want: &Style, skin: Option<&dyn Fn(u32, u32) -> f32>) -> Develop {
     let sm = small(img);
     let k = img.width() as f32 / sm.width().max(1) as f32;
     let skin_small: Option<Vec<f32>> = skin.map(|f| sm.enumerate_pixels().map(|(x, y, _)| f(((x as f32 + 0.5) * k) as u32, ((y as f32 + 0.5) * k) as u32)).collect());
@@ -1217,6 +1245,120 @@ pub fn skin_mean<F: Fn(u32, u32) -> f32>(img: &RgbImage, weight: F) -> Option<[f
         }
     }
     (n > 30.0).then(|| [s[0] / n, s[1] / n, s[2] / n])
+}
+
+/// How close a matched photo came to the sample, and what to nudge next.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Closeness {
+    /// Mean colour difference, in 0–255 steps (like "lệch 4,94/255").
+    pub off: f32,
+    /// Under this the match counts as done.
+    pub matched: bool,
+    pub hints: Vec<Hint>,
+}
+
+/// One suggested tweak: what is still off, and the slider change that fixes it (added to the
+/// Camera Raw sliders when the user taps it). `beauty`: a «Làm đẹp» slider instead.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Hint {
+    pub text: String,
+    pub dev: std::collections::BTreeMap<String, f32>,
+    pub beauty: std::collections::BTreeMap<String, f32>,
+}
+
+/// An RGB grey of lightness `l` with OKLab tint (a, b), 0–255.
+fn rgb_of_lab(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let c = oklab_to_lin_fit([l, a, b]);
+    [enc(c[0].max(0.0)) * 255.0, enc(c[1].max(0.0)) * 255.0, enc(c[2].max(0.0)) * 255.0]
+}
+
+fn rgb_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0
+}
+
+/// Compare the finished photo (measured as `now`) with the sample `want`.
+pub fn closeness(now: &Style, want: &Style) -> Closeness {
+    let mut parts: Vec<(f32, f32)> = vec![];
+    if now.l.len() == PCT.len() && want.l.len() == PCT.len() {
+        // Tone: the grey levels at the main percentiles.
+        for &i in &[1usize, 3, 5, 7, 9] {
+            parts.push(((grey_of_l(now.l[i]) - grey_of_l(want.l[i])).abs() * 255.0, 1.0));
+        }
+    }
+    // Colour cast of the neutrals, per zone.
+    for z in 0..3 {
+        if now.cast[z][2] > 0.01 && want.cast[z][2] > 0.01 {
+            let l = [0.35, 0.6, 0.85][z];
+            parts.push((rgb_dist(rgb_of_lab(l, now.cast[z][0], now.cast[z][1]), rgb_of_lab(l, want.cast[z][0], want.cast[z][1])), 1.0));
+        }
+    }
+    // Colours both photos have: same hue mass, how colourful and bright.
+    for b in 0..8 {
+        let (n, w) = (now.bands[b], want.bands[b]);
+        if n[0] > 0.02 && w[0] > 0.02 {
+            let pn = rgb_of_lab(n[2], n[1] * n[3], n[1] * n[4]);
+            let pw = rgb_of_lab(w[2], w[1] * w[3], w[1] * w[4]);
+            parts.push((rgb_dist(pn, pw), n[0].min(w[0]).sqrt() * 3.0));
+        }
+    }
+    if let (Some(a), Some(b)) = (now.skin, want.skin) {
+        parts.push((rgb_dist(rgb_of_lab(a[0], a[1], a[2]), rgb_of_lab(b[0], b[1], b[2])), 2.0));
+    }
+    let wsum: f32 = parts.iter().map(|p| p.1).sum();
+    let off = if wsum > 0.0 { parts.iter().map(|p| p.0 * p.1).sum::<f32>() / wsum } else { 0.0 };
+    let mut hints = vec![];
+    let mut hint = |text: String, dev: &[(&str, f32)], beauty: &[(&str, f32)]| {
+        hints.push(Hint { text, dev: dev.iter().map(|(k, v)| (k.to_string(), *v)).collect(), beauty: beauty.iter().map(|(k, v)| (k.to_string(), *v)).collect() });
+    };
+    if now.l.len() == PCT.len() && want.l.len() == PCT.len() {
+        let (gn, gw) = (grey_of_l(now.l[5]), grey_of_l(want.l[5]));
+        let d = (gw - gn) * 255.0;
+        if d.abs() > 6.0 {
+            let ev = ((srgb_to_lin(gw.max(0.01)) / srgb_to_lin(gn.max(0.01))).log2() * 0.8).clamp(-1.5, 1.5);
+            let ev = (ev * 20.0).round() / 20.0;
+            hint(format!("Ảnh còn {} hơn mẫu ({:+.0}/255 ở vùng giữa): {} phơi sáng {:+.2} EV", if d > 0.0 { "tối" } else { "sáng" }, d, if d > 0.0 { "tăng" } else { "giảm" }, ev), &[("exposure", ev)], &[]);
+        }
+        let sn = grey_of_l(now.l[8]) - grey_of_l(now.l[2]);
+        let sw = grey_of_l(want.l[8]) - grey_of_l(want.l[2]);
+        if (sw - sn).abs() * 255.0 > 12.0 {
+            let c = ((sw - sn) * 255.0 * 0.9).round().clamp(-40.0, 40.0);
+            hint(format!("Độ tương phản {} mẫu: {} tương phản {:+.0}", if sw > sn { "còn thấp hơn" } else { "còn cao hơn" }, if c > 0.0 { "tăng" } else { "giảm" }, c), &[("contrast", c)], &[]);
+        }
+        let (bn, bw) = (grey_of_l(now.l[0]), grey_of_l(want.l[0]));
+        if (bw - bn) * 255.0 > 10.0 {
+            let v = ((bw - bn) * 255.0 * 1.5).round().clamp(5.0, 50.0);
+            hint(format!("Màu đen của mẫu nhạt hơn (kiểu ảnh phim, mờ đen): nâng đen {:+.0}", v), &[("blacks", v)], &[]);
+        }
+    }
+    if now.cast[1][2] > 0.01 && want.cast[1][2] > 0.01 {
+        let (da, db) = (want.cast[1][0] - now.cast[1][0], want.cast[1][1] - now.cast[1][1]);
+        if db.abs() > 0.006 {
+            let t = (db / 0.0012).round().clamp(-30.0, 30.0);
+            hint(format!("Màu trắng/xám còn {} hơn mẫu: nhiệt độ màu {:+.0}", if db > 0.0 { "lạnh (xanh)" } else { "ấm (vàng)" }, t), &[("temp", t)], &[]);
+        }
+        if da.abs() > 0.006 {
+            let t = (da / 0.0012).round().clamp(-30.0, 30.0);
+            hint(format!("Màu trắng/xám còn {} hơn mẫu: sắc thái {:+.0}", if da > 0.0 { "ngả xanh lá" } else { "ngả hồng" }, t), &[("tint", t)], &[]);
+        }
+    }
+    if now.chroma[0] > 0.0 && want.chroma[0] > 0.0 {
+        let r = want.chroma[0] / now.chroma[0];
+        if (r - 1.0).abs() > 0.12 {
+            let v = ((r - 1.0) * 100.0).round().clamp(-40.0, 40.0);
+            hint(format!("Màu {} mẫu: độ rực tự nhiên {:+.0}", if r > 1.0 { "còn nhạt hơn" } else { "còn rực hơn" }, v), &[("vibrance", v)], &[]);
+        }
+    }
+    if let (Some(a), Some(b)) = (now.skin, want.skin) {
+        if b[0] - a[0] > 0.03 {
+            let v = ((b[0] - a[0]) * 400.0).round().clamp(10.0, 40.0);
+            hint(format!("Da còn tối hơn da trong mẫu: «Làm trắng & sáng da» +{v:.0}"), &[], &[("skinLight", v)]);
+        }
+        let (ca, cb) = ((a[1] * a[1] + a[2] * a[2]).sqrt(), (b[1] * b[1] + b[2] * b[2]).sqrt());
+        if a[2] - b[2] > 0.012 || ca - cb > 0.015 {
+            hint("Da còn vàng / đậm màu hơn da trong mẫu: «Đều màu da» +25".into(), &[], &[("evenTone", 25.0)]);
+        }
+    }
+    Closeness { matched: off < 6.0, off: (off * 100.0).round() / 100.0, hints }
 }
 
 // ------------------------------------------------------------------ Lightroom preset

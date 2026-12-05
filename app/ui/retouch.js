@@ -255,6 +255,56 @@ async function rtLearnStyle() {
   }
 }
 
+/** The photo on screen becomes the reference: its colours are applied to the rest of the set. */
+async function rtStyleHere() {
+  const P = st.session.photos, idx = rt.list[rt.at];
+  const guess = "Tham chiếu " + String(P[idx].name).replace(/\.[^.]+$/, "");
+  const name = await ask("Đặt tên cho màu tham chiếu này:", { value: guess, title: "Dựng màu theo ảnh tham chiếu", ok: "Dùng làm tham chiếu" });
+  if (!name || !name.trim()) return;
+  busy(true, "Đang đo màu của ảnh tham chiếu…");
+  try {
+    const r = await invoke("retouch_learn_style_from", { id: st.sid, idx, name: name.trim() });
+    busy(false);
+    rt.info.looks = r.looks;
+    rt.info.styles = r.styles;
+    rtUseLook(r.name);
+    toast(`Đã lấy «${esc(P[idx].name)}» làm ảnh tham chiếu. Chuyển sang ảnh khác để xem màu được dựng theo nó, rồi bấm «Áp cho cả bộ ảnh».`, 12000);
+  } catch (e) { busy(false); toast("Không dùng được ảnh này: " + esc(e), 10000); }
+}
+
+/** How close the photo came to the reference, and the suggested tweaks. */
+function rtShowMatch() {
+  const box = document.getElementById("rtMatchInfo");
+  if (!box) return;
+  const c = rt.close;
+  if (!c) { box.innerHTML = `<p class="note">Đang đo độ lệch màu so với ảnh tham chiếu…</p>`; return; }
+  const off = String(c.off.toFixed(2)).replace(".", ",");
+  let h = `<p class="${c.matched ? "ok" : "warn"}">Lệch màu trung bình <b>${off}/255</b> · ${c.matched ? "đã khớp" : "còn lệch"}${c.hints.length ? (c.matched ? ", vẫn có gợi ý cho sát hơn:" : ". Gợi ý:") : "."}</p>`;
+  if (c.hints.length) {
+    h += `<ul>${c.hints.map((x, i) => `<li><span>${esc(x.text)}</span><button class="btn sm" data-hint="${i}">Áp dụng</button></li>`).join("")}</ul>`;
+    if (c.hints.length > 1) h += `<button class="btn sm" data-hint="all">Áp tất cả gợi ý</button>`;
+  }
+  box.innerHTML = h;
+  for (const b of box.querySelectorAll("[data-hint]")) b.onclick = () => {
+    const list = b.dataset.hint === "all" ? c.hints : [c.hints[+b.dataset.hint]];
+    for (const x of list) {
+      for (const [k, v] of Object.entries(x.dev || {})) {
+        const lim = k === "exposure" ? 4 : 100;
+        rt.s.dev[k] = Math.max(-lim, Math.min(lim, Math.round(((rt.s.dev[k] || 0) + v) * 100) / 100));
+      }
+      for (const [k, v] of Object.entries(x.beauty || {})) rt.s[k] = Math.min(100, (rt.s[k] || 0) + v);
+    }
+    renderRtPanel(); rtRender(true);
+    toast("Đã áp gợi ý. Các thanh Camera Raw / Làm đẹp đã đổi theo, độ lệch được đo lại.", 6000);
+  };
+}
+
+/** Read the next photos of the strip ahead, so going on is instant (RAW takes ~1 s to develop). */
+function rtPrefetch() {
+  const next = [rt.at + 1, rt.at + 2].filter((k) => k < rt.list.length).map((k) => rt.list[k]);
+  if (next.length) invoke("retouch_prefetch", { id: st.sid, idxs: next }).catch(() => {});
+}
+
 function rtIsStyle(name) {
   return !!(rt.info.styles || []).find((x) => x.name === name);
 }
@@ -373,7 +423,8 @@ function rtCustom(kind) {
     h += `<p class="note">Chọn 1 ảnh mẫu bất kỳ (ảnh của người khác, ảnh trên mạng, ảnh RAW…): app đo tông sáng tối, màu nền, màu da của ảnh đó rồi tính riêng cho từng ảnh của anh để ra màu giống mẫu. Da và nền được chỉnh riêng.</p>`;
     h += rtMyLooks();
     if (rt.s.look) h += slider("lookAmount", "Độ đậm");
-    h += `<div class="row2 rtlookbtns"><button class="btn sm rtlearnstyle">Chọn ảnh mẫu…</button>${rt.s.look && rtIsStyle(rt.s.look) ? `<button class="btn sm rttosliders" title="Đưa màu bắt chước vào các thanh bên dưới để chỉnh tiếp">Chuyển thành thanh trượt</button>` : ""}</div>`;
+    h += `<div class="row2 rtlookbtns"><button class="btn sm primary rtstylehere" title="Dùng chính ảnh đang xem (ảnh anh đã chỉnh ưng ý nhất) làm ảnh tham chiếu">Lấy ảnh đang xem làm tham chiếu</button><button class="btn sm rtlearnstyle">Chọn ảnh mẫu từ máy…</button></div>`;
+    if (rt.s.look && rtIsStyle(rt.s.look)) h += `<div id="rtMatchInfo" class="rtmatch"></div><div class="row2 rtlookbtns"><button class="btn sm rtapplyall" title="Mỗi ảnh được tính riêng cho giống ảnh tham chiếu">Áp cho cả bộ ảnh…</button><button class="btn sm rttosliders" title="Đưa màu bắt chước vào các thanh bên dưới để chỉnh tiếp">Chuyển thành thanh trượt</button></div>`;
   } else if (kind === "basic") {
     h += `<div class="row2 rtlookbtns"><button class="btn sm" id="rtAuto" title="Tự cân phơi sáng, tương phản, vùng sáng/tối, trắng/đen cho ảnh này">Tự động</button></div>`;
     h += DEV_BASIC.map(([k, l, a, b, st]) => devSlider("dev." + k, l, a, b, st, k === "temp" ? "trk-temp" : k === "tint" ? "trk-tint" : "")).join("");
@@ -500,7 +551,7 @@ function renderRtPanel() {
       const mine = rt.info.looks || [];
       h += rtMyLooks();
       if (s.look) h += slider("lookAmount", "Độ đậm của màu đã học");
-      if (s.look && rtIsStyle(s.look)) h += `<button class="btn sm rttosliders">Chuyển thành thanh trượt Camera Raw</button>`;
+      if (s.look && rtIsStyle(s.look)) h += `<div id="rtMatchInfo" class="rtmatch"></div><button class="btn sm rttosliders">Chuyển thành thanh trượt Camera Raw</button>`;
       h += `<div class="row2 rtlookbtns"><button class="btn sm rtlearnstyle" title="Chọn 1 ảnh mẫu bất kỳ, app bắt chước màu của ảnh đó">Bắt chước màu từ 1 ảnh…</button><button class="btn sm" id="rtLearn" title="Học màu từ các cặp ảnh gốc và ảnh đã sửa bằng app khác">Học màu từ cặp ảnh…</button><button class="btn sm" id="rtImport" title="Thêm màu từ file LUT .cube (Lightroom, Photoshop, Resolve…)">Nhập LUT (.cube)…</button></div>`;
     }
     if (g.custom) h += rtCustom(g.custom);
@@ -553,6 +604,9 @@ function wireRtPanel() {
     };
   }
   for (const b of P.querySelectorAll(".rtlearnstyle")) b.onclick = rtLearnStyle;
+  for (const b of P.querySelectorAll(".rtstylehere")) b.onclick = rtStyleHere;
+  for (const b of P.querySelectorAll(".rtapplyall")) b.onclick = () => rtApply("all");
+  rtShowMatch();
   for (const b of P.querySelectorAll(".rttosliders")) b.onclick = rtStyleToSliders;
   if ($("rtAuto")) $("rtAuto").onclick = rtAuto;
   for (const b of P.querySelectorAll("[data-export]")) b.onclick = () => rtExport(b.dataset.export);
@@ -683,6 +737,7 @@ async function rtRun() {
       if (r.full && r.full[0] > 0 && r.full[1] > 0) rt.full = r.full;
       rtShow();
       $("rtFaces").textContent = (r.faces ? `${r.faces} khuôn mặt` : "Không thấy khuôn mặt: chỉ chỉnh màu và nền") + (r.body ? " · thấy dáng người" : "");
+      if (!draft) { rt.close = r.closeness || null; rtShowMatch(); rtPrefetch(); }
     }
   } catch (e) {
     toast("Lỗi khi chỉnh ảnh: " + esc(e), 8000);
@@ -935,6 +990,7 @@ async function rtApply(which) {
   let idxs;
   if (which === "one") idxs = [rt.list[rt.at]];
   else if (which === "list") idxs = rt.list.slice();
+  else if (which === "all") idxs = P.map((_, i) => i);
   else idxs = st.verdicts.map((v, i) => (v.decision.kind === "selected" ? i : -1)).filter((i) => i >= 0);
   if (!idxs.length) { toast("Không có ảnh nào."); return; }
   const m = meta();

@@ -605,6 +605,8 @@ pub struct PreviewOut {
     body: bool,
     /// The photo's own size in pixels (what «100%» means when zoomed in).
     full: [u32; 2],
+    /// With a colour match from a sample: how close this photo came, and what to nudge.
+    closeness: Option<rawpick_core::develop::Closeness>,
 }
 
 /// `draft`: a quick, smaller preview while a slider is being dragged.
@@ -614,10 +616,11 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     let (path, work) = photo_path(app, id, idx)?;
     let key = rawpick_core::analyze::file_key(&path);
     let dir = work.join("retouch");
-    let before = dir.join(format!("{key}-goc.jpg"));
+    // "-r": RAW files show their developed sensor data now, not the embedded JPEG.
+    let before = dir.join(format!("{key}-goc-r.jpg"));
     let mut cache = st().cache.lock().unwrap();
     if st().ticket.load(Ordering::SeqCst) != ticket {
-        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false, full: [0, 0] });
+        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false, full: [0, 0], closeness: None });
     }
     if cache.as_ref().map(|c| c.path != path).unwrap_or(true) {
         // Another photo: the big copy of the last one goes (never waiting for it: a zoomed
@@ -627,9 +630,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
                 *z = None;
             }
         }
-        let pv = preview::load(&path, PREVIEW_LONG).map_err(|e| format!("{e:#}"))?;
-        let full = (pv.native_w, pv.native_h);
-        let img = if pv.rgb.width().max(pv.rgb.height()) > PREVIEW_LONG { metrics::resize_long(&pv.rgb, PREVIEW_LONG) } else { pv.rgb };
+        let (img, full) = load_retouch(&path, PREVIEW_LONG)?;
         let faces = faces_of(app, &img);
         let extras = extras_of(app, &img, &faces);
         if !before.exists() {
@@ -688,7 +689,22 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     }
     let out = dir.join(format!("xem-{key}-{ticket}.{ext}"));
     write_atomic(&out, &bytes)?;
-    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body, full: [c.full.0, c.full.1] })
+    // How close the match came (sharp previews only: the skin map fits the 1600 px photo).
+    let closeness = match (&s.style, draft) {
+        (Some(style), false) => {
+            let cover = retouch::SkinCover::new(c.extras.iter().filter_map(|x| x.parse.as_deref()));
+            let now = match &cover {
+                Some(cv) => {
+                    let f = |x: u32, y: u32| cv.at(x, y);
+                    rawpick_core::develop::measure(&r.rgb, Some(&f as &dyn Fn(u32, u32) -> f32))
+                }
+                None => rawpick_core::develop::measure(&r.rgb, None),
+            };
+            Some(rawpick_core::develop::closeness(&now, style))
+        }
+        _ => None,
+    };
+    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body, full: [c.full.0, c.full.1], closeness })
 }
 
 #[derive(Serialize)]
@@ -723,9 +739,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
     }
     if zoom.as_ref().map(|z| z.c.path != path).unwrap_or(true) {
         *zoom = None;
-        let pv = preview::load(&path, DETAIL_LONG).map_err(|e| format!("{e:#}"))?;
-        let full = (pv.native_w, pv.native_h);
-        let img = if pv.rgb.width().max(pv.rgb.height()) > DETAIL_LONG { metrics::resize_long(&pv.rgb, DETAIL_LONG) } else { pv.rgb };
+        let (img, full) = load_retouch(&path, DETAIL_LONG)?;
         let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full };
         *zoom = Some(Zoom { c, synced: false, shown: None });
     }
@@ -901,8 +915,8 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
         }
         on_step(k, n, "Đang chỉnh và lưu ảnh");
         let mut one = || -> Result<(), String> {
-            let img = rawpick_core::convert::decode_full(p).map_err(|e| format!("{e:#}"))?;
-            let faces = if s.needs_faces() { faces_of(app, &img) } else { vec![] };
+            let img = load_retouch(p, u32::MAX)?.0;
+            let faces = if s.needs_faces() || s.style.is_some() { faces_of(app, &img) } else { vec![] };
             let mut extras = extras_of(app, &img, &faces);
             if s.fabric > 0.0 {
                 add_clothes(app, &img, &faces, &mut extras);
@@ -979,8 +993,7 @@ pub struct StyleReport {
 pub fn op_learn_style(app: &Arc<App>, path: &str, name: &str) -> Result<StyleReport, String> {
     let name = look_name(name)?;
     let p = Path::new(path);
-    let pv = preview::load(p, PREVIEW_LONG).map_err(|e| format!("Không mở được ảnh mẫu: {e:#}"))?;
-    let img = if pv.rgb.width().max(pv.rgb.height()) > PREVIEW_LONG { metrics::resize_long(&pv.rgb, PREVIEW_LONG) } else { pv.rgb };
+    let img = load_retouch(p, PREVIEW_LONG).map_err(|e| format!("Không mở được ảnh mẫu: {e}"))?.0;
     let faces = faces_of(app, &img);
     let skin = parser(app).and_then(|pa| retouch::skin_map(&img, &faces, &pa));
     let f = skin.as_ref().map(|m| move |x: u32, y: u32| m.get_pixel(x.min(m.width() - 1), y.min(m.height() - 1))[0] as f32 / 255.0);
@@ -1008,8 +1021,7 @@ fn preview_img(app: &App, id: u32, idx: usize) -> Result<image::RgbImage, String
             return Ok(c.img.clone());
         }
     }
-    let pv = preview::load(&path, PREVIEW_LONG).map_err(|e| format!("{e:#}"))?;
-    Ok(if pv.rgb.width().max(pv.rgb.height()) > PREVIEW_LONG { metrics::resize_long(&pv.rgb, PREVIEW_LONG) } else { pv.rgb })
+    Ok(load_retouch(&path, PREVIEW_LONG)?.0)
 }
 
 /// «Tự động» like Lightroom's Auto, for this photo.
@@ -1052,4 +1064,65 @@ pub fn op_export_preset(app: &Arc<App>, id: u32, idx: usize, s: Settings, path: 
     };
     std::fs::write(p, text).map_err(|e| format!("Không ghi được {}: {e}", p.display()))?;
     Ok(p.display().to_string())
+}
+
+/// Use a photo of the show as the sample («Lấy ảnh đang xem làm ảnh mẫu»).
+pub fn op_learn_style_from(app: &Arc<App>, id: u32, idx: usize, name: &str) -> Result<StyleReport, String> {
+    let (path, _) = photo_path(app, id, idx)?;
+    op_learn_style(app, &path.display().to_string(), name)
+}
+
+// ------------------------------------------------------------------ RAW sensor data, read ahead
+
+/// Photos read ahead (the next ones in the strip), so going to the next photo is instant even
+/// for RAW files, whose real development takes about a second. Key: path and long side.
+fn ahead() -> &'static Mutex<Vec<((PathBuf, u32), (image::RgbImage, (u32, u32)))>> {
+    static A: OnceLock<Mutex<Vec<((PathBuf, u32), (image::RgbImage, (u32, u32)))>>> = OnceLock::new();
+    A.get_or_init(|| Mutex::new(vec![]))
+}
+
+/// A photo for retouching, upright, at most `long` px, and its full size. RAW files are
+/// developed from their sensor data (all highlights and colours the camera recorded); when the
+/// RAW decoder does not know a camera, its embedded JPEG is used as before.
+fn load_retouch(path: &Path, long: u32) -> Result<(image::RgbImage, (u32, u32)), String> {
+    if let Some(i) = ahead().lock().unwrap().iter().position(|(k, _)| k.0 == path && k.1 == long) {
+        let (_, v) = ahead().lock().unwrap().remove(i);
+        return Ok(v);
+    }
+    read_retouch(path, long)
+}
+
+fn read_retouch(path: &Path, long: u32) -> Result<(image::RgbImage, (u32, u32)), String> {
+    if preview::is_raw(path) {
+        match rawpick_core::rawdev::develop(path, long) {
+            Ok(d) => return Ok((d.rgb, (d.full_w, d.full_h))),
+            Err(e) => eprintln!("RAW {}: {e:#}, dùng ảnh JPEG nhúng", path.display()),
+        }
+    }
+    let pv = preview::load(path, long).map_err(|e| format!("{e:#}"))?;
+    let full = (pv.native_w, pv.native_h);
+    let img = if pv.rgb.width().max(pv.rgb.height()) > long { metrics::resize_long(&pv.rgb, long) } else { pv.rgb };
+    Ok((img, full))
+}
+
+/// Read the photos `idxs` ahead in the background (at preview size), keeping at most three.
+pub fn op_prefetch(app: &Arc<App>, id: u32, idxs: Vec<usize>) -> Result<bool, String> {
+    let paths: Vec<PathBuf> = idxs.iter().take(2).filter_map(|i| photo_path(app, id, *i).ok().map(|p| p.0)).collect();
+    std::thread::spawn(move || {
+        for p in paths {
+            let have = ahead().lock().unwrap().iter().any(|(k, _)| k.0 == p && k.1 == PREVIEW_LONG);
+            let shown = st().cache.lock().map(|c| c.as_ref().is_some_and(|c| c.path == p)).unwrap_or(false);
+            if have || shown {
+                continue;
+            }
+            if let Ok(v) = read_retouch(&p, PREVIEW_LONG) {
+                let mut a = ahead().lock().unwrap();
+                a.push(((p, PREVIEW_LONG), v));
+                while a.len() > 3 {
+                    a.remove(0);
+                }
+            }
+        }
+    });
+    Ok(true)
 }

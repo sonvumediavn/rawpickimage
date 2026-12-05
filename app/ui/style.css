@@ -420,3 +420,10 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .chip.style img { width: 22px; height: 22px; object-fit: cover; border-radius: 50%; }
 .rtsl.trk-temp input, .rtsl.trk-tint input, .rtsl.trk-band input, .rtsl.trk-hue input { -webkit-appearance: none; appearance: none; margin: 6px 0; }
 .rtsl.trk-temp input::-webkit-slider-thumb, .rtsl.trk-tint input::-webkit-slider-thumb, .rtsl.trk-band input::-webkit-slider-thumb, .rtsl.trk-hue input::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 1px solid #333; box-shadow: 0 0 2px rgba(0,0,0,.6); cursor: pointer; }
+
+.rtmatch { display: grid; gap: 6px; font-size: 13px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
+.rtmatch p { margin: 0; }
+.rtmatch .ok b { color: #3cb44b; }
+.rtmatch .warn b { color: #f2a024; }
+.rtmatch ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.rtmatch li { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; }
