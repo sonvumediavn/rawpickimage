@@ -129,6 +129,12 @@ pub struct Settings {
     /// Its table for skin, when it was learned apart.
     #[serde(skip)]
     pub lut_skin: Option<std::sync::Arc<crate::lut::Lut>>,
+    /// When `look` names a colour match from one sample photo: what the sample is like (filled
+    /// in by the app, never saved). The match is worked out for each photo from its own colours.
+    #[serde(skip)]
+    pub style: Option<std::sync::Arc<crate::develop::Style>>,
+    /// The Camera Raw / Lightroom-like panels, on top of everything else.
+    pub dev: crate::develop::Develop,
 }
 
 impl Default for Settings {
@@ -187,6 +193,8 @@ impl Default for Settings {
             bg_color: "#ffffff".into(),
             look: String::new(),
             look_amount: 100.0,
+            style: None,
+            dev: crate::develop::Develop::default(),
             lut: None,
             lut_skin: None,
         }
@@ -2873,6 +2881,41 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
             _ => l.apply(&mut out, amount),
         }
     }
+    // A colour match from one sample photo: worked out from this photo's own colours, then skin
+    // moved on its own toward the sample's skin.
+    if let Some(style) = &s.style {
+        let amount = (s.look_amount / 100.0).clamp(0.0, 1.0);
+        let cover = SkinCover::new(geos.iter().filter_map(|g| g.parse.as_deref()));
+        let skin_fn = cover.as_ref().map(|c| move |x: u32, y: u32| c.at(x, y));
+        let d = match &skin_fn {
+            Some(f) => crate::develop::fit(img, style, Some(f as &dyn Fn(u32, u32) -> f32)),
+            None => crate::develop::fit(img, style, None),
+        };
+        let d = d.scaled(amount);
+        if let Some(c) = &cover {
+            let mut skin = out.clone();
+            crate::develop::apply(&mut skin, &crate::develop::for_skin(&d));
+            crate::develop::apply(&mut out, &d);
+            let w = out.width();
+            out.as_mut().par_chunks_mut(w as usize * 3).zip(skin.as_raw().par_chunks(w as usize * 3)).enumerate().for_each(|(y, (row, srow))| {
+                for (x, (p, q)) in row.chunks_exact_mut(3).zip(srow.chunks_exact(3)).enumerate() {
+                    let k = c.at(x as u32, y as u32);
+                    if k > 0.0 {
+                        for ch in 0..3 {
+                            p[ch] = (p[ch] as f32 + (q[ch] as f32 - p[ch] as f32) * k).round() as u8;
+                        }
+                    }
+                }
+            });
+        } else {
+            crate::develop::apply(&mut out, &d);
+        }
+        if let Some(c) = &cover {
+            if let Some(now) = crate::develop::skin_mean(&out, |x, y| c.at(x, y)) {
+                crate::develop::pull_skin(&mut out, style, now, amount, |x, y| c.at(x, y));
+            }
+        }
+    }
     if !s.tone_is_identity() {
         let lut = tone_luts(img, s);
         for p in out.pixels_mut() {
@@ -2882,6 +2925,7 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
         }
     }
     colour_pass(&mut out, s);
+    crate::develop::apply_colour(&mut out, &s.dev);
     if s.needs_faces() {
         for g in geos.iter() {
             if stop() {
@@ -2930,6 +2974,7 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
             reshape_body(&mut out, sk, s);
         }
     }
+    crate::develop::effects(&mut out, &s.dev);
     Some(Rendered { rgb: out, alpha })
 }
 

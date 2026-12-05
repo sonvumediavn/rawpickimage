@@ -68,8 +68,39 @@ const RT_TABS = [
       ["denoiseColor", "Khử nhiễu màu"],
     ] },
   ] },
+  { id: "raw", icon: "◑", title: "Màu kiểu Camera Raw", groups: [
+    { id: "match", title: "Bắt chước màu từ ảnh mẫu", custom: "match", items: [] },
+    { id: "basic", title: "Cơ bản", custom: "basic", items: [] },
+    { id: "presence", title: "Độ trong & độ rực", custom: "presence", items: [] },
+    { id: "curve", title: "Đường cong (Tone curve)", custom: "curve", items: [] },
+    { id: "hsl", title: "Pha trộn màu (HSL)", custom: "hsl", items: [] },
+    { id: "grade", title: "Chỉnh màu 3 vùng (Color grading)", custom: "grade", items: [] },
+    { id: "fx", title: "Chi tiết & hiệu ứng", custom: "fx", items: [] },
+    { id: "export", title: "Xuất preset", custom: "export", items: [] },
+  ] },
   { id: "bg", icon: "▣", title: "Nền", groups: [{ id: "bg", title: "Nền", items: [] }] },
 ];
+// «Màu kiểu Camera Raw»: [key in settings.dev, label, min, max, step]; double-click resets.
+const DEV_BASIC = [
+  ["temp", "Nhiệt độ màu (lạnh ↔ ấm)", -100, 100, 1], ["tint", "Sắc thái (xanh lá ↔ hồng)", -100, 100, 1],
+  ["exposure", "Phơi sáng (EV)", -4, 4, 0.05], ["contrast", "Tương phản", -100, 100, 1],
+  ["highlights", "Vùng sáng", -100, 100, 1], ["shadows", "Vùng tối", -100, 100, 1],
+  ["whites", "Trắng", -100, 100, 1], ["blacks", "Đen", -100, 100, 1],
+];
+const DEV_PRESENCE = [
+  ["texture", "Kết cấu (Texture)", -100, 100, 1], ["clarity", "Độ trong (Clarity)", -100, 100, 1], ["dehaze", "Khử mù (Dehaze)", -100, 100, 1],
+  ["vibrance", "Độ rực tự nhiên (Vibrance)", -100, 100, 1], ["saturation", "Bão hoà (Saturation)", -100, 100, 1],
+];
+const DEV_FX = [
+  ["sharpen", "Làm nét toàn ảnh", 0, 150, 1], ["vignette", "Tối / sáng góc ảnh (Vignette)", -100, 100, 1], ["grain", "Hạt phim (Grain)", 0, 100, 1],
+];
+const DEV_BANDS = [["Đỏ", "#e5383b"], ["Cam", "#f28c28"], ["Vàng", "#f2d024"], ["Xanh lá", "#3cb44b"], ["Xanh ngọc", "#22b8cf"], ["Xanh dương", "#3b6fe0"], ["Tím", "#8b4fd8"], ["Hồng tím", "#d63fa6"]];
+const DEV_ZONES = [["gradeShadows", "Vùng tối"], ["gradeMids", "Trung tính"], ["gradeHighs", "Vùng sáng"], ["gradeGlobal", "Toàn ảnh"]];
+const DEV_GROUP_KEYS = {
+  basic: DEV_BASIC.map((x) => x[0]), presence: DEV_PRESENCE.map((x) => x[0]), fx: DEV_FX.map((x) => x[0]),
+  curve: ["curve", "curveR", "curveG", "curveB"], hsl: ["hue", "sat", "lum"],
+  grade: ["gradeShadows", "gradeMids", "gradeHighs", "gradeGlobal", "gradeBlending", "gradeBalance"],
+};
 const RT_COLOR_KEYS = ["autoTone", "exposure", "shadows", "contrast", "warmth", "saturation", "greens"];
 const RT_LOOKS = [
   ["Gốc", { autoTone: false, exposure: 0, shadows: 0, contrast: 0, warmth: 0, saturation: 0, greens: 0 }],
@@ -91,6 +122,8 @@ const RT_AUDIENCE = {
 const rt = {
   open: false, info: null, s: null, list: [], at: 0, pro: true, audience: "chung", tab: "beauty",
   linked: {}, look: "Gốc", closed: {},
+  // Camera Raw panels: which curve and which HSL part is shown.
+  curveCh: "curve", hslPart: "hue",
   timer: null, busy: false, again: false, before: "", after: "", hold: false,
   // The next preview is a quick one (a slider is being dragged); the one shown is one.
   draft: false, shownDraft: false, waitTimer: null,
@@ -117,7 +150,7 @@ const rz = {
 };
 
 function rtDefaults() {
-  return Object.assign({}, rt.info.defaults);
+  return structuredClone(rt.info.defaults);
 }
 
 /** Every key a group controls (for its reset button). */
@@ -200,6 +233,86 @@ async function rtLearnLook() {
   }
 }
 
+/** «Bắt chước màu»: learn the colours of ONE sample photo (anyone's, no pair needed). */
+async function rtLearnStyle() {
+  if (!T.dialog || !T.dialog.open) { toast("Phần này chỉ làm được trên máy có cài app."); return; }
+  const f = await T.dialog.open({ multiple: false, title: "Chọn 1 ảnh mẫu có màu anh muốn bắt chước", filters: [{ name: "Ảnh", extensions: ["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "cr2", "cr3", "nef", "arw", "raf", "dng", "orf", "rw2", "JPG", "JPEG", "PNG"] }] });
+  if (!f) return;
+  const guess = String(f).split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+  const name = await ask("Đặt tên cho màu này (ví dụ: Cưới xanh Hàn Quốc, Sự kiện trắng sáng):", { value: guess, title: "Tên màu", ok: "Bắt chước màu" });
+  if (!name || !name.trim()) return;
+  busy(true, "Đang phân tích màu của ảnh mẫu…");
+  try {
+    const r = await invoke("retouch_learn_style", { path: f, name: name.trim() });
+    busy(false);
+    rt.info.looks = r.looks;
+    rt.info.styles = r.styles;
+    rtUseLook(r.name);
+    toast(`Đã học màu «${esc(r.name)}» từ ảnh mẫu.${r.skin ? " Da được chỉnh riêng theo da trong ảnh mẫu, nền theo nền." : ""} Mỗi ảnh được tính riêng cho giống mẫu, kể cả ảnh tối hay sáng hơn. Bấm «Chuyển thành thanh trượt» để chỉnh tiếp từng thông số.`, 14000);
+  } catch (e) {
+    busy(false);
+    toast("Không học được màu: " + esc(e), 12000);
+  }
+}
+
+function rtIsStyle(name) {
+  return !!(rt.info.styles || []).find((x) => x.name === name);
+}
+
+/** The colour match worked out for this photo, onto the Camera Raw sliders (the match is then off). */
+async function rtStyleToSliders() {
+  try {
+    const d = await invoke("retouch_style_sliders", { id: st.sid, idx: rt.list[rt.at], settings: rt.s });
+    rt.s.dev = devPlus(d, rt.s.dev);
+    rt.s.look = ""; rt.s.lookAmount = 100; rt.look = "Gốc";
+    rt.tab = "raw";
+    renderRtPanel(); rtRender(true);
+    toast("Màu bắt chước đã thành các thanh trượt Camera Raw (đường cong, HSL, chỉnh màu 3 vùng…). Phần chỉnh riêng cho da không chuyển được thành thanh trượt.", 10000);
+  } catch (e) { toast("Không chuyển được: " + esc(e), 8000); }
+}
+
+/** a + b, like the app does it: sliders add, b's curve after a's. */
+function devPlus(a, b) {
+  const o = structuredClone(a);
+  const isFlat = (c) => !c || c.every((p) => Math.abs(p[0] - p[1]) < 1e-4);
+  const clamp = (v, lo = -100, hi = 100) => Math.max(lo, Math.min(hi, v));
+  for (const k of ["temp", "tint", "contrast", "highlights", "shadows", "whites", "blacks", "texture", "clarity", "dehaze", "vibrance", "saturation", "vignette", "gradeBalance"]) o[k] = clamp((a[k] || 0) + (b[k] || 0));
+  o.exposure = clamp((a.exposure || 0) + (b.exposure || 0), -4, 4);
+  o.sharpen = clamp((a.sharpen || 0) + (b.sharpen || 0), 0, 150);
+  o.grain = clamp((a.grain || 0) + (b.grain || 0), 0, 100);
+  for (const k of ["hue", "sat", "lum"]) o[k] = a[k].map((v, i) => clamp(v + b[k][i]));
+  for (const k of ["curve", "curveR", "curveG", "curveB"]) if (!isFlat(b[k])) o[k] = isFlat(a[k]) ? b[k] : b[k];
+  for (const [k] of DEV_ZONES) {
+    const [ha, sa, la] = a[k], [hb, sb, lb] = b[k];
+    const x = sa * Math.cos(ha * Math.PI / 180) + sb * Math.cos(hb * Math.PI / 180), y = sa * Math.sin(ha * Math.PI / 180) + sb * Math.sin(hb * Math.PI / 180);
+    o[k] = [(x || y) ? ((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360 : ha, Math.min(100, Math.hypot(x, y)), clamp(la + lb)];
+  }
+  if (b.gradeBlending !== 50) o.gradeBlending = b.gradeBlending;
+  return o;
+}
+
+async function rtAuto() {
+  try {
+    const d = await invoke("retouch_auto", { id: st.sid, idx: rt.list[rt.at] });
+    for (const k of ["exposure", "contrast", "highlights", "shadows", "whites", "blacks", "vibrance"]) rt.s.dev[k] = Math.round(d[k] * (k === "exposure" ? 100 : 1)) / (k === "exposure" ? 100 : 1);
+    renderRtPanel(); rtRender(true);
+  } catch (e) { toast("Không tự cân được: " + esc(e)); }
+}
+
+async function rtExport(kind) {
+  if (!T.dialog || !T.dialog.save) { toast("Phần này chỉ làm được trên máy có cài app."); return; }
+  const name = await ask(kind === "xmp" ? "Tên preset (hiện trong Lightroom / Camera Raw):" : "Tên màu LUT:", { value: rt.s.look || "SonVu", title: kind === "xmp" ? "Xuất preset Lightroom" : "Xuất LUT", ok: "Tiếp" });
+  if (!name || !name.trim()) return;
+  const path = await T.dialog.save({ title: kind === "xmp" ? "Lưu preset Lightroom (.xmp)" : "Lưu LUT (.cube)", defaultPath: `${name.trim()}.${kind}`, filters: [kind === "xmp" ? { name: "Preset Lightroom / Camera Raw", extensions: ["xmp"] } : { name: "LUT 3D", extensions: ["cube"] }] });
+  if (!path) return;
+  try {
+    const out = await invoke("retouch_export_preset", { id: st.sid, idx: rt.list[rt.at], settings: rt.s, path, name: name.trim() });
+    toast(kind === "xmp"
+      ? `Đã lưu ${esc(out)}. Trong Lightroom: bảng Presets → dấu + → Import Presets. Camera Raw: Presets → ⋯ → Import Profiles & Presets. Thông số gần giống, không khớp tuyệt đối vì cách tính của hai app khác nhau.`
+      : `Đã lưu ${esc(out)}. Dùng được trong Photoshop (Color Lookup), Premiere, Resolve, CapCut… (LUT chỉ chứa phần màu, không có texture/clarity/dehaze).`, 14000);
+  } catch (e) { toast("Không xuất được: " + esc(e), 10000); }
+}
+
 async function rtImportLook() {
   if (!T.dialog || !T.dialog.open) { toast("Phần này chỉ làm được trên máy có cài app."); return; }
   const f = await T.dialog.open({ multiple: false, title: "Chọn file màu LUT (.cube)", filters: [{ name: "LUT 3D", extensions: ["cube", "CUBE"] }] });
@@ -229,6 +342,145 @@ function rtPair(label, l, r) {
     <label>Phải <output>${rt.s[r] || 0}</output><input type="range" min="0" max="100" value="${rt.s[r] || 0}" data-k="${r}" data-pair="${l}"></label></div>`;
 }
 
+function rtMyLooks() {
+  const mine = rt.info.looks || [];
+  const s = rt.s;
+  return `<div class="rtlooks rtmylooks"><span class="note">Màu đã học:</span>${mine.length ? mine.map((n) => {
+    const sty = (rt.info.styles || []).find((x) => x.name === n);
+    const img = sty && sty.thumb ? `<img src="${fileSrc(sty.thumb)}" alt="">` : "";
+    return `<button class="chip learned${sty ? " style" : ""}" data-mylook="${esc(n)}" aria-pressed="${s.look === n}" title="${sty ? "Bắt chước từ 1 ảnh mẫu" : "Học từ cặp ảnh / LUT"} · bấm để dùng · chuột phải để xoá">${img}★ ${esc(n)}</button>`;
+  }).join("") : `<span class="note">chưa có</span>`}</div>`;
+}
+
+const devGet = (path) => path.split(".").reduce((o, k) => (o == null ? o : o[k]), rt.s);
+function devSet(path, v) {
+  const ks = path.split("."), last = ks.pop();
+  ks.reduce((o, k) => o[k], rt.s)[last] = v;
+}
+function devFmt(v, step) { return step < 1 ? (v > 0 ? "+" : "") + Number(v).toFixed(2) : Math.round(v); }
+
+/** A Camera Raw slider bound to a path in the settings ("dev.temp", "dev.hue.3"). */
+function devSlider(path, label, min, max, step = 1, cls = "", style = "") {
+  const v = devGet(path) || 0;
+  return `<label class="rtsl ${cls}"><span>${esc(label)}</span><output>${devFmt(v, step)}</output>
+    <input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-k="${path}" data-step="${step}" data-zero="${min < 0 ? 0 : (path.endsWith("gradeBlending") ? 50 : 0)}" style="${style}"></label>`;
+}
+
+function rtCustom(kind) {
+  const d = rt.s.dev;
+  let h = "";
+  if (kind === "match") {
+    h += `<p class="note">Chọn 1 ảnh mẫu bất kỳ (ảnh của người khác, ảnh trên mạng, ảnh RAW…): app đo tông sáng tối, màu nền, màu da của ảnh đó rồi tính riêng cho từng ảnh của anh để ra màu giống mẫu. Da và nền được chỉnh riêng.</p>`;
+    h += rtMyLooks();
+    if (rt.s.look) h += slider("lookAmount", "Độ đậm");
+    h += `<div class="row2 rtlookbtns"><button class="btn sm rtlearnstyle">Chọn ảnh mẫu…</button>${rt.s.look && rtIsStyle(rt.s.look) ? `<button class="btn sm rttosliders" title="Đưa màu bắt chước vào các thanh bên dưới để chỉnh tiếp">Chuyển thành thanh trượt</button>` : ""}</div>`;
+  } else if (kind === "basic") {
+    h += `<div class="row2 rtlookbtns"><button class="btn sm" id="rtAuto" title="Tự cân phơi sáng, tương phản, vùng sáng/tối, trắng/đen cho ảnh này">Tự động</button></div>`;
+    h += DEV_BASIC.map(([k, l, a, b, st]) => devSlider("dev." + k, l, a, b, st, k === "temp" ? "trk-temp" : k === "tint" ? "trk-tint" : "")).join("");
+  } else if (kind === "presence") {
+    h += DEV_PRESENCE.map(([k, l, a, b, st]) => devSlider("dev." + k, l, a, b, st)).join("");
+  } else if (kind === "fx") {
+    h += DEV_FX.map(([k, l, a, b, st]) => devSlider("dev." + k, l, a, b, st)).join("");
+  } else if (kind === "curve") {
+    h += `<div class="seg four" id="rtCurveCh">${[["curve", "RGB"], ["curveR", "Đỏ"], ["curveG", "Xanh lá"], ["curveB", "Xanh dương"]].map(([k, l]) => `<button data-ch="${k}" aria-pressed="${rt.curveCh === k}">${l}</button>`).join("")}</div>
+      <canvas id="rtCurve" width="480" height="480" title="Bấm để thêm điểm, kéo để chỉnh, nhấp đúp vào điểm để xoá"></canvas>
+      <p class="note">Bấm lên đường để thêm điểm, kéo điểm để chỉnh, nhấp đúp vào điểm để xoá.</p>`;
+  } else if (kind === "hsl") {
+    h += `<div class="seg" id="rtHslPart">${[["hue", "Sắc độ"], ["sat", "Bão hoà"], ["lum", "Độ sáng"]].map(([k, l]) => `<button data-part="${k}" aria-pressed="${rt.hslPart === k}">${l}</button>`).join("")}</div>`;
+    h += DEV_BANDS.map(([l, c], i) => devSlider(`dev.${rt.hslPart}.${i}`, l, -100, 100, 1, "trk-band", `--band:${c}`)).join("");
+  } else if (kind === "grade") {
+    for (const [k, l] of DEV_ZONES) {
+      const g = d[k];
+      h += `<div class="rtzone"><b><i style="background:hsl(${g[0]} ${Math.min(100, g[1] * 2)}% 50%)"></i>${esc(l)}</b>
+        ${devSlider(`dev.${k}.0`, "Sắc màu", 0, 360, 1, "trk-hue")}
+        ${devSlider(`dev.${k}.1`, "Độ đậm", 0, 100, 1)}
+        ${devSlider(`dev.${k}.2`, "Độ sáng", -100, 100, 1)}</div>`;
+    }
+    h += devSlider("dev.gradeBlending", "Hoà trộn", 0, 100, 1) + devSlider("dev.gradeBalance", "Cân bằng (tối ↔ sáng)", -100, 100, 1);
+  } else if (kind === "export") {
+    h += `<p class="note">Lưu toàn bộ thông số màu (cả màu bắt chước, tính cho ảnh đang xem) để dùng ở app khác. Muốn dùng lại trong app này, bấm «Lưu cài đặt» ở dưới.</p>
+      <div class="row2 rtlookbtns"><button class="btn sm" data-export="xmp">Preset Lightroom / Camera Raw (.xmp)</button><button class="btn sm" data-export="cube">LUT (.cube)</button></div>`;
+  }
+  return h;
+}
+
+/* Tone curve editor: points in 0–1, drawn with the same monotone spline the app uses. */
+function rtSpline(pts) {
+  let p = (pts || []).map((q) => [Math.min(1, Math.max(0, q[0])), Math.min(1, Math.max(0, q[1]))]).sort((a, b) => a[0] - b[0]);
+  if (!p.length || p[0][0] > 0) p.unshift([0, p.length ? Math.min(p[0][1], p[0][0]) : 0]);
+  if (p[p.length - 1][0] < 1) { const l = p[p.length - 1]; p.push([1, p.length === 1 ? 1 : Math.max(l[1], l[0])]); }
+  const n = p.length, x = p.map((q) => q[0]), y = p.map((q) => q[1]);
+  const d = []; for (let i = 0; i < n - 1; i++) d.push((y[i + 1] - y[i]) / Math.max(1e-6, x[i + 1] - x[i]));
+  const m = new Array(n).fill(0); m[0] = d[0]; m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (d[i] === 0) { m[i] = 0; m[i + 1] = 0; continue; }
+    const a = m[i] / d[i], b = m[i + 1] / d[i], s2 = a * a + b * b;
+    if (s2 > 9) { const t = 3 / Math.sqrt(s2); m[i] = t * a * d[i]; m[i + 1] = t * b * d[i]; }
+  }
+  return (v) => {
+    if (v <= x[0]) return y[0];
+    if (v >= x[n - 1]) return y[n - 1];
+    let i = 0; while (i < n - 2 && x[i + 1] <= v) i++;
+    const hh = x[i + 1] - x[i], t = (v - x[i]) / hh, t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * y[i] + (t3 - 2 * t2 + t) * hh * m[i] + (-2 * t3 + 3 * t2) * y[i + 1] + (t3 - t2) * hh * m[i + 1];
+  };
+}
+
+function rtCurvePts() {
+  const c = rt.s.dev[rt.curveCh];
+  return c && c.length ? c : [[0, 0], [1, 1]];
+}
+
+function rtDrawCurve() {
+  const cv = $("rtCurve");
+  if (!cv) return;
+  const g = cv.getContext("2d"), W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = "rgba(127,127,127,.08)"; g.fillRect(0, 0, W, H);
+  g.strokeStyle = "rgba(127,127,127,.35)"; g.lineWidth = 1;
+  for (let i = 1; i < 4; i++) { g.beginPath(); g.moveTo(W * i / 4, 0); g.lineTo(W * i / 4, H); g.moveTo(0, H * i / 4); g.lineTo(W, H * i / 4); g.stroke(); }
+  g.beginPath(); g.moveTo(0, H); g.lineTo(W, 0); g.setLineDash([6, 6]); g.stroke(); g.setLineDash([]);
+  const col = { curve: "#ddd", curveR: "#e5383b", curveG: "#3cb44b", curveB: "#3b6fe0" }[rt.curveCh];
+  const pts = rtCurvePts(), f = rtSpline(pts);
+  g.strokeStyle = col; g.lineWidth = 3; g.beginPath();
+  for (let i = 0; i <= 200; i++) { const x = i / 200, y = f(x); i ? g.lineTo(x * W, (1 - y) * H) : g.moveTo(x * W, (1 - y) * H); }
+  g.stroke();
+  g.fillStyle = col;
+  for (const p of pts) { g.beginPath(); g.arc(p[0] * W, (1 - p[1]) * H, 9, 0, Math.PI * 2); g.fill(); }
+}
+
+function wireCurve() {
+  const cv = $("rtCurve");
+  if (!cv) return;
+  rtDrawCurve();
+  const at = (e) => { const r = cv.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, 1 - (e.clientY - r.top) / r.height))]; };
+  const near = (q, pts) => { let best = -1, bd = 0.045; pts.forEach((p, i) => { const dd = Math.hypot(p[0] - q[0], p[1] - q[1]); if (dd < bd) { bd = dd; best = i; } }); return best; };
+  let drag = -1;
+  cv.onpointerdown = (e) => {
+    const q = at(e), pts = rtCurvePts().map((p) => p.slice());
+    drag = near(q, pts);
+    if (drag < 0) { pts.push(q); pts.sort((a, b) => a[0] - b[0]); drag = pts.findIndex((p) => p === pts.find((z) => z[0] === q[0] && z[1] === q[1])); }
+    rt.s.dev[rt.curveCh] = pts;
+    cv.setPointerCapture(e.pointerId);
+    rtDrawCurve(); rtRender(false, true);
+  };
+  cv.onpointermove = (e) => {
+    if (drag < 0) return;
+    const pts = rtCurvePts().map((p) => p.slice()), q = at(e);
+    const lo = drag > 0 ? pts[drag - 1][0] + 0.01 : 0, hi = drag < pts.length - 1 ? pts[drag + 1][0] - 0.01 : 1;
+    // The end points stay at the edges (they set the black and white point).
+    pts[drag] = [drag === 0 ? 0 : drag === pts.length - 1 ? 1 : Math.min(hi, Math.max(lo, q[0])), q[1]];
+    rt.s.dev[rt.curveCh] = pts;
+    rtDrawCurve(); rtRender(false, true);
+  };
+  cv.onpointerup = () => { if (drag >= 0) { drag = -1; rtRender(true); } };
+  cv.ondblclick = (e) => {
+    const pts = rtCurvePts().map((p) => p.slice()), i = near(at(e), pts);
+    if (i > 0 && i < pts.length - 1) { pts.splice(i, 1); rt.s.dev[rt.curveCh] = pts; rtDrawCurve(); rtRender(true); }
+  };
+}
+
 function renderRtPanel() {
   const s = rt.s;
   const presets = rt.info.presets || [];
@@ -246,10 +498,12 @@ function renderRtPanel() {
     if (g.looks) {
       h += `<div class="rtlooks">${RT_LOOKS.map(([n]) => `<button class="chip" data-look="${esc(n)}" aria-pressed="${!s.look && rt.look === n}">${esc(n)}</button>`).join("")}</div>`;
       const mine = rt.info.looks || [];
-      h += `<div class="rtlooks rtmylooks"><span class="note">Màu đã học:</span>${mine.length ? mine.map((n) => `<button class="chip learned" data-mylook="${esc(n)}" aria-pressed="${s.look === n}" title="Bấm để dùng · chuột phải để xoá">★ ${esc(n)}</button>`).join("") : `<span class="note">chưa có</span>`}</div>`;
+      h += rtMyLooks();
       if (s.look) h += slider("lookAmount", "Độ đậm của màu đã học");
-      h += `<div class="row2 rtlookbtns"><button class="btn sm" id="rtLearn" title="Học màu từ các cặp ảnh gốc và ảnh đã sửa bằng app khác">Học màu từ ảnh mẫu…</button><button class="btn sm" id="rtImport" title="Thêm màu từ file LUT .cube (Lightroom, Photoshop, Resolve…)">Nhập LUT (.cube)…</button></div>`;
+      if (s.look && rtIsStyle(s.look)) h += `<button class="btn sm rttosliders">Chuyển thành thanh trượt Camera Raw</button>`;
+      h += `<div class="row2 rtlookbtns"><button class="btn sm rtlearnstyle" title="Chọn 1 ảnh mẫu bất kỳ, app bắt chước màu của ảnh đó">Bắt chước màu từ 1 ảnh…</button><button class="btn sm" id="rtLearn" title="Học màu từ các cặp ảnh gốc và ảnh đã sửa bằng app khác">Học màu từ cặp ảnh…</button><button class="btn sm" id="rtImport" title="Thêm màu từ file LUT .cube (Lightroom, Photoshop, Resolve…)">Nhập LUT (.cube)…</button></div>`;
     }
+    if (g.custom) h += rtCustom(g.custom);
     for (const it of g.items) {
       if (it[3] === "pair") h += rtPair(it[0], it[1], it[2]);
       else if (it[2] === "sw") h += rtSwitch(it[0], it[1]);
@@ -275,8 +529,9 @@ function wireRtPanel() {
   for (const inp of P.querySelectorAll("input[type=range]")) {
     inp.oninput = () => {
       const k = inp.dataset.k, v = +inp.value;
-      inp.previousElementSibling.textContent = v;
-      rt.s[k] = v;
+      inp.previousElementSibling.textContent = inp.dataset.step ? devFmt(v, +inp.dataset.step) : v;
+      if (k.includes(".")) { devSet(k, v); if (k.startsWith("dev.grade")) rtZoneDot(inp); }
+      else rt.s[k] = v;
       const o = inp.dataset.pair;
       const lk = o && (P.querySelector(`[data-link=${k}]`) || P.querySelector(`[data-link=${o}]`));
       if (o && lk && lk.getAttribute("aria-pressed") === "true") {
@@ -289,7 +544,21 @@ function wireRtPanel() {
       rtRender(false, true);
     };
     inp.onchange = () => rtRender(true);
+    // Double-click a Camera Raw slider: back to its middle, like Lightroom.
+    if (inp.dataset.k.includes(".")) inp.ondblclick = () => {
+      const z = +inp.dataset.zero;
+      inp.value = z; devSet(inp.dataset.k, z);
+      inp.previousElementSibling.textContent = devFmt(z, +inp.dataset.step);
+      rtRender(true);
+    };
   }
+  for (const b of P.querySelectorAll(".rtlearnstyle")) b.onclick = rtLearnStyle;
+  for (const b of P.querySelectorAll(".rttosliders")) b.onclick = rtStyleToSliders;
+  if ($("rtAuto")) $("rtAuto").onclick = rtAuto;
+  for (const b of P.querySelectorAll("[data-export]")) b.onclick = () => rtExport(b.dataset.export);
+  for (const b of P.querySelectorAll("#rtCurveCh button")) b.onclick = () => { rt.curveCh = b.dataset.ch; renderRtPanel(); };
+  for (const b of P.querySelectorAll("#rtHslPart button")) b.onclick = () => { rt.hslPart = b.dataset.part; renderRtPanel(); };
+  wireCurve();
   for (const c of P.querySelectorAll("input[data-sw]")) c.onchange = () => {
     const k = c.dataset.sw;
     // Switches that stand for an amount use a fixed natural strength.
@@ -331,6 +600,9 @@ function wireRtPanel() {
     e.preventDefault(); e.stopPropagation();
     const id = b.dataset.reset, d = rtDefaults();
     if (id === "bg") { rt.s.background = "keep"; rt.s.bgBlur = d.bgBlur; rt.s.bgColor = d.bgColor; }
+    else if (DEV_GROUP_KEYS[id]) { for (const k of DEV_GROUP_KEYS[id]) rt.s.dev[k] = structuredClone(d.dev[k]); }
+    else if (id === "match") { rt.s.look = ""; rt.s.lookAmount = 100; }
+    else if (id === "export") { /* nothing to reset */ }
     else {
       for (const t of RT_TABS) for (const g of t.groups) if (g.id === id) for (const k of rtGroupKeys(g)) rt.s[k] = d[k];
       if (id === "color") { rt.look = "Gốc"; rt.s.look = ""; rt.s.lookAmount = 100; }
@@ -339,7 +611,7 @@ function wireRtPanel() {
   };
   for (const b of P.querySelectorAll("[data-p]")) {
     const p = rt.info.presets[+b.dataset.p];
-    b.onclick = () => { rt.s = Object.assign(rtDefaults(), p.settings); rt.pro = true; rt.look = ""; renderRtPanel(); rtRender(); toast(`Đang dùng cài đặt «${esc(p.name)}».`); };
+    b.onclick = () => { rt.s = Object.assign(rtDefaults(), structuredClone(p.settings)); rt.pro = true; rt.look = ""; renderRtPanel(); rtRender(); toast(`Đang dùng cài đặt «${esc(p.name)}».`); };
     b.oncontextmenu = async (e) => {
       e.preventDefault();
       if (!(await ask(`Xoá cài đặt «${p.name}»?`, { ok: "Xoá" }))) return;
@@ -703,7 +975,7 @@ function rtClip() {
 }
 
 function rtCopy() {
-  rt.clip = { settings: Object.assign({}, rt.s), look: rt.look, audience: rt.audience };
+  rt.clip = { settings: structuredClone(rt.s), look: rt.look, audience: rt.audience };
   try { localStorage.setItem(RT_CLIP, JSON.stringify(rt.clip)); } catch (_) { /* storage off */ }
   $("btnPasteRt").hidden = false;
   toast("Đã sao chép cài đặt chỉnh ảnh. Ở lưới ảnh, tích các ảnh khác rồi bấm <b>Ctrl+V</b> (hoặc nút «Dán chỉnh ảnh») để chỉnh và lưu các ảnh đó. Ở đây, Ctrl+V dùng lại cài đặt này.", 9000);
@@ -713,7 +985,7 @@ function rtCopy() {
 function rtPasteHere() {
   const c = rtClip();
   if (!c) { toast("Chưa sao chép cài đặt nào: bấm Ctrl+C (hoặc «Sao chép») ở ảnh đã chỉnh ưng ý trước."); return; }
-  rt.s = Object.assign(rtDefaults(), c.settings);
+  rt.s = Object.assign(rtDefaults(), structuredClone(c.settings));
   rt.look = c.look || "Gốc";
   if (c.audience && RT_AUDIENCE[c.audience]) rt.audience = c.audience;
   renderRtPanel();
@@ -850,3 +1122,11 @@ function wireRtZoom() {
   else window.addEventListener("resize", relayout);
 }
 wireRetouch();
+
+/** Keep a colour-grading zone's swatch in step with its sliders. */
+function rtZoneDot(inp) {
+  const z = inp.closest(".rtzone");
+  if (!z) return;
+  const k = inp.dataset.k.split(".")[1], g = rt.s.dev[k];
+  z.querySelector("i").style.background = `hsl(${g[0]} ${Math.min(100, g[1] * 2)}% 50%)`;
+}

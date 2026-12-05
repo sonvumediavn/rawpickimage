@@ -34,6 +34,8 @@ struct State {
     inpaint: Mutex<Option<Arc<retouch::FaceAi>>>,
     /// Learned looks read so far: the table, and the one for skin when it was learned apart.
     looks: Mutex<std::collections::HashMap<String, LookTables>>,
+    /// Colour matches from one sample photo read so far.
+    styles: Mutex<std::collections::HashMap<String, Arc<rawpick_core::develop::Style>>>,
     /// Newest preview asked for: older ones still running give up.
     ticket: AtomicU32,
     /// The photo at full size for the zoomed-in view, and the newest such ask.
@@ -370,8 +372,36 @@ pub fn op_looks(app: &App) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
+    for n in op_styles(app) {
+        if !v.contains(&n) {
+            v.push(n);
+        }
+    }
     v.sort_by_key(|s| s.to_lowercase());
     v
+}
+
+/// A colour match from one sample: "<name>.style.json", with "<name>.style.jpg" to show.
+const STYLE_SUFFIX: &str = ".style.json";
+
+/// Names of the colour matches learned from one sample photo, A→Z.
+pub fn op_styles(app: &App) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(looks_dir(app))
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(STYLE_SUFFIX).map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    v.sort_by_key(|s| s.to_lowercase());
+    v
+}
+
+fn style_of(app: &App, name: &str) -> Option<Arc<rawpick_core::develop::Style>> {
+    let mut m = st().styles.lock().unwrap();
+    if let Some(s) = m.get(name) {
+        return Some(s.clone());
+    }
+    let s: rawpick_core::develop::Style = serde_json::from_slice(&std::fs::read(looks_dir(app).join(format!("{name}{STYLE_SUFFIX}"))).ok()?).ok()?;
+    let s = Arc::new(s);
+    m.insert(name.to_string(), s.clone());
+    Some(s)
 }
 
 /// The tables of a look, read once.
@@ -388,6 +418,12 @@ fn look_lut(app: &App, name: &str) -> Option<LookTables> {
 
 /// The look named in the settings, ready to render.
 fn with_look(app: &App, mut s: Settings) -> Settings {
+    s.style = if s.look.is_empty() { None } else { style_of(app, &s.look) };
+    if s.style.is_some() {
+        s.lut = None;
+        s.lut_skin = None;
+        return s;
+    }
     let l = if s.look.is_empty() { None } else { look_lut(app, &s.look) };
     s.lut = l.as_ref().map(|l| l.0.clone());
     s.lut_skin = l.and_then(|l| l.1);
@@ -516,7 +552,10 @@ pub fn op_delete_look(app: &App, name: &str) -> Result<Vec<String>, String> {
     let name = look_name(name)?;
     let _ = std::fs::remove_file(looks_dir(app).join(format!("{name}.cube")));
     let _ = std::fs::remove_file(looks_dir(app).join(format!("{name}{SKIN_SUFFIX}.cube")));
+    let _ = std::fs::remove_file(looks_dir(app).join(format!("{name}{STYLE_SUFFIX}")));
+    let _ = std::fs::remove_file(looks_dir(app).join(format!("{name}.style.jpg")));
     st().looks.lock().unwrap().remove(&name);
+    st().styles.lock().unwrap().remove(&name);
     Ok(op_looks(app))
 }
 
@@ -527,6 +566,8 @@ pub struct Info {
     faces_ok: bool,
     presets: serde_json::Value,
     looks: Vec<String>,
+    /// Which of `looks` are colour matches from one sample photo, with the sample to show.
+    styles: Vec<StyleInfo>,
     defaults: Settings,
     quick: Settings,
 }
@@ -538,6 +579,7 @@ pub fn op_info(app: &Arc<App>) -> Info {
         faces_ok: detector(app).is_some(),
         presets: op_presets(app),
         looks: op_looks(app),
+        styles: style_infos(app),
         defaults: Settings::default(),
         quick: Settings::quick(),
     }
@@ -901,4 +943,113 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
 
 fn export_err(e: &std::io::Error) -> String {
     rawpick_core::export::explain_io(e)
+}
+
+// ------------------------------------------------------------------ Camera Raw panels, colour match
+
+#[derive(Serialize)]
+pub struct StyleInfo {
+    name: String,
+    /// The sample photo, small (for the chip's tooltip / preview).
+    thumb: Option<String>,
+    /// The sample had faces: skin is matched on its own.
+    skin: bool,
+}
+
+fn style_infos(app: &App) -> Vec<StyleInfo> {
+    op_styles(app)
+        .into_iter()
+        .map(|n| {
+            let t = looks_dir(app).join(format!("{n}.style.jpg"));
+            let skin = style_of(app, &n).map(|s| s.skin.is_some()).unwrap_or(false);
+            StyleInfo { thumb: t.exists().then(|| t.display().to_string()), name: n, skin }
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+pub struct StyleReport {
+    name: String,
+    looks: Vec<String>,
+    styles: Vec<StyleInfo>,
+    skin: bool,
+}
+
+/// Learn a colour match from ONE sample photo (any photo: someone else's, a screenshot, a RAW).
+pub fn op_learn_style(app: &Arc<App>, path: &str, name: &str) -> Result<StyleReport, String> {
+    let name = look_name(name)?;
+    let p = Path::new(path);
+    let pv = preview::load(p, PREVIEW_LONG).map_err(|e| format!("Không mở được ảnh mẫu: {e:#}"))?;
+    let img = if pv.rgb.width().max(pv.rgb.height()) > PREVIEW_LONG { metrics::resize_long(&pv.rgb, PREVIEW_LONG) } else { pv.rgb };
+    let faces = faces_of(app, &img);
+    let skin = parser(app).and_then(|pa| retouch::skin_map(&img, &faces, &pa));
+    let f = skin.as_ref().map(|m| move |x: u32, y: u32| m.get_pixel(x.min(m.width() - 1), y.min(m.height() - 1))[0] as f32 / 255.0);
+    let style = match &f {
+        Some(f) => rawpick_core::develop::measure(&img, Some(f as &dyn Fn(u32, u32) -> f32)),
+        None => rawpick_core::develop::measure(&img, None),
+    };
+    let dir = looks_dir(app);
+    write_atomic(&dir.join(format!("{name}{STYLE_SUFFIX}")), &serde_json::to_vec_pretty(&style).map_err(|e| e.to_string())?)?;
+    let thumb = metrics::resize_long(&img, 360);
+    write_atomic(&dir.join(format!("{name}.style.jpg")), &metrics::encode_jpeg(&thumb, 88).map_err(|e| format!("{e:#}"))?)?;
+    // A .cube of the same name would hide behind the match: remove it.
+    let _ = std::fs::remove_file(dir.join(format!("{name}.cube")));
+    let _ = std::fs::remove_file(dir.join(format!("{name}{SKIN_SUFFIX}.cube")));
+    st().looks.lock().unwrap().remove(&name);
+    st().styles.lock().unwrap().remove(&name);
+    Ok(StyleReport { skin: style.skin.is_some(), name, looks: op_looks(app), styles: style_infos(app) })
+}
+
+/// The photo the preview shows (1600 px), loaded if needed.
+fn preview_img(app: &App, id: u32, idx: usize) -> Result<image::RgbImage, String> {
+    let (path, _) = photo_path(app, id, idx)?;
+    if let Some(c) = st().cache.lock().unwrap().as_ref() {
+        if c.path == path {
+            return Ok(c.img.clone());
+        }
+    }
+    let pv = preview::load(&path, PREVIEW_LONG).map_err(|e| format!("{e:#}"))?;
+    Ok(if pv.rgb.width().max(pv.rgb.height()) > PREVIEW_LONG { metrics::resize_long(&pv.rgb, PREVIEW_LONG) } else { pv.rgb })
+}
+
+/// «Tự động» like Lightroom's Auto, for this photo.
+pub fn op_auto(app: &Arc<App>, id: u32, idx: usize) -> Result<rawpick_core::develop::Develop, String> {
+    Ok(rawpick_core::develop::auto(&preview_img(app, id, idx)?))
+}
+
+/// The colour match in the settings, worked out for this photo, as sliders (at its strength).
+pub fn op_style_sliders(app: &Arc<App>, id: u32, idx: usize, s: Settings) -> Result<rawpick_core::develop::Develop, String> {
+    let s = with_look(app, s);
+    let Some(style) = s.style.clone() else { return Err("Màu đang dùng không phải màu bắt chước từ ảnh mẫu".into()) };
+    let img = preview_img(app, id, idx)?;
+    Ok(rawpick_core::develop::fit(&img, &style, None).scaled(s.look_amount / 100.0))
+}
+
+/// Save the colour settings as a Lightroom / Camera Raw preset (.xmp) or a 3D LUT (.cube) at
+/// `path`. A colour match is worked out for this photo and included.
+pub fn op_export_preset(app: &Arc<App>, id: u32, idx: usize, s: Settings, path: &str, name: &str) -> Result<String, String> {
+    let s = with_look(app, s);
+    let mut d = s.dev.clone();
+    if let Some(style) = s.style.clone() {
+        let img = preview_img(app, id, idx)?;
+        d = rawpick_core::develop::fit(&img, &style, None).scaled(s.look_amount / 100.0).plus(&d);
+    }
+    let p = Path::new(path);
+    let cube = p.extension().map(|e| e.eq_ignore_ascii_case("cube")).unwrap_or(false);
+    let text = if cube {
+        let mut lut = rawpick_core::develop::to_lut(&d, 33);
+        // A learned table goes first, like in the app.
+        if let Some(l) = &s.lut {
+            let a = s.look_amount / 100.0;
+            for v in lut.d.iter_mut() {
+                let o = l.at(*v);
+                *v = [v[0] + (o[0] - v[0]) * a, v[1] + (o[1] - v[1]) * a, v[2] + (o[2] - v[2]) * a];
+            }
+        }
+        lut.to_cube(name)
+    } else {
+        rawpick_core::develop::to_xmp(&d, name)
+    };
+    std::fs::write(p, text).map_err(|e| format!("Không ghi được {}: {e}", p.display()))?;
+    Ok(p.display().to_string())
 }

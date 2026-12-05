@@ -2474,6 +2474,10 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
         "retouch_learn_look" => json(retouch_ui::op_learn_look(app, &need(a.source, "source")?, &need(a.dest, "dest")?, &need(a.name, "name")?)?),
         "retouch_import_look" => json(retouch_ui::op_import_look(app, &need(a.path, "path")?)?),
+        "retouch_learn_style" => json(retouch_ui::op_learn_style(app, &need(a.path, "path")?, &need(a.name, "name")?)?),
+        "retouch_auto" => json(retouch_ui::op_auto(app, need(a.id, "id")?, need(a.idx, "idx")?)?),
+        "retouch_style_sliders" => json(retouch_ui::op_style_sliders(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default())?),
+        "retouch_export_preset" => json(retouch_ui::op_export_preset(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), &need(a.path, "path")?, &need(a.name, "name")?)?),
         "retouch_delete_look" => json(retouch_ui::op_delete_look(app, &need(a.name, "name")?)?),
         "list_dir" => json(web::list_dir(a.path.as_deref())?),
         "open_path" => {

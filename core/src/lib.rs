@@ -26,6 +26,7 @@ pub mod retouch;
 pub mod denoise;
 pub mod fabric;
 pub mod lut;
+pub mod develop;
 pub mod post;
 pub mod mesh;
 pub mod chat;

@@ -406,3 +406,17 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .rtmylooks { align-items: center; }
 .chip.learned { border-style: dashed; }
 .rtlookbtns { display: flex; gap: 6px; margin: 6px 0 2px; flex-wrap: wrap; }
+
+/* «Màu kiểu Camera Raw» */
+.rtsl.trk-temp input { accent-color: #c98a2b; background: linear-gradient(90deg, #4a7fd6, #ddd, #e0a43a); border-radius: 4px; height: 6px; }
+.rtsl.trk-tint input { accent-color: #b04fb0; background: linear-gradient(90deg, #3cb44b, #ddd, #d63fa6); border-radius: 4px; height: 6px; }
+.rtsl.trk-band input { accent-color: var(--band); background: linear-gradient(90deg, color-mix(in srgb, var(--band) 25%, #888), var(--band)); border-radius: 4px; height: 6px; }
+.rtsl.trk-hue input { background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); border-radius: 4px; height: 6px; }
+#rtCurve { width: 100%; max-width: 260px; aspect-ratio: 1; border: 1px solid var(--line); border-radius: 6px; touch-action: none; cursor: crosshair; justify-self: center; }
+.rtzone { display: grid; gap: 4px; padding: 6px 0; border-bottom: 1px dashed var(--line); }
+.rtzone b { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.rtzone b i { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--line); display: inline-block; }
+.chip.style { display: inline-flex; align-items: center; gap: 4px; padding-left: 3px; }
+.chip.style img { width: 22px; height: 22px; object-fit: cover; border-radius: 50%; }
+.rtsl.trk-temp input, .rtsl.trk-tint input, .rtsl.trk-band input, .rtsl.trk-hue input { -webkit-appearance: none; appearance: none; margin: 6px 0; }
+.rtsl.trk-temp input::-webkit-slider-thumb, .rtsl.trk-tint input::-webkit-slider-thumb, .rtsl.trk-band input::-webkit-slider-thumb, .rtsl.trk-hue input::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 1px solid #333; box-shadow: 0 0 2px rgba(0,0,0,.6); cursor: pointer; }
