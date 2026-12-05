@@ -1085,11 +1085,17 @@ fn ahead() -> &'static Mutex<Vec<((PathBuf, u32), (image::RgbImage, (u32, u32)))
 /// developed from their sensor data (all highlights and colours the camera recorded); when the
 /// RAW decoder does not know a camera, its embedded JPEG is used as before.
 fn load_retouch(path: &Path, long: u32) -> Result<(image::RgbImage, (u32, u32)), String> {
-    if let Some(i) = ahead().lock().unwrap().iter().position(|(k, _)| k.0 == path && k.1 == long) {
-        let (_, v) = ahead().lock().unwrap().remove(i);
-        return Ok(v);
+    // Taken out under one lock, in its own block: a guard made in an `if let` condition lives
+    // through the whole body, so locking `ahead` again in there never returned (and the
+    // preview, which calls this holding the cache, froze every later preview with it).
+    let read = {
+        let mut a = ahead().lock().unwrap();
+        a.iter().position(|(k, _)| k.0 == path && k.1 == long).map(|i| a.remove(i).1)
+    };
+    match read {
+        Some(v) => Ok(v),
+        None => read_retouch(path, long),
     }
-    read_retouch(path, long)
 }
 
 fn read_retouch(path: &Path, long: u32) -> Result<(image::RgbImage, (u32, u32)), String> {
