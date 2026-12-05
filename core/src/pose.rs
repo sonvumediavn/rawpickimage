@@ -61,6 +61,13 @@ pub struct Skeleton {
     pub conf: f32,
 }
 
+impl Skeleton {
+    /// The same body on the photo scaled by `f`.
+    pub fn scaled(&self, f: f32) -> Skeleton {
+        Skeleton { pts: self.pts.iter().map(|p| Point { x: p.x * f, y: p.y * f, ..*p }).collect(), conf: self.conf }
+    }
+}
+
 /// What the pose says about one person (kept with the face, cached).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Body {

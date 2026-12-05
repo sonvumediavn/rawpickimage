@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod web;
+mod retouch_ui;
 
 /// Long side of the preview shown at fit size.
 const BIG_LONG: u32 = 2560;
@@ -2405,6 +2406,11 @@ struct Args {
     yes_live: Option<bool>,
     auto: Option<bool>,
     long_side: Option<u32>,
+    settings: Option<rawpick_core::retouch::Settings>,
+    presets: Option<serde_json::Value>,
+    draft: bool,
+    /// «Chỉnh ảnh» zoomed in: the untouched photo instead of the edit.
+    before: bool,
 }
 
 fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
@@ -2460,6 +2466,21 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "set_mark" => json(op_set_mark(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, &need(a.mark, "mark")?, a.yes)?),
         "set_eyes" => json(op_set_eyes(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, a.open)?),
         "big_preview" => json(op_big_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.full)?),
+        "retouch_info" => json(retouch_ui::op_info(app)),
+        "retouch_preview" => json(retouch_ui::op_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), a.draft)?),
+        "retouch_detail" => json(retouch_ui::op_detail(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), need(a.crop, "crop")?, a.long_side.unwrap_or(2000), a.before)?),
+        "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
+        "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95))?),
+        "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
+        "retouch_learn_look" => json(retouch_ui::op_learn_look(app, &need(a.source, "source")?, &need(a.dest, "dest")?, &need(a.name, "name")?)?),
+        "retouch_import_look" => json(retouch_ui::op_import_look(app, &need(a.path, "path")?)?),
+        "retouch_learn_style" => json(retouch_ui::op_learn_style(app, &need(a.path, "path")?, &need(a.name, "name")?)?),
+        "retouch_learn_style_from" => json(retouch_ui::op_learn_style_from(app, need(a.id, "id")?, need(a.idx, "idx")?, &need(a.name, "name")?)?),
+        "retouch_prefetch" => json(retouch_ui::op_prefetch(app, need(a.id, "id")?, need(a.idxs, "idxs")?)?),
+        "retouch_auto" => json(retouch_ui::op_auto(app, need(a.id, "id")?, need(a.idx, "idx")?)?),
+        "retouch_style_sliders" => json(retouch_ui::op_style_sliders(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default())?),
+        "retouch_export_preset" => json(retouch_ui::op_export_preset(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), &need(a.path, "path")?, &need(a.name, "name")?)?),
+        "retouch_delete_look" => json(retouch_ui::op_delete_look(app, &need(a.name, "name")?)?),
         "list_dir" => json(web::list_dir(a.path.as_deref())?),
         "open_path" => {
             let p = need(a.path, "path")?;

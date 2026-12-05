@@ -871,6 +871,8 @@ function renderSel() {
   $("selAll").indeterminate = n > 0 && n < all;
   $("selBar").hidden = !n;
   $("selCount").textContent = `Đã tích ${n} ảnh`;
+  // retouch.js loads after this file.
+  $("btnPasteRt").hidden = !(typeof rtClip === "function" && rtClip());
   renderLive();
 }
 
@@ -1096,6 +1098,8 @@ function wireResults() {
     if (!$("chat").hidden && $("chat").contains(e.target)) return;
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === "a") { e.preventDefault(); tickAll(true); return; }
+    // Ctrl+V: the retouch settings copied in «Chỉnh ảnh» on the ticked photos.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === "KeyV" || k === "v") && typeof rtClip === "function" && rtClip()) { e.preventDefault(); rtPasteSel(); return; }
     if (!st.sel.size || e.ctrlKey || e.metaKey || e.altKey) return;
     if (k === "escape") tickAll(false);
     else if (k === "p") bulkDecide("selected");

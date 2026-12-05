@@ -54,8 +54,9 @@ impl MeshModel {
         Ok(Self { mesh, blend })
     }
 
-    /// Measure the face in `bbox` (x, y, w, h in `img` pixels).
-    pub fn measure(&self, img: &RgbImage, bbox: [f32; 4]) -> Option<Shape> {
+    /// The 478 mesh points (468 face + 10 iris) of the face in `bbox` (x, y, w, h in `img`
+    /// pixels), in picture pixels; None when the box holds no face.
+    pub fn points(&self, img: &RgbImage, bbox: [f32; 4]) -> Option<Vec<(f32, f32)>> {
         use tract_onnx::prelude::*;
         let [x, y, w, h] = bbox;
         if w < MIN_FACE {
@@ -91,7 +92,14 @@ impl MeshModel {
         if pts.len() < 478 * 3 {
             return None;
         }
-        let at = |i: usize| (x0 + pts[i * 3] * k, y0 + pts[i * 3 + 1] * k);
+        Some((0..478).map(|i| (x0 + pts[i * 3] * k, y0 + pts[i * 3 + 1] * k)).collect())
+    }
+
+    /// Measure the face in `bbox` (x, y, w, h in `img` pixels).
+    pub fn measure(&self, img: &RgbImage, bbox: [f32; 4]) -> Option<Shape> {
+        use tract_onnx::prelude::*;
+        let pts = self.points(img, bbox)?;
+        let at = |i: usize| pts[i];
         let d = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
         let lips = d(at(13), at(14)) / d(at(78), at(308)).max(1.0);
         let sub: Tensor = tract_ndarray::Array3::<f32>::from_shape_fn((1, 146, 2), |(_, i, j)| {
