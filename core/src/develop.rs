@@ -1371,7 +1371,8 @@ mod tests {
     fn fit_moves_toward_the_sample() {
         // Sample: warm and bright. Photo: cool and dark.
         let warm = RgbImage::from_fn(80, 60, |x, y| {
-            let v = 120 + (x + y) as u8;
+            // x + y reaches 138: add as u32 and clip, or a test build overflows the u8.
+            let v = (120 + x + y).min(255) as u8;
             image::Rgb([v.saturating_add(25), v, v.saturating_sub(20)])
         });
         let cool = RgbImage::from_fn(80, 60, |x, y| {
