@@ -364,26 +364,7 @@ pub fn collect_with(dir: &Path, recursive: bool, skip_ours: bool) -> std::io::Re
             }
         }
     }
-    let mut groups: std::collections::BTreeMap<(PathBuf, String), Vec<PathBuf>> = Default::default();
-    for p in all {
-        let ext = preview::ext_of(&p);
-        if !(preview::is_supported(&p) || ext == "xmp") {
-            continue;
-        }
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-        groups.entry((p.parent().unwrap_or(dir).to_path_buf(), stem)).or_default().push(p);
-    }
-    let mut out = vec![];
-    for (_, mut files) in groups {
-        files.sort();
-        // Prefer a JPEG twin for scoring (full-size, no container to parse), else the RAW.
-        let jpeg = files.iter().find(|p| matches!(preview::ext_of(p).as_str(), "jpg" | "jpeg"));
-        let raw = files.iter().find(|p| preview::is_raw(p));
-        let other = files.iter().find(|p| preview::is_supported(p));
-        if let Some(main) = jpeg.or(raw).or(other) {
-            out.push((main.clone(), files.clone()));
-        }
-    }
+    let mut out = group_shots(all, dir);
     // The same photo copied into a subfolder (a set of picks Sơn copied out earlier): count it
     // once, where it sits highest in the folder tree. Same file name and same size is a copy;
     // an edited copy differs in size and stays.
@@ -396,6 +377,73 @@ pub fn collect_with(dir: &Path, recursive: bool, skip_ours: bool) -> std::io::Re
     });
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+fn stem_key(p: &Path) -> String {
+    p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Files of one shot (same folder + stem) together, with the file used for scoring first in
+/// each pair; files that are neither pictures nor XMP sidecars are left out.
+fn group_shots(all: Vec<PathBuf>, dir: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut groups: std::collections::BTreeMap<(PathBuf, String), Vec<PathBuf>> = Default::default();
+    for p in all {
+        let ext = preview::ext_of(&p);
+        if !(preview::is_supported(&p) || ext == "xmp") {
+            continue;
+        }
+        let stem = stem_key(&p);
+        groups.entry((p.parent().unwrap_or(dir).to_path_buf(), stem)).or_default().push(p);
+    }
+    let mut out = vec![];
+    for (_, mut files) in groups {
+        files.sort();
+        files.dedup();
+        // Prefer a JPEG twin for scoring (full-size, no container to parse), else the RAW.
+        let jpeg = files.iter().find(|p| matches!(preview::ext_of(p).as_str(), "jpg" | "jpeg"));
+        let raw = files.iter().find(|p| preview::is_raw(p));
+        let other = files.iter().find(|p| preview::is_supported(p));
+        if let Some(main) = jpeg.or(raw).or(other) {
+            out.push((main.clone(), files.clone()));
+        }
+    }
+    out
+}
+
+/// Shots of photos picked one by one (not a whole folder): each comes with its twins of the same
+/// name in its folder (RAW + JPEG, XMP), as a folder scan groups them, so an export still takes
+/// the RAW along. Files that are not pictures are left out. Sorted by path.
+pub fn collect_files(files: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    // Folder -> the stems picked there, and the picked files themselves.
+    let mut wanted: std::collections::BTreeMap<PathBuf, (std::collections::BTreeSet<String>, Vec<PathBuf>)> = Default::default();
+    for f in files.iter().filter(|f| f.is_file() && preview::is_supported(f)) {
+        let dir = f.parent().map(Path::to_path_buf).unwrap_or_default();
+        let e = wanted.entry(dir).or_default();
+        e.0.insert(stem_key(f));
+        e.1.push(f.clone());
+    }
+    let mut all = vec![];
+    for (dir, (stems, picked)) in wanted {
+        let before = all.len();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let p = e.path();
+                if !name.starts_with('.') && stems.contains(&stem_key(&p)) && p.is_file() {
+                    all.push(p);
+                }
+            }
+        }
+        // The picked files always count, even when the folder can't be listed.
+        for f in picked {
+            if !all[before..].contains(&f) {
+                all.push(f);
+            }
+        }
+    }
+    let mut out = group_shots(all, Path::new(""));
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// Re-decide the eyes in an analysed photo with Sơn's corrections (no pixels needed).

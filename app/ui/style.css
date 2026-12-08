@@ -88,6 +88,8 @@ kbd { font-family: var(--f-mono); font-size: 10.5px; color: var(--dim); margin-l
 .stat span { color: var(--muted); font-size: 13px; }
 .stat.pick b { color: var(--pencil); }
 .summary .meta { flex-basis: 100%; margin: 0; }
+.summary .addsrc { margin-left: 10px; white-space: nowrap; }
+.summary .addsrc .btn.sm { padding: 1px 8px; }
 
 .suggest { background: var(--surface); border: 1px solid var(--mid); border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-size: 13px; }
 .suggest ul { margin: 6px 0 0; padding-left: 18px; }

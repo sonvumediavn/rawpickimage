@@ -16,10 +16,11 @@
 
     <section class="sec">
       <div class="drop" id="drop" tabindex="0" role="button">
-        <strong>Thả thư mục ảnh vào đây</strong>
-        <small>hoặc bấm để chọn · mỗi thư mục một phiên · RAW (CR3, NEF, ARW, RAF, DNG…) và JPEG</small>
+        <strong>Thả thư mục hoặc ảnh vào đây</strong>
+        <small>hoặc bấm để chọn thư mục · thả nhiều thư mục cùng lúc là lọc chung một phiên · RAW (CR3, NEF, ARW, RAF, DNG…) và JPEG</small>
       </div>
       <div class="row2">
+        <button class="btn" id="btnPickPhotos" title="Mở vài ảnh lẻ thay vì cả thư mục (giữ Ctrl hoặc Shift để chọn nhiều ảnh). Phiên đang có ảnh thì app hỏi thêm vào phiên đó hay mở phiên mới.">Chọn ảnh lẻ…</button>
         <button class="btn" id="btnCard">Chép từ thẻ nhớ…</button>
         <button class="btn" id="btnConvertTop" title="Ảnh điện thoại (HEIC/HEIF của iPhone…) không mở được trên máy tính? Chọn thư mục ảnh, app đổi hết sang JPG vào thư mục mới bên cạnh, ảnh gốc giữ nguyên.">Đổi đuôi ảnh (HEIC → JPG)…</button>
         <button class="btn" id="btnStarCopy" title="Chép ngay các ảnh bạn gắn sao trên máy ảnh, lấy thẳng từ thẻ nhớ hoặc thư mục, không cần đợi AI chấm">★ Chép nhanh ảnh gắn sao…</button>
@@ -121,12 +122,13 @@
 
     <div class="empty" id="empty">
       <div>
-        <p class="big">Thả thư mục ảnh sự kiện vào đây.</p>
+        <p class="big">Thả thư mục ảnh sự kiện (hoặc vài ảnh lẻ) vào đây.</p>
         <p class="note err" id="emptyErr" hidden></p>
         <p class="note live" id="emptyLive" hidden></p>
         <p><button class="btn primary" id="btnPickMain">Chọn thư mục cho phiên này…</button>
+          <button class="btn" id="btnPickMainPhotos" title="Giữ Ctrl hoặc Shift để chọn nhiều ảnh">Chọn ảnh lẻ…</button>
           <button class="btn" id="btnLiveMain" title="Cho sự kiện đang diễn ra: chọn thư mục bạn chép ảnh vào (thẻ nhớ, ảnh Wi-Fi từ máy ảnh). Thư mục trống cũng được. Ảnh mới vào là app tự lọc, và có thể tự gửi ảnh chọn lên Google Drive để đăng fanpage.">● Theo dõi thư mục trực tiếp…</button></p>
-        <p>Mỗi phiên lọc một thư mục. Bấm <b>+ Phiên mới</b> để mở thêm thư mục khác, hoặc kéo nhiều thư mục vào cùng lúc. Các phiên được phân tích lần lượt để máy không bị chậm, và tự mở lại khi bật ứng dụng.</p>
+        <p>Một phiên lọc chung được nhiều thư mục (ví dụ ảnh máy 1 và máy 2 của cùng sự kiện) và ảnh lẻ: chọn nhiều thư mục cùng lúc, kéo thả chúng vào, hoặc bấm <b>+ Thư mục…</b>, <b>+ Ảnh lẻ…</b> ở đầu kết quả để thêm sau. Bấm <b>+ Phiên mới</b> để lọc riêng một sự kiện khác. Các phiên được phân tích lần lượt để máy không bị chậm, và tự mở lại khi bật ứng dụng.</p>
         <p>SonVu Raw Pick đọc ảnh xem trước nhúng trong file RAW nên chạy nhanh cả trên máy không có card đồ hoạ. Ảnh được chấm điểm theo phơi sáng, độ nét, bố cục, màu, nhiễu và người (mắt nhắm, mặt mờ), rồi chia vào <b>Đã chọn</b>, <b>Cần xem lại</b> và <b>Bị loại</b>.</p>
         <p class="note" id="faceWarn" hidden></p>
       </div>

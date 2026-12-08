@@ -98,6 +98,81 @@ pub fn analyze_all(source: &Path, recursive: bool, analyzer: &Analyzer, work: Op
     analyze_groups(groups, analyzer, work, p, "Đang phân tích ảnh")
 }
 
+/// Shots found in some sources, grouped by the folder whose cache they use.
+pub type Parts = Vec<(PathBuf, Vec<(PathBuf, Vec<PathBuf>)>)>;
+
+/// A source that is one photo (not a folder): a picture file, or a missing path that looks like one.
+pub fn is_single_photo(p: &Path) -> bool {
+    !p.is_dir() && crate::preview::is_supported(p)
+}
+
+/// Every shot of a session's sources (whole folders and photos picked one by one), split by the
+/// folder whose cache it uses: a folder its own, a single photo the folder it sits in (opening
+/// that folder later is then instant too). A shot found twice counts once, where it is found
+/// first: the same path, or the same file name and size (a copy in another folder). Sources that
+/// no longer exist are skipped.
+pub fn collect_sources(sources: &[PathBuf], recursive: bool) -> Result<Parts> {
+    let mut parts: Parts = vec![];
+    fn add(parts: &mut Parts, home: PathBuf, groups: Vec<(PathBuf, Vec<PathBuf>)>) {
+        match parts.iter_mut().find(|(h, _)| *h == home) {
+            Some((_, g)) => g.extend(groups),
+            None => parts.push((home, groups)),
+        }
+    }
+    let mut singles = vec![];
+    for s in sources {
+        if s.is_dir() {
+            add(&mut parts, s.clone(), analyze::collect(s, recursive)?);
+        } else if s.is_file() {
+            singles.push(s.clone());
+        }
+    }
+    for g in analyze::collect_files(&singles) {
+        let home = g.0.parent().map(Path::to_path_buf).unwrap_or_default();
+        add(&mut parts, home, vec![g]);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut copies = std::collections::HashSet::new();
+    for (_, groups) in parts.iter_mut() {
+        groups.retain(|(p, _)| {
+            if !seen.insert(p.clone()) {
+                return false;
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            size == 0 || copies.insert((name, size))
+        });
+    }
+    parts.retain(|(_, g)| !g.is_empty());
+    Ok(parts)
+}
+
+/// Analyse every source of a session in one go (see [`collect_sources`]), each part with the
+/// cache and thumbnails of its own work folder under `data_dir`. Progress counts all the shots.
+pub fn analyze_sources(sources: &[PathBuf], recursive: bool, analyzer: &mut Analyzer, data_dir: &Path, p: &Progress) -> Result<(Vec<Item>, Timing)> {
+    let t0 = Instant::now();
+    let parts = collect_sources(sources, recursive)?;
+    let total: usize = parts.iter().map(|(_, g)| g.len()).sum();
+    let (mut items, mut hits, mut base) = (vec![], 0, 0);
+    for (home, groups) in parts {
+        let work = work_dir(data_dir, &home);
+        let thumbs = work.join("thumbs");
+        std::fs::create_dir_all(&thumbs)?;
+        analyzer.thumbs_dir = Some(thumbs);
+        let n = groups.len();
+        let step = move |k: usize, _: usize, stage: &str| (p.on_step)(base + k, total, stage);
+        let part = Progress { on_step: &step, cancel: p.cancel };
+        let (mut got, t) = analyze_groups(groups, analyzer, Some(&work), &part, "Đang phân tích ảnh")?;
+        hits += t.from_cache;
+        items.append(&mut got);
+        base += n;
+    }
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    let secs = t0.elapsed().as_secs_f32();
+    let timing = Timing { photos: total, seconds: secs, per_photo_ms: if total > 0 { secs * 1000.0 / total as f32 } else { 0.0 }, from_cache: hits };
+    Ok((items, timing))
+}
+
 /// Analyse shots already grouped by [`analyze::collect`], `stage` names the work in progress.
 pub fn analyze_groups(groups: Vec<(PathBuf, Vec<PathBuf>)>, analyzer: &Analyzer, work: Option<&Path>, p: &Progress, stage: &str) -> Result<(Vec<Item>, Timing)> {
     let t0 = Instant::now();
@@ -311,6 +386,42 @@ mod tests {
         let groups = crate::analyze::collect(&src, true).unwrap();
         assert!(groups.iter().all(|(p, _)| !p.starts_with(src.join("Anh-da-chon"))));
         assert!(gather_selected(&src, &items, &v, "../x", &p).is_err());
+    }
+
+    #[test]
+    fn a_session_holds_several_folders_and_single_photos() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let put = |rel: &str, bytes: &[u8]| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let a = put("show/Cam1/A.JPG", b"a-jpeg");
+        put("show/Cam1/A.NEF", b"a-raw");
+        put("show/Cam1/A.xmp", b"x");
+        let b = put("show/Cam2/B.JPG", b"b-jpeg");
+        let c_raw = put("le/C.CR3", b"c-raw");
+        let c = put("le/C.JPG", b"c-jpeg");
+        let notes = put("le/ghi chu.txt", b"n");
+        let e = put("le/E.JPG", b"e-jpeg");
+        put("le/F.JPG", b"f-jpeg");
+        // The same photo copied into another folder.
+        put("chep/A.JPG", b"a-jpeg");
+
+        // A single photo brings its twins along; files that aren't pictures are left out.
+        let g = analyze::collect_files(&[c_raw.clone(), notes, e.clone()]);
+        assert_eq!(g, vec![(c.clone(), vec![c_raw.clone(), c.clone()]), (e.clone(), vec![e.clone()])]);
+
+        let sources = vec![d.join("show/Cam1"), d.join("show/Cam2"), c_raw.clone(), d.join("chep"), a.clone(), d.join("mat roi")];
+        let parts = collect_sources(&sources, true).unwrap();
+        let homes: Vec<&PathBuf> = parts.iter().map(|(h, _)| h).collect();
+        assert_eq!(homes, vec![&d.join("show/Cam1"), &d.join("show/Cam2"), &d.join("le")], "the copy and the missing folder add nothing");
+        let mains: Vec<&PathBuf> = parts.iter().flat_map(|(_, g)| g.iter().map(|(p, _)| p)).collect();
+        assert_eq!(mains, vec![&a, &b, &c], "each shot once");
+        assert_eq!(parts[0].1[0].1.len(), 3, "RAW, JPEG and XMP of A together");
+        assert!(is_single_photo(&c_raw) && is_single_photo(&d.join("mat/IMG_1.JPG")) && !is_single_photo(&d.join("show")));
     }
 
     #[test]
