@@ -1492,6 +1492,7 @@ fn find_spots(lum: &Plane, mask: &Plane, tm: &Plane, face_w: f32, bl: f32, blb: 
         let dark = base.map2(lum, |b, l| b - l);
         drop_line_bits(&mut hard, &dark, &|i| 0.5 * t.max(ks * gr.d[i]), &spot_mask, face_w);
         spot_pass(&mut hard, face_w);
+        lone_spots(&mut hard, &dark, &spot_mask, &|i| t.max(ks * gr.d[i]), face_w, true);
         let near_kept = box_blur(&hard, (face_w * 0.01).round().max(1.0) as usize);
         let sp = sp.map2(&near_kept, |s, k| if k > 0.0 { s } else { 0.0 });
         // Grow a little so the edge of the spot goes too.
@@ -1598,6 +1599,105 @@ fn drop_touching(m: &mut Plane, touch: &[bool]) {
                     seen[j] = true;
                     stack.push(j);
                 }
+            }
+        }
+    }
+}
+
+/// Keeps only the marks of `hard` that stand alone on clear skin: the ring around each part must
+/// be skin (`skin` ≥ 0.5) with hardly anything else in it about as dark as the mark (`dark` ≥
+/// 0.7 × `th` and ≥ half the mark's own darkness). Long thin bits and specks go too. A bit of a
+/// hair strand, beard stubble, a lash, the edge of a glasses frame or a freckle among freckles
+/// has dark company around it and stays as it is; a pimple or a mole on its own goes. Filling
+/// the others smeared skin colour into hair and frames.
+/// `by_darkness`: the marks were found by how dark they are (the AI finder's red marks need not be).
+fn lone_spots(hard: &mut Plane, dark: &Plane, skin: &Plane, th: &dyn Fn(usize) -> f32, face_w: f32, by_darkness: bool) {
+    // Smaller than this (about a millimetre on the face): a dark pore or a dot along a fine hair,
+    // unless it is very dark (a tiny mole).
+    let tiny = if by_darkness { (face_w * 0.008).round().max(2.0) as usize } else { 0 };
+    let (w, h) = (hard.w, hard.h);
+    let mut seen = vec![false; w * h];
+    let mut stack = vec![];
+    let mut comp = vec![];
+    for s in 0..w * h {
+        if hard.d[s] == 0.0 || seen[s] {
+            continue;
+        }
+        comp.clear();
+        stack.push(s);
+        seen[s] = true;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if hard.d[j] != 0.0 && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        // A bit of a strand is long and thin even when short: a pimple or mole is roundish.
+        let size = (x1 - x0 + 1).max(y1 - y0 + 1);
+        if size < tiny && !comp.iter().any(|&i| dark.d[i] >= 2.0 * th(i)) {
+            for &i in &comp {
+                hard.d[i] = 0.0;
+            }
+            continue;
+        }
+        if size >= 4 {
+            let k = comp.len() as f32;
+            let (mx, my) = (comp.iter().map(|&i| (i % w) as f32).sum::<f32>() / k, comp.iter().map(|&i| (i / w) as f32).sum::<f32>() / k);
+            let (mut sxx, mut syy, mut sxy) = (0f32, 0f32, 0f32);
+            for &i in comp.iter() {
+                let (dx, dy) = ((i % w) as f32 - mx, (i / w) as f32 - my);
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+            let (a, b, c) = (sxx / k + 0.08, syy / k + 0.08, sxy / k);
+            let root = ((a - b) * (a - b) / 4.0 + c * c).sqrt();
+            let (big, small) = ((a + b) / 2.0 + root, ((a + b) / 2.0 - root).max(1e-3));
+            if (big / small).sqrt() > 2.6 {
+                for &i in &comp {
+                    hard.d[i] = 0.0;
+                }
+                continue;
+            }
+        }
+        // The ring: past the mark's own soft edge, about as wide as the mark.
+        let inner = (size / 2).max(2);
+        let outer = inner + size.max(3);
+        let (rx0, ry0, rx1, ry1) = (x0.saturating_sub(outer), y0.saturating_sub(outer), (x1 + outer).min(w - 1), (y1 + outer).min(h - 1));
+        // Dark company counts when it is about as dark as the mark: faint freckles around a dark
+        // mole don't, the rest of a hair strand around a bit of it does.
+        let peak = comp.iter().map(|&i| dark.d[i]).fold(0f32, f32::max);
+        let (mut n, mut bad) = (0usize, 0usize);
+        for y in ry0..=ry1 {
+            for x in rx0..=rx1 {
+                if x + inner >= x0 && x <= x1 + inner && y + inner >= y0 && y <= y1 + inner {
+                    continue;
+                }
+                let j = y * w + x;
+                n += 1;
+                // Another mark of the same kind nearby is fine (acne comes in groups).
+                if hard.d[j] == 0.0 && (skin.d[j] < 0.5 || dark.d[j] >= (0.7 * th(j)).max(0.5 * peak)) {
+                    bad += 1;
+                }
+            }
+        }
+        if n == 0 || bad as f32 > 0.12 * n as f32 {
+            for &i in &comp {
+                hard.d[i] = 0.0;
             }
         }
     }
@@ -1710,6 +1810,9 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
     let around = planes_of(img, l, t, w, h).map(|p| box_blur(&p, r));
     const PAST: f32 = 0.03;
     let parse = g.parse.as_deref();
+    // Skin only, as the skin steps see it: the parser alone let the layer lighten strands of hair
+    // and the edges of glasses frames and beards lying on the face (pale, smeared patches).
+    let skin = skin_tone(img, g).map(|tone| skin_mask(img, g, &tone, (l, t, w, h), None).skin);
     let src = planes_of(img, l, t, w, h);
     // The change the layer asks for, channel by channel.
     let (wu, hu) = (w as usize, h as usize);
@@ -1724,6 +1827,9 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
                     let mut wgt = fy * fade(x, w);
                     if let Some(p) = parse {
                         wgt *= p.at((px as f32 + 0.5, py as f32 + 0.5)).map(|c| (c[P_FACE] + c[P_BODY]).min(1.0)).unwrap_or(0.0);
+                    }
+                    if let Some(sk) = &skin {
+                        wgt *= smoothstep(0.15, 0.6, sk.d[(y * w + x) as usize]);
                     }
                     let mut d = [0f32; 3];
                     if wgt <= 0.002 {
@@ -1882,6 +1988,9 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // What the AI finder marks gets the same test of shape: a glasses frame or a strand of hair
     // is no blemish.
     spot_pass(&mut hard_ai, face_w);
+    let shaped = hard.d.iter().zip(&hard_ai.d).filter(|(a, b)| **a > 0.0 || **b > 0.0).count();
+    lone_spots(&mut hard, &dark, &z.skin, &th, face_w, true);
+    lone_spots(&mut hard_ai, &dark, &z.skin, &th, face_w, false);
     let by_ai = hard_ai.d.iter().zip(hard.d.iter_mut()).filter(|(a, h)| **a > 0.0 && **h == 0.0).map(|(_, h)| *h = 1.0).count();
     if let Some(mut d) = dbg {
         for (i, v) in hard.d.iter().enumerate() {
@@ -1894,7 +2003,7 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     if std::env::var("RT_DEBUG").is_ok() {
         let kk = k.iter().filter(|v| **v > 0.2).count();
         let kmax = k.iter().cloned().fold(0f32, f32::max);
-        eprintln!("ai_blemishes: k>0.2 {kk} (max {kmax:.2}), not near features {before}, spot-like {}, of which only the AI finder saw {by_ai}", hard.d.iter().filter(|v| **v > 0.0).count());
+        eprintln!("ai_blemishes: k>0.2 {kk} (max {kmax:.2}), not near features {before}, spot-like {shaped}, of which only the AI finder saw {by_ai}, alone on clear skin {}", hard.d.iter().filter(|v| **v > 0.0).count());
     }
     let grow = (face_w * 0.012).round().max(2.0) as usize;
     let hole = {
@@ -2116,20 +2225,18 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             let (ey, ecb, ecr) = ycc(chroma_e[0].d[i], chroma_e[1].d[i], chroma_e[2].d[i]);
             let _ = ey;
             if et > 0.0 {
-                // Blotches and redness toward the face's own average colour; a little of the
-                // patchy light too (not the shape of the face).
                 // Only colour blotches (redness, yellow patches) go, toward the skin around them;
                 // light and shade (the shape of the face) stay.
-                let _ = be;
                 cb += ((ecb * 0.85 + tone.abs.0 * 0.15) - cb) * 0.55 * et * m;
                 cr += ((ecr * 0.85 + tone.abs.1 * 0.15) - cr) * 0.6 * et * m;
             }
             if dc > 0.0 {
                 let ue = z.under_eye.d[i] * m;
                 if ue > 0.0 {
-                    // Up to the cheek's brightness, without the purple-brown cast.
+                    // Up to the brightness of the skin right around (not the lit forehead and
+                    // nose, which left a pale patch under the eyes), without the purple-brown cast.
                     let low = lum_low.as_ref().map_or(yy, |p| p.d[i]);
-                    yy += (tone.y_mean - low).max(0.0) * 0.85 * dc * ue;
+                    yy += (be.d[i] - low).max(0.0) * 0.85 * dc * ue;
                     cb += (tone.abs.0 - cb) * 0.6 * dc * ue;
                     cr += (tone.abs.1 - cr) * 0.6 * dc * ue;
                 }
@@ -2169,7 +2276,9 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // Last, the grain: what the steps above flattened of the skin's fine texture comes back to
     // most of it, so the face keeps the same grain as the neck, hands and clothes. Less of it
     // where a wrinkle slider works.
-    let keep = 0.9 - 0.25 * sm;
+    // Pores are what make skin look real (with less of them back the face read as «mất hết chi
+    // tiết»): nearly all of them come back, a little less on a strong smoothing or wrinkle slider.
+    let keep = 1.0 - 0.15 * sm;
     for c in 0..3 {
         let of = box_blur(&out[c], r_t);
         let bf = box_blur(&base[c], r_t);
@@ -2179,8 +2288,8 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 continue;
             }
             let cur = out[c].d[i] - of.d[i];
-            let want = (base[c].d[i] - bf.d[i]) * keep * (1.0 - 0.6 * wr[i]);
-            out[c].d[i] += (want - cur) * m * 0.8;
+            let want = (base[c].d[i] - bf.d[i]) * keep * (1.0 - 0.35 * wr[i]);
+            out[c].d[i] += (want - cur) * m;
         }
     }
     for y in 0..h {
@@ -3222,17 +3331,28 @@ mod tests {
 
     #[test]
     fn ai_skin_evens_out_but_never_past_the_skin_around() {
-        // Even skin with one dark mole in the middle of a face.
+        // Even skin with a darker blotch (still skin) and a dark mole in the middle of a face.
         let mut img = RgbImage::from_fn(400, 400, |x, y| {
             let d = ((x as f32 - 200.0).powi(2) + (y as f32 - 200.0).powi(2)).sqrt();
-            if d < 4.0 { image::Rgb([60, 45, 40]) } else { image::Rgb([200, 160, 140]) }
+            let b = ((x as f32 - 168.0).powi(2) + (y as f32 - 214.0).powi(2)).sqrt();
+            if d < 4.0 {
+                image::Rgb([60, 45, 40])
+            } else if b < 8.0 {
+                image::Rgb([184, 144, 126])
+            } else {
+                image::Rgb([200, 160, 140])
+            }
         });
         let f = RawFace { x: 140.0, y: 130.0, w: 120.0, h: 140.0, score: 0.9, lm: [(170.0, 180.0), (230.0, 180.0), (200.0, 210.0), (175.0, 240.0), (225.0, 240.0)] };
         let g = FaceGeo::new(&f).unwrap();
         let before = img.clone();
         assert!(ai_skin(&mut img, &g, 2.0, &Dodge));
-        // The mole is lighter, the skin around it barely: a strong layer makes no light patch.
-        assert!(img.get_pixel(200, 200)[0] > 90, "mole {:?}", img.get_pixel(200, 200));
+        // The blotch is lighter, the skin around it barely: a strong layer makes no light patch.
+        let blotch = img.get_pixel(168, 214);
+        assert!(blotch[0] >= 190 && blotch[0] <= 207, "blotch {blotch:?}");
+        // A mole is no skin: this step leaves it as it is, for «Khử khuyết điểm» to fill (half
+        // lightened it was a grey smudge, and the same went for hair and frames on the face).
+        assert_eq!(img.get_pixel(200, 200), before.get_pixel(200, 200));
         let skin = img.get_pixel(200, 240);
         assert!(skin[0] as i32 - 200 <= 9 && skin[1] as i32 - 160 <= 9, "skin {skin:?}");
         // Outside the face square nothing moves.
