@@ -120,7 +120,7 @@ const RT_LOOKS = [
 const RT_AUDIENCE = {
   chung: { skinAi: 70, blemish: 45, blemishBody: 30, smooth: 35, evenTone: 35, wrinkleForehead: 30, wrinkleEyes: 30, darkCircles: 40, wrinkleMouth: 25, wrinkleNeck: 30, lips: 0, skinLight: 12, bodyEven: 25, doubleChin: 0, teethYellow: true, teeth: 35, eyes: 30, highlight: 15, sharpen: 20, oil: 35, dodgeBurn: 35, glow: 15, fabric: 40 },
   nam: { skinAi: 60, blemish: 40, blemishBody: 20, smooth: 20, evenTone: 25, wrinkleForehead: 20, wrinkleEyes: 20, darkCircles: 35, wrinkleMouth: 15, wrinkleNeck: 15, lips: 0, skinLight: 0, bodyEven: 15, doubleChin: 0, teethYellow: true, teeth: 30, eyes: 25, highlight: 10, sharpen: 30, oil: 50, dodgeBurn: 25, fabric: 40 },
-  nu: { skinAi: 80, blemish: 60, blemishBody: 40, smooth: 50, evenTone: 45, wrinkleForehead: 40, wrinkleEyes: 40, darkCircles: 50, wrinkleMouth: 35, wrinkleNeck: 40, lips: 25, skinLight: 30, bodyEven: 35, doubleChin: 60, teethYellow: true, teeth: 45, eyes: 35, highlight: 30, sharpen: 15, oil: 30, dodgeBurn: 50, glow: 30, bodyAuto: 30, fabric: 50 },
+  nu: { skinAi: 80, blemish: 60, blemishBody: 40, smooth: 50, evenTone: 45, wrinkleForehead: 40, wrinkleEyes: 40, darkCircles: 50, wrinkleMouth: 35, wrinkleNeck: 40, lips: 25, skinLight: 30, bodyEven: 35, doubleChin: 60, teethYellow: true, teeth: 45, eyes: 35, highlight: 30, sharpen: 15, oil: 30, dodgeBurn: 50, glow: 30, bodyAuto: 40, fabric: 50 },
   tre: { skinAi: 40, blemish: 25, blemishBody: 15, smooth: 15, evenTone: 15, wrinkleForehead: 0, wrinkleEyes: 0, darkCircles: 15, wrinkleMouth: 0, wrinkleNeck: 0, lips: 0, skinLight: 5, bodyEven: 10, doubleChin: 0, teethYellow: false, teeth: 15, eyes: 15, highlight: 0, sharpen: 10, oil: 25, dodgeBurn: 15, fabric: 25 },
 };
 

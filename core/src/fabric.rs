@@ -7,10 +7,12 @@
 //! thin crease line) stays as it is; the rest, a base that an edge-keeping blur leaves with
 //! sharp seams, pocket edges and print outlines, is smoothed across gentle slopes only (Gastal
 //! and Oliveira's domain transform, where a steep step stops the smoothing). A fold's soft
-//! shading spreads out; a seam, a lapel, a button or a print does not. Coloured cloth is also
-//! deeper in colour in its shadows: that is evened out too, without ever carrying one colour
-//! onto another (the leaves of a bouquet onto a white dress). Colour change adds up on the way
-//! across, so hair lying on the clothes (which the parser calls clothes) keeps its colour and
+//! shading spreads out; a seam, a lapel, a button or a print does not. The reach stays about a
+//! fold wide, so the body's own volume under the cloth stays. Cloth is deeper in colour in its
+//! shadows: how much, the main cloth's colour against its light tells, and a lifted shadow loses
+//! that tint (no warm streak where a crease was). Colours are never averaged, so nothing carries
+//! one colour onto another (the leaves of a bouquet onto a white dress), and colour change adds
+//! up on the way across, so hair lying on the clothes (which the parser calls clothes) keeps its
 //! light even when its edge is soft. The light is averaged as light, and the garment keeps its
 //! overall brightness: ironed, not dimmed.
 //!
@@ -186,6 +188,59 @@ fn ycc(p: &[u8]) -> (f32, f32, f32) {
     (y, (b - y) * 0.564, (r - y) * 0.713)
 }
 
+/// How the main cloth's colour (per brightness) goes with its light: in a fold's shadow cloth
+/// is deeper in colour (warmer, on cream or white), so a shadow that is lifted takes that much
+/// of its tint off too, and a crease does not stay behind as a warm streak. Fitted (robustly,
+/// twice reweighted) over the cells near the clothes' commonest colour, so a scarf, hair or a
+/// print does not sway it. Returns that colour and the slopes for both channels.
+fn light_colour_slope(low: &Plane, lb: &Plane, lr: &Plane, mask: &Plane) -> ([f32; 2], [f32; 2]) {
+    let idx: Vec<usize> = (0..mask.d.len()).filter(|&i| mask.d[i] >= 0.5).collect();
+    if idx.len() < 50 {
+        return ([0.0; 2], [0.0; 2]);
+    }
+    let median = |c: &Plane| {
+        let mut v: Vec<f32> = idx.iter().map(|&i| c.d[i]).collect();
+        let mid = v.len() / 2;
+        *v.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1
+    };
+    let med = [median(lb), median(lr)];
+    let near: Vec<usize> = idx.into_iter().filter(|&i| (lb.d[i] - med[0]).abs() + (lr.d[i] - med[1]).abs() < 0.1).collect();
+    let fit = |c: &Plane, prev: Option<(f64, f64)>| -> Option<(f64, f64)> {
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        for &i in &near {
+            let (x, y) = (low.d[i] as f64, c.d[i] as f64);
+            let w = mask.d[i] as f64
+                * match prev {
+                    Some((a, b)) => {
+                        let r = (y - (a + b * x)) / 0.03;
+                        1.0 / (1.0 + r * r)
+                    }
+                    None => 1.0,
+                };
+            sw += w;
+            sx += w * x;
+            sy += w * y;
+            sxx += w * x * x;
+            sxy += w * x * y;
+        }
+        if sw < 30.0 {
+            return None;
+        }
+        let (mx, my) = (sx / sw, sy / sw);
+        let var = sxx / sw - mx * mx;
+        let b = if var < 1e-4 { 0.0 } else { ((sxy / sw - mx * my) / var).clamp(-0.25, 0.25) };
+        Some((my - b * mx, b))
+    };
+    let slope = |c: &Plane| {
+        let mut f = fit(c, None);
+        for _ in 0..2 {
+            f = f.and_then(|p| fit(c, Some(p)));
+        }
+        f.map_or(0.0, |p| p.1 as f32)
+    };
+    (med, [slope(lb), slope(lr)])
+}
+
 /// One face's clothes.
 fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: Option<&Plane>, k: f32) {
     // A face box is about 3.2 eye distances (turned heads too, unlike the eyes): the unit.
@@ -204,8 +259,8 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     let u = unit * sc;
     // Stronger reaches wider (a whole fold, not only its edge) and takes steeper folds too;
     // seams, lapels and print outlines are steeper still and stay.
-    let sigma = (0.3 + 0.8 * k) * u;
-    let slope_k = 1.0 + 1.2 * k;
+    let sigma = (0.3 + 0.4 * k) * u;
+    let slope_k = 1.0 + k;
     let r = (0.075 * u).round().max(1.0) as usize;
     // The clothes map on the working grid over the whole square.
     let (gw, gh) = (((rx1 - rx0) * sc).ceil() as usize, ((ry1 - ry0) * sc).ceil() as usize);
@@ -323,7 +378,8 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     // Smooth the bases over the clothes only (each value weighted by the clothes map, then
     // divided by the smoothed map).
     // The brightness is averaged as light (not as its logarithm, whose mean is darker).
-    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i].exp() * mask.d[i], lb.d[i] * mask.d[i], lr.d[i] * mask.d[i], mask.d[i]]).collect() };
+    // (The colour is never averaged: two channels stay empty.)
+    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i].exp() * mask.d[i], 0.0, 0.0, mask.d[i]]).collect() };
     let q = domain_filter(q, &dx, &dy_t, sigma);
     drop((dx, dy_t));
     // The change per cell: to the log brightness, a factor on the colour, and a colour shift.
@@ -337,17 +393,7 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
             let s = q.d[i];
             let den = s[3].max(1e-4);
             let dl = (((s[0] / den).max(1e-4).ln() - low.d[i]) * mm).clamp(-0.5, 0.6);
-            let (b0, r0) = (lb.d[i], lr.d[i]);
-            let (db, dr) = ((s[1] / den - b0) * mm, (s[2] / den - r0) * mm);
-            let (b1, r1) = (b0 + db, r0 + dr);
-            let (m0, m1) = ((b0 * b0 + r0 * r0).sqrt(), (b1 * b1 + r1 * r1).sqrt());
-            // How saturated: always follows (a white dress next to green leaves stays white).
-            let fac = ((m1 + 0.01) / (m0 + 0.01)).clamp(0.7, 1.3);
-            // The hue too, but only where both are clearly coloured and close (an orange suit
-            // redder in its folds), never from one colour to another.
-            let cos = (b0 * b1 + r0 * r1) / (m0 * m1 + 1e-6);
-            let wh = smoothstep(0.05, 0.12, m0.min(m1)) * smoothstep(0.77, 0.94, cos);
-            [dl, fac * (1.0 - wh) + wh, db * wh, dr * wh]
+            [dl, 1.0, 0.0, 0.0]
         })
         .collect();
     // The garment keeps its overall brightness: its folds even out, it is not dimmed.
@@ -365,6 +411,22 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
         let g = (s0 / s1).ln() as f32;
         for (i, c) in change.iter_mut().enumerate() {
             c[0] = (c[0] + g * mask.d[i] * k).clamp(-0.5, 0.6);
+        }
+    }
+    // The colour follows the light: a lifted shadow loses the tint the shadow gave it.
+    {
+        let (med, sl) = light_colour_slope(&low, &lb, &lr, &mask);
+        for (i, c) in change.iter_mut().enumerate() {
+            let nc = [lb.d[i], lr.d[i]];
+            // Only on the main cloth (another colour keeps its own), and never past taking
+            // away most of the cell's own tint (no cyan in a lifted cream crease).
+            let wm = 1.0 - smoothstep(0.05, 0.12, (nc[0] - med[0]).abs() + (nc[1] - med[1]).abs());
+            let mut sh = [sl[0] * c[0] * wm, sl[1] * c[0] * wm];
+            let (mag, cap) = ((sh[0] * sh[0] + sh[1] * sh[1]).sqrt(), 0.6 * (nc[0] * nc[0] + nc[1] * nc[1]).sqrt() + 0.005);
+            if mag > cap {
+                sh = [sh[0] * cap / mag, sh[1] * cap / mag];
+            }
+            *c = [c[0], 1.0, sh[0], sh[1]];
         }
     }
     drop((q, low, lb, lr, mask));
@@ -441,9 +503,8 @@ mod tests {
         0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
     }
 
-    fn ironed(amount: f32) -> (RgbImage, RgbImage) {
-        let img = jacket();
-        // A face 160 px tall: 50 px per eye distance. Its clothes map: clothes below TOP.
+    /// A face 160 px tall (50 px per eye distance) and its clothes map: clothes below TOP.
+    fn clothes_below_top() -> (RawFace, Parse) {
         let face = RawFace { x: 120.0, y: 0.0, w: 160.0, h: 160.0, score: 0.9, lm: [(175.0, 70.0), (225.0, 70.0), (200.0, 95.0), (180.0, 120.0), (220.0, 120.0)] };
         let k = 440.0 / P_SIDE as f32;
         let grid = (0..P_SIDE * P_SIDE)
@@ -454,7 +515,12 @@ mod tests {
                 p
             })
             .collect();
-        let parse = Parse::new(-20.0, -20.0, k, grid).unwrap();
+        (face, Parse::new(-20.0, -20.0, k, grid).unwrap())
+    }
+
+    fn ironed(amount: f32) -> (RgbImage, RgbImage) {
+        let img = jacket();
+        let (face, parse) = clothes_below_top();
         let mut out = img.clone();
         iron(&mut out, &[(&face, &parse)], None, amount);
         (img, out)
@@ -528,17 +594,7 @@ mod tests {
     #[test]
     fn hair_lying_on_the_clothes_keeps_its_colour_and_the_cloth_its_brightness() {
         let (img, alpha) = braid_on_jacket();
-        let face = RawFace { x: 120.0, y: 0.0, w: 160.0, h: 160.0, score: 0.9, lm: [(175.0, 70.0), (225.0, 70.0), (200.0, 95.0), (180.0, 120.0), (220.0, 120.0)] };
-        let k = 440.0 / P_SIDE as f32;
-        let grid = (0..P_SIDE * P_SIDE)
-            .map(|i| {
-                let y = -20.0 + ((i / P_SIDE) as f32 + 0.5) * k;
-                let mut p = [0f32; 6];
-                p[if y > TOP as f32 + 3.0 { P_CLOTHES } else { 0 }] = 1.0;
-                p
-            })
-            .collect();
-        let parse = Parse::new(-20.0, -20.0, k, grid).unwrap();
+        let (face, parse) = clothes_below_top();
         let mut out = img.clone();
         iron(&mut out, &[(&face, &parse)], None, 1.0);
         let chroma = |p: &image::Rgb<u8>| {
@@ -570,6 +626,39 @@ mod tests {
             }
         }
         assert!((b1 / b0 - 1.0).abs() < 0.02, "cloth brightness {b0} → {b1}");
+    }
+
+    #[test]
+    fn a_lifted_shadow_loses_its_warm_tint() {
+        // Cream cloth whose fold shadows are warmer, as on a real shirt.
+        let img = RgbImage::from_fn(W, H, |x, y| {
+            if y < TOP {
+                return image::Rgb([90, 110, 130]);
+            }
+            let s = 0.8 + 0.2 * ((x as f32 + 0.6 * y as f32) / 6.5).sin();
+            image::Rgb([(240.0 * s) as u8, (232.0 * s.powf(1.15)) as u8, (220.0 * s.powf(1.4)) as u8])
+        });
+        let (face, parse) = clothes_below_top();
+        let mut out = img.clone();
+        iron(&mut out, &[(&face, &parse)], None, 1.0);
+        // Warmth: red over blue, per brightness, along a row.
+        let warm = |im: &RgbImage| -> Vec<f32> {
+            (20..380)
+                .map(|x| {
+                    let p = im.get_pixel(x, 300);
+                    (p[0] as f32 - p[2] as f32) / (lum(im, x, 300) + 1.0)
+                })
+                .collect()
+        };
+        let stats = |v: Vec<f32>| {
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            (m, (v.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / v.len() as f32).sqrt())
+        };
+        let ((m0, s0), (m1, s1)) = (stats(warm(&img)), stats(warm(&out)));
+        // The folds' warm streaks fade...
+        assert!(s1 < s0 * 0.6, "warmth spread {s0} → {s1}");
+        // ...toward the lit cloth's cream, never past it to a cold white.
+        assert!(m1 < m0 && m1 > 0.06, "warmth {m0} → {m1}");
     }
 
     #[test]

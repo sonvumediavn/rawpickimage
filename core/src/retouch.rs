@@ -2145,6 +2145,22 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
     let bumps = masked_blur(&under, mask, &mb(r_m), r_m);
     let patch = masked_blur(&under, mask, &mb(r_p), r_p);
     let big = (hl > 0.0 || gl > 0.0).then(|| masked_blur(&under, mask, &mb(r_v), r_v));
+    // Even texture: where the bumps swing more than is usual on this face (a coarse cheek
+    // beside the nose, open pores), they go further toward the face's usual, so the skin reads
+    // alike all over and not smooth in one place and rough in the next.
+    let coarse: Option<Vec<f32>> = (db > 0.0).then(|| {
+        let sq = Plane { w, h, d: (0..n).map(|i| (under.d[i].max(0.02) / bumps.d[i].max(0.02) - 1.0).powi(2)).collect() };
+        let r_a = r_m * 2;
+        let amp = masked_blur(&sq, mask, &mb(r_a), r_a);
+        let mut usual: Vec<f32> = (0..n).filter(|&i| mask.d[i] > 0.5).map(|i| amp.d[i].max(0.0)).collect();
+        if usual.len() < 100 {
+            return vec![1.0; n];
+        }
+        let mid = usual.len() / 2;
+        let t = usual.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1.max(1e-8);
+        // Squared amplitudes: half the exponent.
+        (0..n).map(|i| (t / amp.d[i].max(1e-8)).powf(0.5 * db.min(1.0)).clamp(0.4, 1.0)).collect()
+    });
     // How much of a swing goes: all of a small one, a tenth of a big one.
     let take = |x: f32, t: f32| 1.0 - 0.9 * smoothstep(t, 3.0 * t, x.abs());
     // The face's volume, + where its light falls, − in its shade.
@@ -2174,7 +2190,7 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
                 // A bump: the brightness under the grain against the band just around it; a
                 // patch: that band against the wider one. Each goes back toward its surround.
                 let (sb, sp) = (u / b - 1.0, b / p - 1.0);
-                let ab = 0.95 * db * take(sb, 0.035);
+                let ab = 1.0 - (1.0 - 0.95 * db * take(sb, 0.05)) * coarse.as_ref().map_or(1.0, |c| c[i]);
                 let ap = 0.8 * db * take(sp, 0.05);
                 f *= (1.0 + sb * (1.0 - ab)) / (1.0 + sb);
                 f *= (1.0 + sp * (1.0 - ap)) / (1.0 + sp);
@@ -2213,6 +2229,47 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
             c.d[i] = y2 + (c.d[i] - y) * f * wash;
         }
     }
+}
+
+/// Refined, even pores, as a retoucher leaves them. The skin's fine texture has two parts: the
+/// speckle of single pixels (sensor noise, JPEG blocks: «hạt» on smooth skin), and the pores
+/// (from `r_mu` to `r_t`). This gives the factor for each pixel's pores, from the skin's
+/// brightness `lum`: a little softer all over (more so with a stronger `k`, 0–1), softer still
+/// where they swing more than is usual on this face (open pores beside the nose), a little
+/// stronger where they are fainter, and the deepest rounded off, so the texture reads alike all
+/// over the face.
+fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Option<Vec<f32>> {
+    if k <= 0.0 || r_mu >= r_t {
+        return None;
+    }
+    let k = k.min(1.0);
+    let tl = box_blur(lum, r_mu).map2(&box_blur(lum, r_t), |a, b| a - b);
+    let r_a = (r_t * 4).max(3);
+    let sq = tl.map2(&tl, |a, b| a * b);
+    let amp = masked_blur(&sq, mask, &soft_blur(mask, r_a), r_a);
+    let mut usual: Vec<f32> = (0..mask.d.len()).filter(|&i| mask.d[i] > 0.5).map(|i| amp.d[i].max(0.0).sqrt()).collect();
+    if usual.len() < 100 {
+        return None;
+    }
+    let mid = usual.len() / 2;
+    let t = usual.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1.max(1e-4);
+    let soft = 1.0 - 0.25 * k;
+    let gamma = 0.8 * k;
+    let cap = (2.6 - 1.0 * k) * t;
+    Some(
+        (0..mask.d.len())
+            .into_par_iter()
+            .map(|i| {
+                let g = soft * (t / amp.d[i].max(0.0).sqrt().max(1e-4)).powf(gamma).clamp(0.5, 1.4);
+                let v = tl.d[i];
+                if v.abs() < 1e-5 {
+                    return g;
+                }
+                let x = v * g;
+                cap * (x / cap).tanh() / v
+            })
+            .collect(),
+    )
 }
 
 fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&Plane>) {
@@ -2396,16 +2453,25 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // Pores are what make skin look real (with less of them back the face read as «mất hết chi
     // tiết»): nearly all of them come back, a little less on a strong smoothing or wrinkle slider.
     let keep = (1.0 - 0.15 * sm) * (1.0 + 0.5 * (s.skin_texture / 100.0).clamp(-1.0, 1.0));
+    // Single-pixel speckle goes down with the smoothing; the pores themselves stay, refined.
+    let r_mu = 1;
+    let pores = pore_factor(&blum, mask, r_mu, r_t, sm.max(dbn));
+    let speckle = 1.0 - 0.45 * sm.max(dbn);
     for c in 0..3 {
         let of = box_blur(&out[c], r_t);
         let bf = box_blur(&base[c], r_t);
+        let bm = pores.as_ref().map(|_| box_blur(&base[c], r_mu));
         for i in 0..n {
             let m = mask.d[i];
             if m < 0.003 {
                 continue;
             }
             let cur = out[c].d[i] - of.d[i];
-            let want = (base[c].d[i] - bf.d[i]) * keep * (1.0 - 0.35 * wr[i]);
+            let fine = match (&bm, &pores) {
+                (Some(bm), Some(pf)) => (base[c].d[i] - bm.d[i]) * speckle + (bm.d[i] - bf.d[i]) * pf[i],
+                _ => base[c].d[i] - bf.d[i],
+            };
+            let want = fine * keep * (1.0 - 0.35 * wr[i]);
             out[c].d[i] += (want - cur) * m;
         }
     }
@@ -2674,7 +2740,7 @@ fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
         let mv = |k: f32, push_ed: f32| (inward.0 * push_ed * ed * k * seen, inward.1 * push_ed * ed * k * seen);
         // «Tự nắn dáng» gives a little of the slimming and the smoother jaw line by itself.
         let auto = a(s.body_auto);
-        let slim = pick(s.slim_left, s.slim_right, side).max(0.45 * auto);
+        let slim = pick(s.slim_left, s.slim_right, side).max(0.6 * auto);
         if slim > 0.0 {
             push(img, g.at(mm, side * 0.98, -0.05), mv(slim, 0.09), 0.8 * ed);
             push(img, g.at(mm, side * 0.72, -0.62), mv(slim, 0.07), 0.62 * ed);
@@ -2691,7 +2757,7 @@ fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
         if cn > 0.0 {
             push(img, g.at(mm, side * 0.32, -0.78), mv(cn, 0.05), 0.45 * ed);
         }
-        let fs = a(s.face_smooth).max(0.4 * auto);
+        let fs = a(s.face_smooth).max(0.5 * auto);
         if fs > 0.0 {
             push(img, g.at(mm, side * 0.9, -0.35), mv(fs, 0.05), 0.55 * ed);
             push(img, g.at(mm, side * 0.55, -0.75), mv(fs, 0.05), 0.5 * ed);
@@ -2821,37 +2887,40 @@ fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
     }
     let mid = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
     let sm = mid(ls, rs, 0.5);
-    let k = amt(s.slim_neck, 0.4);
+    // At 100 an arm or the waist comes out about a fifth thinner at its edge, the neck and
+    // legs a little less; «Tự nắn dáng» at 100 gives that everywhere at once. The warp never
+    // folds (it would only from k = 1.25), and the background beside the body bends smoothly.
+    let k = amt(s.slim_neck, 0.75);
     if k > 0.0 {
         if let Some(nose) = p(NOSE) {
-            squeeze(img, mid(sm, nose, 0.05), mid(sm, nose, 0.6), 0.36 * sw, 0.22 * k);
+            squeeze(img, mid(sm, nose, 0.05), mid(sm, nose, 0.6), 0.36 * sw, 0.42 * k);
         }
     }
-    let k = amt(s.slim_arms, 0.7);
+    let k = amt(s.slim_arms, 1.0);
     if k > 0.0 {
         for (sh, el, wr) in [(L_SHOULDER, L_ELBOW, L_WRIST), (R_SHOULDER, R_ELBOW, R_WRIST)] {
             if let (Some(a1), Some(b1)) = (p(sh), p(el)) {
-                squeeze(img, mid(a1, b1, 0.1), b1, 0.3 * sw, 0.16 * k);
+                squeeze(img, mid(a1, b1, 0.1), b1, 0.3 * sw, 0.42 * k);
                 if let Some(c1) = p(wr) {
-                    squeeze(img, b1, mid(b1, c1, 0.85), 0.24 * sw, 0.12 * k);
+                    squeeze(img, b1, mid(b1, c1, 0.85), 0.24 * sw, 0.32 * k);
                 }
             }
         }
     }
     let hips = (p(L_HIP), p(R_HIP));
-    let k = amt(s.slim_waist, 0.8);
+    let k = amt(s.slim_waist, 1.0);
     if let (true, (Some(lh), Some(rh))) = (k > 0.0, hips) {
         let hm = mid(lh, rh, 0.5);
         let hw = ((lh.0 - rh.0).powi(2) + (lh.1 - rh.1).powi(2)).sqrt();
-        squeeze(img, mid(sm, hm, 0.35), mid(sm, hm, 1.05), 0.95 * sw.max(hw), 0.13 * k);
+        squeeze(img, mid(sm, hm, 0.35), mid(sm, hm, 1.05), 0.95 * sw.max(hw), 0.42 * k);
     }
-    let k = amt(s.slim_legs, 0.6);
+    let k = amt(s.slim_legs, 1.0);
     if k > 0.0 {
         for (hp, kn, an) in [(L_HIP, L_KNEE, L_ANKLE), (R_HIP, R_KNEE, R_ANKLE)] {
             if let (Some(a1), Some(b1)) = (p(hp), p(kn)) {
-                squeeze(img, a1, b1, 0.34 * sw, 0.13 * k);
+                squeeze(img, a1, b1, 0.34 * sw, 0.38 * k);
                 if let Some(c1) = p(an) {
-                    squeeze(img, b1, c1, 0.26 * sw, 0.1 * k);
+                    squeeze(img, b1, c1, 0.26 * sw, 0.26 * k);
                 }
             }
         }
@@ -2865,17 +2934,17 @@ fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
     let room = |top: f32, feet: Option<f32>| feet.map_or(f32::MAX, |fy| ((h - 2.0 - top) / (fy - top).max(1.0)).max(1.0));
     let mut feet = feet;
     let mut f1 = 1.0;
-    let k = share(s.height, 0.3);
+    let k = share(s.height, 0.5);
     if k > 0.0 {
-        f1 = (1.0 + 0.07 * k).min(room(sm.1, feet));
+        f1 = (1.0 + 0.08 * k).min(room(sm.1, feet));
         stretch_down(img, sm.1, f1);
         feet = feet.map(|y| sm.1 + (y - sm.1) * f1);
     }
-    let k = share(s.long_legs, 0.4);
+    let k = share(s.long_legs, 0.6);
     if let (true, (Some(lh), Some(rh))) = (k > 0.0, hips) {
         // The hips came down with the stretch above.
         let top = sm.1 + ((lh.1 + rh.1) / 2.0 - sm.1) * f1;
-        stretch_down(img, top, (1.0 + 0.1 * k).min(room(top, feet)));
+        stretch_down(img, top, (1.0 + 0.12 * k).min(room(top, feet)));
     }
 }
 
@@ -3508,6 +3577,45 @@ mod tests {
     }
 
     #[test]
+    fn pores_come_out_finer_and_alike_all_over_the_face() {
+        // Skin with coarse open pores on the left half and fine ones on the right.
+        let (w, h) = (200usize, 120usize);
+        let lum = Plane {
+            w,
+            h,
+            d: (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f32, (i / w) as f32);
+                    let amp = if x < 100.0 { 0.06 } else { 0.015 };
+                    0.6 + amp * ((x * 1.1).sin() * (y * 0.9).cos())
+                })
+                .collect(),
+        };
+        let mask = Plane::new(w, h, 1.0);
+        let (r_mu, r_t) = (1, 4);
+        let f = pore_factor(&lum, &mask, r_mu, r_t, 0.5).unwrap();
+        let band = box_blur(&lum, r_mu).map2(&box_blur(&lum, r_t), |a, b| a - b);
+        let rms = |x0: usize, x1: usize, k: bool| {
+            let mut s = 0.0;
+            let mut n = 0.0;
+            for y in 20..h - 20 {
+                for x in x0..x1 {
+                    let i = y * w + x;
+                    let v = band.d[i] * if k { f[i] } else { 1.0 };
+                    s += v * v;
+                    n += 1.0;
+                }
+            }
+            (s / n as f32).sqrt()
+        };
+        let (c0, f0, c1, f1) = (rms(15, 85, false), rms(115, 185, false), rms(15, 85, true), rms(115, 185, true));
+        // The coarse half comes much nearer the fine one, and the fine one keeps its pores.
+        assert!(c1 / f1 < 0.65 * (c0 / f0), "coarse/fine {} → {}", c0 / f0, c1 / f1);
+        assert!(f1 > 0.75 * f0, "fine pores {f0} → {f1}");
+        assert!(c1 < c0 * 0.75, "coarse pores {c0} → {c1}");
+    }
+
+    #[test]
     fn contour_and_glow_follow_the_faces_own_light() {
         // Light on one cheekbone (a soft hump), none on the other.
         let img = RgbImage::from_fn(400, 400, |x, y| {
@@ -3569,6 +3677,29 @@ mod tests {
         // With room below the feet it does make the person taller.
         let y = red_row_after(300.0, &auto, 310).expect("still in the picture");
         assert!(y > 312, "taller: {y}");
+    }
+
+    #[test]
+    fn auto_liquify_makes_the_waist_clearly_thinner_without_folding() {
+        // A half-length person (no feet, so nothing stretches): a dark torso 48 px wide.
+        let mut half = standing(0.0);
+        for i in [crate::pose::L_ANKLE, crate::pose::R_ANKLE, crate::pose::L_KNEE, crate::pose::R_KNEE] {
+            half.pts[i].vis = 0.0;
+        }
+        let width = |s: &Settings| {
+            let mut img = RgbImage::from_fn(300, 400, |x, y| if (126..174).contains(&x) && (100..200).contains(&y) { image::Rgb([60, 50, 45]) } else { image::Rgb([220, 220, 220]) });
+            reshape_body(&mut img, &half, s);
+            let row: Vec<bool> = (0..300).map(|x| img.get_pixel(x, 170)[0] < 140).collect();
+            let edges = row.windows(2).filter(|p| p[0] != p[1]).count();
+            assert_eq!(edges, 2, "one torso, no fold");
+            assert_eq!(img.get_pixel(10, 170), &image::Rgb([220, 220, 220]));
+            row.iter().filter(|&&d| d).count() as f32
+        };
+        let auto = width(&Settings { body_auto: 100.0, ..Default::default() });
+        assert!(auto < 48.0 * 0.85 && auto > 48.0 * 0.65, "a clear but believable change at 100: {auto}");
+        let some = width(&Settings { body_auto: 40.0, ..Default::default() });
+        assert!(some < 48.0 * 0.95 && some > auto, "40: {some}");
+        assert_eq!(width(&Settings::default()), 48.0);
     }
 
     #[test]
