@@ -43,6 +43,12 @@ const RANGE: f32 = 0.05;
 /// how much colour change in all, beyond that, makes a full step of the smoothing's reach.
 const DRIFT_C: f32 = 0.01;
 const RANGE_TOTAL_C: f32 = 0.1;
+/// A cell whose colour is this far from the colour it was averaged with is ironed less, and
+/// not at all from the second on.
+const SAME_C0: f32 = 0.04;
+const SAME_C1: f32 = 0.1;
+/// Change of log brightness that a crease gets in full; of a deeper shade, only some.
+const KNEE: f32 = 0.2;
 
 #[inline]
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
@@ -242,6 +248,14 @@ fn light_colour_slope(low: &Plane, lb: &Plane, lr: &Plane, mask: &Plane) -> ([f3
 }
 
 /// One face's clothes.
+/// How far a colour (chroma per brightness) is from another beyond what shade explains: the
+/// same hue, from a little less to a little more of it.
+fn unlike(own: [f32; 2], avg: [f32; 2]) -> f32 {
+    let aa = avg[0] * avg[0] + avg[1] * avg[1];
+    let t = if aa > 1e-6 { ((own[0] * avg[0] + own[1] * avg[1]) / aa).clamp(0.8, 1.25) } else { 1.0 };
+    (own[0] - avg[0] * t).abs() + (own[1] - avg[1] * t).abs()
+}
+
 fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: Option<&Plane>, k: f32) {
     // A face box is about 3.2 eye distances (turned heads too, unlike the eyes): the unit.
     let unit = side(f) / 3.2;
@@ -378,8 +392,9 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     // Smooth the bases over the clothes only (each value weighted by the clothes map, then
     // divided by the smoothed map).
     // The brightness is averaged as light (not as its logarithm, whose mean is darker).
-    // (The colour is never averaged: two channels stay empty.)
-    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i].exp() * mask.d[i], 0.0, 0.0, mask.d[i]]).collect() };
+    // The colour is averaged too, only to see what each cell was averaged with: it is never
+    // laid on the picture.
+    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i].exp() * mask.d[i], lb.d[i] * mask.d[i], lr.d[i] * mask.d[i], mask.d[i]]).collect() };
     let q = domain_filter(q, &dx, &dy_t, sigma);
     drop((dx, dy_t));
     // The change per cell: to the log brightness, a factor on the colour, and a colour shift.
@@ -392,8 +407,16 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
             }
             let s = q.d[i];
             let den = s[3].max(1e-4);
-            let dl = (((s[0] / den).max(1e-4).ln() - low.d[i]) * mm).clamp(-0.5, 0.6);
-            [dl, 1.0, 0.0, 0.0]
+            // A cell of another colour than what it was averaged with (skin in a collar's
+            // opening, the deep tinted shade under a placket, the fringe of a scarf) is not this
+            // cloth's fold: it keeps its own light. A fold's shade on a coloured cloth is the
+            // same hue, a little more or less of it: that is still the cloth.
+            let same = 1.0 - smoothstep(SAME_C0, SAME_C1, unlike([lb.d[i], lr.d[i]], [s[1] / den, s[2] / den]));
+            let dl = ((s[0] / den).max(1e-4).ln() - low.d[i]) * mm * same;
+            // A crease goes; a deep shade (under an arm, cast by a scarf or a bouquet, the
+            // body's own roundness) only softens: past the knee, a third of the rest.
+            let dl = dl.signum() * (dl.abs().min(KNEE) + 0.3 * (dl.abs() - KNEE).max(0.0));
+            [dl.clamp(-0.5, 0.6), 1.0, 0.0, 0.0]
         })
         .collect();
     // The garment keeps its overall brightness: its folds even out, it is not dimmed.
@@ -659,6 +682,83 @@ mod tests {
         assert!(s1 < s0 * 0.6, "warmth spread {s0} → {s1}");
         // ...toward the lit cloth's cream, never past it to a cold white.
         assert!(m1 < m0 && m1 > 0.06, "warmth {m0} → {m1}");
+    }
+
+    #[test]
+    fn skin_showing_in_the_clothes_keeps_its_own_light() {
+        // A cream shirt with creases, open over brown skin (which the parser calls clothes);
+        // the edges soft, as the shirt's edge curls into the opening.
+        let skin = |x: f32| smoothstep(160.0, 166.0, x) * (1.0 - smoothstep(234.0, 240.0, x));
+        let img = RgbImage::from_fn(W, H, |x, y| {
+            if y < TOP {
+                return image::Rgb([90, 110, 130]);
+            }
+            let a = skin(x as f32);
+            let s = (0.85 + 0.15 * ((x as f32 + 0.6 * y as f32) / 6.5).sin()) * (1.0 - 0.25 * a);
+            let shirt = [228.0 * s, 232.0 * s, 236.0 * s];
+            let t = 1.0 + 0.04 * ((x * 7 + y * 3) % 5) as f32 / 4.0;
+            let sk = [150.0 * t, 100.0 * t, 78.0 * t];
+            image::Rgb([0, 1, 2].map(|c| (shirt[c] * (1.0 - a) + sk[c] * a) as u8))
+        });
+        let (face, parse) = clothes_below_top();
+        let mut out = img.clone();
+        iron(&mut out, &[(&face, &parse)], None, 1.0);
+        // Over the skin and its soft rim, column by column: no glow, no warmer rim.
+        let mut worst = (0f32, 0f32);
+        for x in 160..240 {
+            if skin(x as f32) < 0.5 {
+                continue;
+            }
+            let (mut l0, mut l1, mut r0, mut r1) = (0f32, 0f32, 0f32, 0f32);
+            for y in TOP + 10..H - 10 {
+                l0 += lum(&img, x, y);
+                l1 += lum(&out, x, y);
+                r0 += img.get_pixel(x, y)[0] as f32 - img.get_pixel(x, y)[2] as f32;
+                r1 += out.get_pixel(x, y)[0] as f32 - out.get_pixel(x, y)[2] as f32;
+            }
+            worst = (worst.0.max((l1 / l0 - 1.0).abs()), worst.1.max((r1 / r0 - 1.0).abs()));
+        }
+        assert!(worst.0 < 0.08, "skin brightness changed by up to {}", worst.0);
+        assert!(worst.1 < 0.08, "skin warmth changed by up to {}", worst.1);
+    }
+
+    #[test]
+    fn a_crease_goes_and_a_deep_shade_only_softens() {
+        // Grey cloth with a narrow shallow crease and a wide deep shade (as a scarf or an arm
+        // casts on it), both soft.
+        let bump = |x: f32, c: f32, w: f32| (-((x - c) / w).powi(2)).exp();
+        let prof = |x: f32| 1.0 - 0.15 * bump(x, 90.0, 10.0) - 0.55 * bump(x, 280.0, 35.0);
+        let img = RgbImage::from_fn(W, H, |x, y| {
+            if y < TOP {
+                return image::Rgb([200, 180, 160]);
+            }
+            let v = (200.0 * prof(x as f32)) as u8;
+            image::Rgb([v, v, v])
+        });
+        let (face, parse) = clothes_below_top();
+        let mut out = img.clone();
+        iron(&mut out, &[(&face, &parse)], None, 1.0);
+        let col = |im: &RgbImage, x: u32| (250..330).map(|y| lum(im, x, y)).sum::<f32>() / 80.0;
+        let lit = |im: &RgbImage| (col(im, 170) + col(im, 190)) / 2.0;
+        let (c0, c1) = (col(&img, 90) / lit(&img), col(&out, 90) / lit(&out));
+        let (d0, d1) = (col(&img, 280) / lit(&img), col(&out, 280) / lit(&out));
+        assert!(c1 > 0.95, "crease {c0} → {c1}");
+        assert!(d1 > d0 + 0.03 && d1 < 0.64, "deep shade {d0} → {d1}");
+    }
+
+    #[test]
+    fn a_folds_shade_is_the_same_cloth_and_skin_beside_a_shirt_is_not() {
+        // How much of its ironing a cell keeps.
+        let kept = |own: [f32; 2], avg: [f32; 2]| 1.0 - smoothstep(SAME_C0, SAME_C1, unlike(own, avg));
+        let red = [-0.12f32, 0.2];
+        // A fold's shade on red cloth: a little less of the same hue, a little redder.
+        assert_eq!(kept([red[0] * 0.8, red[1] * 0.8 + 0.01], red), 1.0);
+        // A cell half skin, half bluish-white shirt, among the shirt: another material.
+        let (skin, shirt) = ([-0.146f32, 0.202], [0.012f32, -0.008]);
+        let half = [(skin[0] + shirt[0]) / 2.0, (skin[1] + shirt[1]) / 2.0];
+        let mostly_shirt = [0.8 * shirt[0] + 0.2 * skin[0], 0.8 * shirt[1] + 0.2 * skin[1]];
+        assert!(kept(half, mostly_shirt) < 0.05, "{}", kept(half, mostly_shirt));
+        assert_eq!(kept(skin, shirt), 0.0);
     }
 
     #[test]

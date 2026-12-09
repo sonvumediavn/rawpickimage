@@ -1281,14 +1281,16 @@ fn skin_mask(img: &RgbImage, g: &FaceGeo, t: &SkinTone, (x0, y0, w, h): (u32, u3
             };
             let hue = (1.0 - smoothstep(0.28, 0.5, dh)) * smoothstep(t_sat * 0.25, t_sat * 0.45, sat) * (1.0 - smoothstep(t_sat * 2.2, t_sat * 3.0, sat));
             // The segmenter knows skin from hair, clothes and a skin-coloured wall; the colour
-            // test only fills in where it has nothing to say.
+            // test only fills in where it has nothing to say. There, near white is never body
+            // skin, however close to a pale face's colour: below the segmenter's square, a white
+            // dress came out a band of pink.
             let q = g.parse.as_ref().and_then(|p| p.at(pt));
             let (tone_is, skin_is) = match q {
                 Some(q) => {
                     let sk = smoothstep(0.3, 0.7, q[P_FACE] + q[P_BODY]);
                     (sk * light_soft.max(0.5), sk * (0.6 + 0.4 * colour) * light.max(0.6))
                 }
-                None => (hue.max(colour) * light_soft, colour * light),
+                None => (hue.max(colour * smoothstep(t_sat * 0.12, t_sat * 0.25, sat)) * light_soft, colour * light),
             };
             z.tone.d[i] = body_place * tone_is * keep;
             let skin = place * skin_is * keep;
@@ -2190,7 +2192,10 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
                 // A bump: the brightness under the grain against the band just around it; a
                 // patch: that band against the wider one. Each goes back toward its surround.
                 let (sb, sp) = (u / b - 1.0, b / p - 1.0);
-                let ab = 1.0 - (1.0 - 0.95 * db * take(sb, 0.05)) * coarse.as_ref().map_or(1.0, |c| c[i]);
+                // A big swing (a ring, a hair strand, a kept mole) is no coarse skin: it is
+                // never evened further.
+                let cs = coarse.as_ref().map_or(1.0, |c| 1.0 - (1.0 - c[i]) * (1.0 - smoothstep(0.05, 0.15, sb.abs())));
+                let ab = 1.0 - (1.0 - 0.95 * db * take(sb, 0.05)) * cs;
                 let ap = 0.8 * db * take(sp, 0.05);
                 f *= (1.0 + sb * (1.0 - ab)) / (1.0 + sb);
                 f *= (1.0 + sp * (1.0 - ap)) / (1.0 + sp);
@@ -2237,8 +2242,10 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
 /// brightness `lum`: a little softer all over (more so with a stronger `k`, 0–1), softer still
 /// where they swing more than is usual on this face (open pores beside the nose), a little
 /// stronger where they are fainter, and the deepest rounded off, so the texture reads alike all
-/// over the face.
-fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Option<Vec<f32>> {
+/// over the face. Anything far stronger than any pore (a nose ring, a hair strand, a mole kept
+/// on purpose) is not skin grain: there the factor is 1 and the second vector, how much of a
+/// pixel is such a thing (0–1), keeps its speckle too.
+fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Option<(Vec<f32>, Vec<f32>)> {
     if k <= 0.0 || r_mu >= r_t {
         return None;
     }
@@ -2256,20 +2263,45 @@ fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Op
     let soft = 1.0 - 0.25 * k;
     let gamma = 0.8 * k;
     let cap = (2.6 - 1.0 * k) * t;
-    Some(
-        (0..mask.d.len())
-            .into_par_iter()
-            .map(|i| {
-                let g = soft * (t / amp.d[i].max(0.0).sqrt().max(1e-4)).powf(gamma).clamp(0.5, 1.4);
-                let v = tl.d[i];
-                if v.abs() < 1e-5 {
-                    return g;
-                }
-                let x = v * g;
-                cap * (x / cap).tanh() / v
-            })
-            .collect(),
-    )
+    // The deepest open pore swings a few times `t`; jewellery and hair many times more. The
+    // strongest swing nearby decides, so a ring's halo is kept with it.
+    let peak = max_filter(&tl.map2(&tl, |a, _| a.abs()), r_t);
+    let prot: Vec<f32> = peak.d.par_iter().map(|&p| smoothstep(10.0 * t, 20.0 * t, p)).collect();
+    let f = (0..mask.d.len())
+        .into_par_iter()
+        .map(|i| {
+            let g = soft * (t / amp.d[i].max(0.0).sqrt().max(1e-4)).powf(gamma).clamp(0.5, 1.4);
+            let v = tl.d[i];
+            let f = if v.abs() < 1e-5 { g } else { cap * (v * g / cap).tanh() / v };
+            f + (1.0 - f) * prot[i]
+        })
+        .collect();
+    Some((f, prot))
+}
+
+/// Largest value over a (2r+1)² box (edges: over the pixels that exist).
+fn max_filter(p: &Plane, r: usize) -> Plane {
+    let (w, h) = (p.w, p.h);
+    if r == 0 || w == 0 || h == 0 {
+        return p.clone();
+    }
+    let mut rows = vec![0.0f32; w * h];
+    rows.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        let src = &p.d[y * w..(y + 1) * w];
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = src[x.saturating_sub(r)..=(x + r).min(w - 1)].iter().fold(f32::MIN, |m, &v| m.max(v));
+        }
+    });
+    let mut d = vec![0.0f32; w * h];
+    d.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        out.copy_from_slice(&rows[y.saturating_sub(r) * w..y.saturating_sub(r) * w + w]);
+        for yy in y.saturating_sub(r) + 1..=(y + r).min(h - 1) {
+            for (o, &v) in out.iter_mut().zip(&rows[yy * w..(yy + 1) * w]) {
+                *o = o.max(v);
+            }
+        }
+    });
+    Plane { w, h, d }
 }
 
 fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&Plane>) {
@@ -2456,7 +2488,7 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // Single-pixel speckle goes down with the smoothing; the pores themselves stay, refined.
     let r_mu = 1;
     let pores = pore_factor(&blum, mask, r_mu, r_t, sm.max(dbn));
-    let speckle = 1.0 - 0.45 * sm.max(dbn);
+    let speckle = 0.45 * sm.max(dbn);
     for c in 0..3 {
         let of = box_blur(&out[c], r_t);
         let bf = box_blur(&base[c], r_t);
@@ -2468,7 +2500,7 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             }
             let cur = out[c].d[i] - of.d[i];
             let fine = match (&bm, &pores) {
-                (Some(bm), Some(pf)) => (base[c].d[i] - bm.d[i]) * speckle + (bm.d[i] - bf.d[i]) * pf[i],
+                (Some(bm), Some((pf, prot))) => (base[c].d[i] - bm.d[i]) * (1.0 - speckle * (1.0 - prot[i])) + (bm.d[i] - bf.d[i]) * pf[i],
                 _ => base[c].d[i] - bf.d[i],
             };
             let want = fine * keep * (1.0 - 0.35 * wr[i]);
@@ -3593,7 +3625,7 @@ mod tests {
         };
         let mask = Plane::new(w, h, 1.0);
         let (r_mu, r_t) = (1, 4);
-        let f = pore_factor(&lum, &mask, r_mu, r_t, 0.5).unwrap();
+        let (f, _) = pore_factor(&lum, &mask, r_mu, r_t, 0.5).unwrap();
         let band = box_blur(&lum, r_mu).map2(&box_blur(&lum, r_t), |a, b| a - b);
         let rms = |x0: usize, x1: usize, k: bool| {
             let mut s = 0.0;
@@ -3613,6 +3645,30 @@ mod tests {
         assert!(c1 / f1 < 0.65 * (c0 / f0), "coarse/fine {} → {}", c0 / f0, c1 / f1);
         assert!(f1 > 0.75 * f0, "fine pores {f0} → {f1}");
         assert!(c1 < c0 * 0.75, "coarse pores {c0} → {c1}");
+    }
+
+    #[test]
+    fn a_nose_ring_or_hair_strand_keeps_its_contrast_while_the_pores_refine() {
+        // Fine pores all over, and a dark line 3 px wide down the middle (a ring, a strand).
+        let (w, h) = (200usize, 120usize);
+        let lum = Plane {
+            w,
+            h,
+            d: (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f32, (i / w) as f32);
+                    if (98.0..101.0).contains(&x) { 0.15 } else { 0.6 + 0.015 * ((x * 1.1).sin() * (y * 0.9).cos()) }
+                })
+                .collect(),
+        };
+        let (f, prot) = pore_factor(&lum, &Plane::new(w, h, 1.0), 1, 4, 1.0).unwrap();
+        let at = |x: usize| 60 * w + x;
+        for x in [95, 99, 103] {
+            assert!(f[at(x)] > 0.97 && prot[at(x)] > 0.95, "line at {x}: {} {}", f[at(x)], prot[at(x)]);
+        }
+        // Away from it the pores are still refined.
+        let far = (20..60).map(|x| f[at(x)]).sum::<f32>() / 40.0;
+        assert!(far < 0.85, "{far}");
     }
 
     #[test]
@@ -3677,6 +3733,36 @@ mod tests {
         // With room below the feet it does make the person taller.
         let y = red_row_after(300.0, &auto, 310).expect("still in the picture");
         assert!(y > 312, "taller: {y}");
+    }
+
+    #[test]
+    fn a_white_dress_below_the_face_is_never_body_skin() {
+        // A pale face (with the spread of real skin), a bare arm in that colour and a white
+        // dress, a little warm as in daylight, below it; no segmenter.
+        let noise = |x: u32, y: u32, k: u32| ((x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ k.wrapping_mul(83492791)) % 1000) as f32 / 500.0 - 1.0;
+        let skin = |x: u32, y: u32| {
+            let (a, b) = (noise(x, y, 1), noise(x, y, 2));
+            image::Rgb([(226.0 + 14.0 * a + 8.0 * b) as u8, (196.0 + 14.0 * a) as u8, (182.0 + 14.0 * a - 8.0 * b) as u8])
+        };
+        let img = RgbImage::from_fn(400, 640, |x, y| {
+            let face = ((x as f32 - 200.0) / 60.0).powi(2) + ((y as f32 - 200.0) / 75.0).powi(2) < 1.0;
+            if face || ((70..120).contains(&x) && y > 300) {
+                skin(x, y)
+            } else if y > 300 {
+                image::Rgb([236, 233, 229])
+            } else {
+                image::Rgb([120, 130, 140])
+            }
+        });
+        let f = RawFace { x: 140.0, y: 125.0, w: 120.0, h: 150.0, score: 0.9, lm: [(175.0, 180.0), (225.0, 180.0), (200.0, 210.0), (178.0, 240.0), (222.0, 240.0)] };
+        let g = FaceGeo::new(&f).unwrap();
+        let tone = skin_tone(&img, &g).unwrap();
+        let reg = g.body_region(img.width(), img.height()).unwrap();
+        let person = Plane::new(400, 640, 1.0);
+        let z = skin_mask(&img, &g, &tone, reg, Some(&person));
+        let at = |x: u32, y: u32| z.tone.d[((y - reg.1) * reg.2 + (x - reg.0)) as usize];
+        assert!(at(95, 380) > 0.5, "arm {}", at(95, 380));
+        assert!(at(220, 380) < 0.05, "dress {}", at(220, 380));
     }
 
     #[test]
