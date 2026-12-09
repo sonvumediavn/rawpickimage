@@ -75,8 +75,17 @@ pub struct Settings {
     pub double_chin: f32,
     /// Khử vàng răng (separate from whitening).
     pub teeth_yellow: bool,
-    /// Tạo khối sáng: light on the T-zone and cheekbones, a little shade at the jaw.
+    /// Tạo khối (dodge & burn on the scale of the face): its own light and shade a little
+    /// deeper, light on the T-zone and cheekbones, a little shade at the jaw.
     pub highlight: f32,
+    /// Dodge & Burn (làm đều sáng tối): the light and shade under the grain evened out, bumps
+    /// and patches lifted or darkened toward the skin around them, pores and the face's shape
+    /// kept (frequency separation).
+    pub dodge_burn: f32,
+    /// Da căng bóng: a soft sheen where the light already falls on the face.
+    pub glow: f32,
+    /// Vân da: the pores and fine grain, −100 (softer) … 100 (crisper); 0 keeps them as shot.
+    pub skin_texture: f32,
     /// Điểm thái dương (fuller temples), gò má (narrower cheekbones), cằm (narrower chin).
     pub temples_left: f32,
     pub temples_right: f32,
@@ -86,7 +95,9 @@ pub struct Settings {
     pub chin_right: f32,
     /// Làm mượt khuôn mặt: a smoother, slightly V-shaped jaw line.
     pub face_smooth: f32,
-    /// Mô hình toàn thân (needs the body landmarks).
+    /// Tự nắn dáng (auto liquify): a little of every face and body slider at once, face
+    /// slimmer and smoother, neck, arms, waist and legs thinner, taller only when the feet are
+    /// in the picture with room below them (needs the body landmarks for the body part).
     pub body_auto: f32,
     pub slim_neck: f32,
     pub slim_arms: f32,
@@ -162,6 +173,9 @@ impl Default for Settings {
             double_chin: 0.0,
             teeth_yellow: false,
             highlight: 0.0,
+            dodge_burn: 0.0,
+            glow: 0.0,
+            skin_texture: 0.0,
             temples_left: 0.0,
             temples_right: 0.0,
             cheek_left: 0.0,
@@ -215,13 +229,17 @@ impl Settings {
             wrinkle_neck: 35.0,
             dark_circles: 50.0,
             skin_light: 30.0,
-            oil: 50.0,
+            oil: 35.0,
+            dodge_burn: 40.0,
+            highlight: 20.0,
+            glow: 20.0,
             lips: 20.0,
             eyes: 35.0,
             teeth: 50.0,
             sharpen: 25.0,
             slim_left: 25.0,
             slim_right: 25.0,
+            fabric: 40.0,
             auto_tone: true,
             saturation: 10.0,
             ..Default::default()
@@ -244,10 +262,13 @@ impl Settings {
             || self.body_even > 0.0
             || self.double_chin > 0.0
             || self.highlight > 0.0
+            || self.dodge_burn > 0.0
+            || self.glow > 0.0
+            || self.skin_texture != 0.0
     }
 
     fn face_shape(&self) -> bool {
-        [self.slim_left, self.slim_right, self.temples_left, self.temples_right, self.cheek_left, self.cheek_right, self.chin_left, self.chin_right, self.face_smooth].iter().any(|v| *v > 0.0)
+        [self.body_auto, self.slim_left, self.slim_right, self.temples_left, self.temples_right, self.cheek_left, self.cheek_right, self.chin_left, self.chin_right, self.face_smooth].iter().any(|v| *v > 0.0)
     }
 
     pub fn needs_body(&self) -> bool {
@@ -2102,6 +2123,98 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     true
 }
 
+/// Dodge & burn as a retoucher paints it over a frequency-separated face. The brightness under
+/// the grain comes apart in bands: bumps and blotches (from a few pores to a few millimetres),
+/// patches (up to about a twelfth of the face), and above that the face's own light and shade.
+/// `db` evens the first two toward the light around them: all of a small swing, a tenth of a
+/// big one, so the side of a nose or the hollow of an eye stays. `hl` deepens the third, the
+/// face's volume following its own light (not the shadows of eye bags, smile lines or the
+/// neck). `gl` lays a soft, whiter sheen where that light is brightest. Every change is a
+/// smooth factor on the pixel: the pores ride along as they are.
+#[allow(clippy::too_many_arguments)]
+fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, face_w: f32, db: f32, hl: f32, gl: f32) {
+    let (w, h) = (mask.w, mask.h);
+    let n = w * h;
+    let lum = Plane { w, h, d: (0..n).map(|i| 0.299 * out[0].d[i] + 0.587 * out[1].d[i] + 0.114 * out[2].d[i]).collect() };
+    let r_t = texture_radius(face_w);
+    let r_m = (r_t * 3).max((face_w * 0.024).round() as usize).max(2);
+    let r_p = (face_w * 0.08).round().max(4.0) as usize;
+    let r_v = (face_w * 0.3).round().max(8.0) as usize;
+    let mb = |r: usize| soft_blur(mask, r);
+    let under = masked_blur(&lum, mask, &mb(r_t), r_t);
+    let bumps = masked_blur(&under, mask, &mb(r_m), r_m);
+    let patch = masked_blur(&under, mask, &mb(r_p), r_p);
+    let big = (hl > 0.0 || gl > 0.0).then(|| masked_blur(&under, mask, &mb(r_v), r_v));
+    // How much of a swing goes: all of a small one, a tenth of a big one.
+    let take = |x: f32, t: f32| 1.0 - 0.9 * smoothstep(t, 3.0 * t, x.abs());
+    // The face's volume, + where its light falls, − in its shade.
+    let vol = |i: usize| big.as_ref().map_or(0.0, |b| patch.d[i].max(0.02) / b.d[i].max(0.02) - 1.0);
+    // Where the sheen goes: the lit side of the face's shape, brighter than the skin's middle;
+    // spread a little so it reads as light on a curve, not as a patch.
+    let sheen = (gl > 0.0).then(|| {
+        let s = Plane {
+            w,
+            h,
+            d: (0..n)
+                .map(|i| mask.d[i] * (1.0 - z.neck.d[i]) * smoothstep(0.01, 0.12, vol(i)) * smoothstep(tone.y_mean - 0.5 * tone.y_sd, tone.y_mean + 1.5 * tone.y_sd, patch.d[i]))
+                .collect(),
+        };
+        soft_blur(&s, (r_p / 3).max(1))
+    });
+    let fac: Vec<(f32, f32, f32)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let m = mask.d[i];
+            if m < 0.003 {
+                return (1.0, 0.0, 1.0);
+            }
+            let (u, b, p) = (under.d[i].max(0.02), bumps.d[i].max(0.02), patch.d[i].max(0.02));
+            let mut f = 1.0f32;
+            if db > 0.0 {
+                // A bump: the brightness under the grain against the band just around it; a
+                // patch: that band against the wider one. Each goes back toward its surround.
+                let (sb, sp) = (u / b - 1.0, b / p - 1.0);
+                let ab = 0.95 * db * take(sb, 0.035);
+                let ap = 0.8 * db * take(sp, 0.05);
+                f *= (1.0 + sb * (1.0 - ab)) / (1.0 + sb);
+                f *= (1.0 + sp * (1.0 - ap)) / (1.0 + sp);
+            }
+            if hl > 0.0 {
+                let v = vol(i).clamp(-0.3, 0.3);
+                // Deeper shade only where it shapes the face: not eye bags, smile lines, the neck.
+                // More light only where there is room for it: a lit nose never goes white.
+                let zone = if v < 0.0 {
+                    (1.0 - 0.85 * z.under_eye.d[i].max(z.mouth.d[i]).max(z.chin.d[i])) * (1.0 - z.neck.d[i])
+                } else {
+                    (1.0 - 0.5 * z.neck.d[i]) * (1.0 - smoothstep(tone.y_mean + 0.5 * tone.y_sd, tone.y_mean + 3.0 * tone.y_sd, p))
+                };
+                f *= 1.0 + 0.4 * hl * v * zone;
+            }
+            let f = 1.0 + (f - 1.0) * m;
+            // The sheen: white light added (less colour in it), more of it on darker skin.
+            let (lift, wash) = match &sheen {
+                Some(sh) => {
+                    let g = sh.d[i] * gl;
+                    (g * (0.07 + 0.12 * (1.0 - u)), 1.0 - 0.3 * g)
+                }
+                None => (0.0, 1.0),
+            };
+            (f, lift, wash)
+        })
+        .collect();
+    for i in 0..n {
+        let (f, lift, wash) = fac[i];
+        if f == 1.0 && lift == 0.0 {
+            continue;
+        }
+        let y = lum.d[i];
+        let y2 = y * f + lift;
+        for c in out.iter_mut() {
+            c.d[i] = y2 + (c.d[i] - y) * f * wash;
+        }
+    }
+}
+
 fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&Plane>) {
     let Some(reg) = g.body_region(img.width(), img.height()) else { return };
     let Some(tone) = skin_tone(img, g) else { return };
@@ -2203,6 +2316,10 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             out[c].d[i] = v;
         }
     }
+    let (dbn, gl) = (a(s.dodge_burn), a(s.glow));
+    if dbn > 0.0 || hl > 0.0 || gl > 0.0 {
+        dodge_burn(&mut out, mask, &z, &tone, face_w, dbn, hl, gl);
+    }
     // Shadows under the eyes and chin lift as a whole: a thin dark line in them (a glasses frame,
     // the lash line) keeps its edge instead of being filled in.
     let lum_low = (dc > 0.0 || chn > 0.0).then(|| {
@@ -2251,7 +2368,7 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
         if hl > 0.0 {
             let c = z.contour.d[i] * m;
             if c > 0.0 {
-                yy += (1.0 - yy) * 0.12 * hl * c;
+                yy += (1.0 - yy) * 0.08 * hl * c;
             } else {
                 yy *= 1.0 + 0.06 * hl * c;
             }
@@ -2278,7 +2395,7 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // where a wrinkle slider works.
     // Pores are what make skin look real (with less of them back the face read as «mất hết chi
     // tiết»): nearly all of them come back, a little less on a strong smoothing or wrinkle slider.
-    let keep = 1.0 - 0.15 * sm;
+    let keep = (1.0 - 0.15 * sm) * (1.0 + 0.5 * (s.skin_texture / 100.0).clamp(-1.0, 1.0));
     for c in 0..3 {
         let of = box_blur(&out[c], r_t);
         let bf = box_blur(&base[c], r_t);
@@ -2555,7 +2672,9 @@ fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
         // A face turned away shows less of one side: push that side less.
         let seen = (((eye.0 - g.nose.0).powi(2) + (eye.1 - g.nose.1).powi(2)).sqrt() / (0.55 * ed)).clamp(0.3, 1.0);
         let mv = |k: f32, push_ed: f32| (inward.0 * push_ed * ed * k * seen, inward.1 * push_ed * ed * k * seen);
-        let slim = pick(s.slim_left, s.slim_right, side);
+        // «Tự nắn dáng» gives a little of the slimming and the smoother jaw line by itself.
+        let auto = a(s.body_auto);
+        let slim = pick(s.slim_left, s.slim_right, side).max(0.45 * auto);
         if slim > 0.0 {
             push(img, g.at(mm, side * 0.98, -0.05), mv(slim, 0.09), 0.8 * ed);
             push(img, g.at(mm, side * 0.72, -0.62), mv(slim, 0.07), 0.62 * ed);
@@ -2572,7 +2691,7 @@ fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
         if cn > 0.0 {
             push(img, g.at(mm, side * 0.32, -0.78), mv(cn, 0.05), 0.45 * ed);
         }
-        let fs = a(s.face_smooth);
+        let fs = a(s.face_smooth).max(0.4 * auto);
         if fs > 0.0 {
             push(img, g.at(mm, side * 0.9, -0.35), mv(fs, 0.05), 0.55 * ed);
             push(img, g.at(mm, side * 0.55, -0.75), mv(fs, 0.05), 0.5 * ed);
@@ -2708,7 +2827,7 @@ fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
             squeeze(img, mid(sm, nose, 0.05), mid(sm, nose, 0.6), 0.36 * sw, 0.22 * k);
         }
     }
-    let k = amt(s.slim_arms, 0.4);
+    let k = amt(s.slim_arms, 0.7);
     if k > 0.0 {
         for (sh, el, wr) in [(L_SHOULDER, L_ELBOW, L_WRIST), (R_SHOULDER, R_ELBOW, R_WRIST)] {
             if let (Some(a1), Some(b1)) = (p(sh), p(el)) {
@@ -2720,13 +2839,13 @@ fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
         }
     }
     let hips = (p(L_HIP), p(R_HIP));
-    let k = amt(s.slim_waist, 0.5);
+    let k = amt(s.slim_waist, 0.8);
     if let (true, (Some(lh), Some(rh))) = (k > 0.0, hips) {
         let hm = mid(lh, rh, 0.5);
         let hw = ((lh.0 - rh.0).powi(2) + (lh.1 - rh.1).powi(2)).sqrt();
         squeeze(img, mid(sm, hm, 0.35), mid(sm, hm, 1.05), 0.95 * sw.max(hw), 0.13 * k);
     }
-    let k = amt(s.slim_legs, 0.4);
+    let k = amt(s.slim_legs, 0.6);
     if k > 0.0 {
         for (hp, kn, an) in [(L_HIP, L_KNEE, L_ANKLE), (R_HIP, R_KNEE, R_ANKLE)] {
             if let (Some(a1), Some(b1)) = (p(hp), p(kn)) {
@@ -2737,13 +2856,26 @@ fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
             }
         }
     }
-    let k = amt(s.height, 0.2);
+    // Taller and longer legs stretch the picture below a line, so its bottom goes out of the
+    // frame. With the feet in the picture, never so far that they leave it; «Tự nắn dáng» only
+    // stretches when they are (on a half-length shot it would only make a longer body).
+    let feet = [L_ANKLE, R_ANKLE, L_FOOT, R_FOOT].iter().filter_map(|&i| p(i)).map(|q| q.1).reduce(f32::max);
+    let feet = feet.map(|y| y + 0.015 * h);
+    let share = |v: f32, sh: f32| (a(v) + if feet.is_some() { auto * sh } else { 0.0 }).min(1.0);
+    let room = |top: f32, feet: Option<f32>| feet.map_or(f32::MAX, |fy| ((h - 2.0 - top) / (fy - top).max(1.0)).max(1.0));
+    let mut feet = feet;
+    let mut f1 = 1.0;
+    let k = share(s.height, 0.3);
     if k > 0.0 {
-        stretch_down(img, sm.1, 1.0 + 0.07 * k);
+        f1 = (1.0 + 0.07 * k).min(room(sm.1, feet));
+        stretch_down(img, sm.1, f1);
+        feet = feet.map(|y| sm.1 + (y - sm.1) * f1);
     }
-    let k = amt(s.long_legs, 0.3);
+    let k = share(s.long_legs, 0.4);
     if let (true, (Some(lh), Some(rh))) = (k > 0.0, hips) {
-        stretch_down(img, (lh.1 + rh.1) / 2.0, 1.0 + 0.1 * k);
+        // The hips came down with the stretch above.
+        let top = sm.1 + ((lh.1 + rh.1) / 2.0 - sm.1) * f1;
+        stretch_down(img, top, (1.0 + 0.1 * k).min(room(top, feet)));
     }
 }
 
@@ -3327,6 +3459,116 @@ mod tests {
         fn skin_layer(&self, _: &RgbImage) -> Option<std::sync::Arc<Vec<f32>>> {
             Some(std::sync::Arc::new(vec![0.95; 3 * GEN_SIDE * GEN_SIDE]))
         }
+    }
+
+    /// A face of even skin with pores (a one-pixel checker), a soft darker patch and light
+    /// falling off from left to right (the face's shape).
+    fn patchy_face() -> (RgbImage, FaceGeo) {
+        let img = RgbImage::from_fn(400, 400, |x, y| {
+            let pore = if (x + y) % 2 == 0 { 1.03 } else { 0.97 };
+            let d2 = (x as f32 - 175.0).powi(2) + (y as f32 - 225.0).powi(2);
+            let patch = 1.0 - 0.07 * (-d2 / (2.0 * 5.0f32.powi(2))).exp();
+            let shape = 1.0 + 0.1 * (200.0 - x as f32) / 60.0;
+            let k = pore * patch * shape;
+            image::Rgb([(200.0 * k).min(255.0) as u8, (160.0 * k).min(255.0) as u8, (140.0 * k).min(255.0) as u8])
+        });
+        let f = RawFace { x: 140.0, y: 130.0, w: 120.0, h: 140.0, score: 0.9, lm: [(170.0, 180.0), (230.0, 180.0), (200.0, 210.0), (175.0, 240.0), (225.0, 240.0)] };
+        (img, FaceGeo::new(&f).unwrap())
+    }
+
+    fn mean_lum(img: &RgbImage, cx: u32, cy: u32, r: u32) -> f32 {
+        let mut s = 0.0;
+        let mut n = 0.0;
+        for y in cy - r..=cy + r {
+            for x in cx - r..=cx + r {
+                let p = img.get_pixel(x, y);
+                s += 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                n += 1.0;
+            }
+        }
+        s / n
+    }
+
+    #[test]
+    fn dodge_burn_evens_patches_and_keeps_pores_and_shape() {
+        let (img, g) = patchy_face();
+        let mut out = img.clone();
+        let s = Settings { dodge_burn: 100.0, ..Default::default() };
+        retouch_skin(&mut out, &g, &s, None);
+        // The patch against the skin just around it (the same light), before and after.
+        let dip = |im: &RgbImage| 1.0 - mean_lum(im, 175, 225, 1) / ((mean_lum(im, 163, 225, 1) + mean_lum(im, 187, 225, 1)) / 2.0);
+        assert!(dip(&img) > 0.05, "test patch {}", dip(&img));
+        assert!(dip(&out) < dip(&img) * 0.5, "patch {} → {}", dip(&img), dip(&out));
+        // The pores: one-pixel contrast on clear skin stays.
+        let pores = |im: &RgbImage| (190..210).map(|x| (im.get_pixel(x, 200)[1] as f32 - im.get_pixel(x + 1, 200)[1] as f32).abs()).sum::<f32>();
+        assert!(pores(&out) > pores(&img) * 0.85, "pores {} → {}", pores(&img), pores(&out));
+        // The shape: the light still falls off across the face as much as before.
+        let fall = |im: &RgbImage| mean_lum(im, 185, 195, 2) - mean_lum(im, 215, 195, 2);
+        assert!(fall(&out) > fall(&img) * 0.85, "shape {} → {}", fall(&img), fall(&out));
+    }
+
+    #[test]
+    fn contour_and_glow_follow_the_faces_own_light() {
+        // Light on one cheekbone (a soft hump), none on the other.
+        let img = RgbImage::from_fn(400, 400, |x, y| {
+            let d2 = (x as f32 - 178.0).powi(2) + (y as f32 - 212.0).powi(2);
+            let k = 1.0 + 0.12 * (-d2 / (2.0 * 14.0f32.powi(2))).exp();
+            image::Rgb([(170.0 * k) as u8, (132.0 * k) as u8, (115.0 * k) as u8])
+        });
+        let f = RawFace { x: 140.0, y: 130.0, w: 120.0, h: 140.0, score: 0.9, lm: [(170.0, 180.0), (230.0, 180.0), (200.0, 210.0), (175.0, 240.0), (225.0, 240.0)] };
+        let g = FaceGeo::new(&f).unwrap();
+        let mut out = img.clone();
+        let s = Settings { highlight: 100.0, glow: 100.0, ..Default::default() };
+        retouch_skin(&mut out, &g, &s, None);
+        // The lit cheekbone stands out more from the skin around it: more volume, some sheen.
+        let lift = |im: &RgbImage| mean_lum(im, 178, 212, 2) - mean_lum(im, 222, 212, 2);
+        assert!(lift(&out) > lift(&img) * 1.1, "cheekbone {} → {}", lift(&img), lift(&out));
+        assert!(mean_lum(&out, 178, 212, 2) > mean_lum(&img, 178, 212, 2));
+        // Outside the face region nothing moves.
+        assert_eq!(out.get_pixel(5, 5), img.get_pixel(5, 5));
+    }
+
+    /// A standing person in a 300×400 picture: shoulders at 100, hips at 200, feet at 360.
+    fn standing(feet_y: f32) -> crate::pose::Skeleton {
+        let mut pts = vec![crate::pose::Point { x: -1.0, y: -1.0, vis: 0.0, pres: 0.0 }; 33];
+        let mut put = |i: usize, x: f32, y: f32| pts[i] = crate::pose::Point { x, y, vis: 0.9, pres: 0.9 };
+        put(crate::pose::NOSE, 150.0, 50.0);
+        put(crate::pose::L_SHOULDER, 180.0, 100.0);
+        put(crate::pose::R_SHOULDER, 120.0, 100.0);
+        put(crate::pose::L_HIP, 170.0, 200.0);
+        put(crate::pose::R_HIP, 130.0, 200.0);
+        put(crate::pose::L_KNEE, 170.0, 280.0);
+        put(crate::pose::R_KNEE, 130.0, 280.0);
+        put(crate::pose::L_ANKLE, 170.0, feet_y);
+        put(crate::pose::R_ANKLE, 130.0, feet_y);
+        crate::pose::Skeleton { pts, conf: 0.9 }
+    }
+
+    /// A red band three rows deep from `line` (down): where does its top end up?
+    fn red_row_after(feet_y: f32, s: &Settings, line: u32) -> Option<u32> {
+        let mut img = RgbImage::from_fn(300, 400, |_, y| if (line..line + 3).contains(&y) { image::Rgb([255, 0, 0]) } else { image::Rgb([90, 90, 90]) });
+        reshape_body(&mut img, &standing(feet_y), s);
+        (0..400).find(|&y| img.get_pixel(20, y)[0] > 200)
+    }
+
+    #[test]
+    fn taller_never_pushes_the_feet_out_of_the_picture() {
+        let all = Settings { height: 100.0, long_legs: 100.0, ..Default::default() };
+        // Feet close to the bottom: the line under them is still in the picture.
+        let y = red_row_after(375.0, &all, 379).expect("the feet stay in the picture");
+        assert!(y > 379 && y < 400, "{y}");
+        // «Tự nắn dáng» on a half-length shot (no feet): no stretch at all.
+        let auto = Settings { body_auto: 100.0, ..Default::default() };
+        let mut half = standing(0.0);
+        for i in [crate::pose::L_ANKLE, crate::pose::R_ANKLE] {
+            half.pts[i].vis = 0.0;
+        }
+        let mut img = RgbImage::from_fn(300, 400, |_, y| if y == 300 { image::Rgb([255, 0, 0]) } else { image::Rgb([90, 90, 90]) });
+        reshape_body(&mut img, &half, &auto);
+        assert_eq!((0..400).find(|&y| img.get_pixel(20, y)[0] > 200), Some(300));
+        // With room below the feet it does make the person taller.
+        let y = red_row_after(300.0, &auto, 310).expect("still in the picture");
+        assert!(y > 312, "taller: {y}");
     }
 
     #[test]

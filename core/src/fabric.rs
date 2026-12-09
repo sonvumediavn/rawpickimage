@@ -9,7 +9,10 @@
 //! and Oliveira's domain transform, where a steep step stops the smoothing). A fold's soft
 //! shading spreads out; a seam, a lapel, a button or a print does not. Coloured cloth is also
 //! deeper in colour in its shadows: that is evened out too, without ever carrying one colour
-//! onto another (the leaves of a bouquet onto a white dress).
+//! onto another (the leaves of a bouquet onto a white dress). Colour change adds up on the way
+//! across, so hair lying on the clothes (which the parser calls clothes) keeps its colour and
+//! light even when its edge is soft. The light is averaged as light, and the garment keeps its
+//! overall brightness: ironed, not dimmed.
 //!
 //! Where: the clothes the face parser finds in a square nine faces wide around each of the
 //! biggest faces (down to the knees of someone standing), less what the person mask calls
@@ -34,6 +37,10 @@ const SLOPE: f32 = 0.08;
 const SLOPE_C: f32 = 0.08;
 /// How hard a step beyond those stops the smoothing (the domain transform's range scale).
 const RANGE: f32 = 0.05;
+/// Colour change per pixel (at 80 px per eye distance) that a fold's shadow may drift by, and
+/// how much colour change in all, beyond that, makes a full step of the smoothing's reach.
+const DRIFT_C: f32 = 0.01;
+const RANGE_TOTAL_C: f32 = 0.1;
 
 #[inline]
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
@@ -195,7 +202,10 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     }
     let sc = (UNIT_MAX / unit).min(1.0);
     let u = unit * sc;
-    let sigma = (0.25 + 0.15 * k) * u;
+    // Stronger reaches wider (a whole fold, not only its edge) and takes steeper folds too;
+    // seams, lapels and print outlines are steeper still and stay.
+    let sigma = (0.3 + 0.8 * k) * u;
+    let slope_k = 1.0 + 1.2 * k;
     let r = (0.075 * u).round().max(1.0) as usize;
     // The clothes map on the working grid over the whole square.
     let (gw, gh) = (((rx1 - rx0) * sc).ceil() as usize, ((ry1 - ry0) * sc).ceil() as usize);
@@ -285,11 +295,15 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     drop((lum, ncb, ncr));
     // How far apart neighbours are: 1 on a gentle slope, far beyond a steep one.
     let kd = sigma / RANGE;
+    // Another material lying on the clothes (hair over a dress, a bouquet) is another colour:
+    // every bit of colour change on the way to it counts, beyond the slight drift of a fold's
+    // shadow, so the smoothing does not carry the cloth's colour and light into it.
+    let kc = sigma / RANGE_TOTAL_C / (u / UNIT_MAX);
     let norm = u / UNIT_MAX;
     let dist = |a: usize, b: usize| -> f32 {
         let gl = (low.d[a] - low.d[b]).abs() * norm;
         let gc = ((lb.d[a] - lb.d[b]).abs() + (lr.d[a] - lr.d[b]).abs()) * norm;
-        1.0 + kd * ((gl - SLOPE).max(0.0) + (gc - SLOPE_C).max(0.0))
+        1.0 + kd * ((gl - SLOPE * slope_k).max(0.0) + (gc - SLOPE_C).max(0.0)) + kc * (gc - DRIFT_C).max(0.0)
     };
     let mut dx = Plane::new(w, h, 1.0);
     let mut dy = Plane::new(w, h, 1.0);
@@ -308,7 +322,8 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     drop(dy);
     // Smooth the bases over the clothes only (each value weighted by the clothes map, then
     // divided by the smoothed map).
-    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i] * mask.d[i], lb.d[i] * mask.d[i], lr.d[i] * mask.d[i], mask.d[i]]).collect() };
+    // The brightness is averaged as light (not as its logarithm, whose mean is darker).
+    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i].exp() * mask.d[i], lb.d[i] * mask.d[i], lr.d[i] * mask.d[i], mask.d[i]]).collect() };
     let q = domain_filter(q, &dx, &dy_t, sigma);
     drop((dx, dy_t));
     // The change per cell: to the log brightness, a factor on the colour, and a colour shift.
@@ -321,7 +336,7 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
             }
             let s = q.d[i];
             let den = s[3].max(1e-4);
-            let dl = ((s[0] / den - low.d[i]) * mm).clamp(-0.5, 0.6);
+            let dl = (((s[0] / den).max(1e-4).ln() - low.d[i]) * mm).clamp(-0.5, 0.6);
             let (b0, r0) = (lb.d[i], lr.d[i]);
             let (db, dr) = ((s[1] / den - b0) * mm, (s[2] / den - r0) * mm);
             let (b1, r1) = (b0 + db, r0 + dr);
@@ -335,6 +350,23 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
             [dl, fac * (1.0 - wh) + wh, db * wh, dr * wh]
         })
         .collect();
+    // The garment keeps its overall brightness: its folds even out, it is not dimmed.
+    let mut change = change;
+    let (mut s0, mut s1) = (0f64, 0f64);
+    for i in 0..w * h {
+        let wgt = (mask.d[i] * k) as f64;
+        if wgt > 1e-3 {
+            let e = (low.d[i] as f64).exp();
+            s0 += wgt * e;
+            s1 += wgt * e * (change[i][0] as f64).exp();
+        }
+    }
+    if s0 > 0.0 && s1 > 0.0 {
+        let g = (s0 / s1).ln() as f32;
+        for (i, c) in change.iter_mut().enumerate() {
+            c[0] = (c[0] + g * mask.d[i] * k).clamp(-0.5, 0.6);
+        }
+    }
     drop((q, low, lb, lr, mask));
     // Onto the picture, the change brought up to its size.
     let (xa, xb) = (xr[0].0, xr[w - 1].1);
@@ -463,6 +495,81 @@ mod tests {
                 assert_eq!(img.get_pixel(x, y), out.get_pixel(x, y));
             }
         }
+    }
+
+    /// The jacket with a braid of orange hair lying across it (strands with the cloth showing
+    /// between them, soft at its sides), as the face parser calls it clothes; and how much of
+    /// the braid each pixel is.
+    fn braid_on_jacket() -> (RgbImage, Vec<f32>) {
+        let mut img = jacket();
+        let mut alpha = vec![0f32; (W * H) as usize];
+        for y in TOP..H {
+            for x in 0..W {
+                // Distance across the braid, which runs down from (90, TOP) leaning right.
+                let c = 90.0 + 0.3 * (y - TOP) as f32;
+                let d = (x as f32 - c).abs();
+                let body = 1.0 - smoothstep(9.0, 15.0, d);
+                if body <= 0.0 {
+                    continue;
+                }
+                let strand = 0.75 + 0.25 * ((x as f32 - c + 0.5 * y as f32) * 1.6).sin();
+                let a = body * strand;
+                alpha[(y * W + x) as usize] = body;
+                let p = img.get_pixel_mut(x, y);
+                let hair = [190.0 * strand, 105.0 * strand, 40.0 * strand];
+                for c in 0..3 {
+                    p[c] = (p[c] as f32 * (1.0 - a) + hair[c] * a).round() as u8;
+                }
+            }
+        }
+        (img, alpha)
+    }
+
+    #[test]
+    fn hair_lying_on_the_clothes_keeps_its_colour_and_the_cloth_its_brightness() {
+        let (img, alpha) = braid_on_jacket();
+        let face = RawFace { x: 120.0, y: 0.0, w: 160.0, h: 160.0, score: 0.9, lm: [(175.0, 70.0), (225.0, 70.0), (200.0, 95.0), (180.0, 120.0), (220.0, 120.0)] };
+        let k = 440.0 / P_SIDE as f32;
+        let grid = (0..P_SIDE * P_SIDE)
+            .map(|i| {
+                let y = -20.0 + ((i / P_SIDE) as f32 + 0.5) * k;
+                let mut p = [0f32; 6];
+                p[if y > TOP as f32 + 3.0 { P_CLOTHES } else { 0 }] = 1.0;
+                p
+            })
+            .collect();
+        let parse = Parse::new(-20.0, -20.0, k, grid).unwrap();
+        let mut out = img.clone();
+        iron(&mut out, &[(&face, &parse)], None, 1.0);
+        let chroma = |p: &image::Rgb<u8>| {
+            let (_, cb, cr) = ycc(&p.0);
+            (cb * cb + cr * cr).sqrt()
+        };
+        let (mut c0, mut c1, mut l0, mut l1, mut n) = (0f32, 0f32, 0f32, 0f32, 0f32);
+        for y in TOP + 20..H - 10 {
+            for x in 0..W {
+                if alpha[(y * W + x) as usize] > 0.9 {
+                    c0 += chroma(img.get_pixel(x, y));
+                    c1 += chroma(out.get_pixel(x, y));
+                    l0 += lum(&img, x, y);
+                    l1 += lum(&out, x, y);
+                    n += 1.0;
+                }
+            }
+        }
+        assert!(n > 1000.0);
+        // The braid is not washed toward the cloth's grey, nor lightened.
+        assert!(c1 > c0 * 0.82, "braid colour {} → {}", c0 / n, c1 / n);
+        assert!((l1 / l0 - 1.0).abs() < 0.07, "braid brightness {} → {}", l0 / n, l1 / n);
+        // The cloth (away from the braid) as bright as before: folds even out, nothing dims.
+        let (mut b0, mut b1) = (0f32, 0f32);
+        for y in TOP + 20..H - 10 {
+            for x in 160..W - 10 {
+                b0 += lum(&img, x, y);
+                b1 += lum(&out, x, y);
+            }
+        }
+        assert!((b1 / b0 - 1.0).abs() < 0.02, "cloth brightness {b0} → {b1}");
     }
 
     #[test]

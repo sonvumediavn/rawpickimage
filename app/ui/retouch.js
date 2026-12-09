@@ -22,19 +22,24 @@ const RT_TABS = [
       ["bodyEven", "Đồng nhất màu da"],
       ["doubleChin", "Xoá cằm đôi", "sw"],
     ] },
+    { id: "pro", title: "Da chuyên nghiệp (tách tần số, Dodge & Burn)", note: "Như dân retouch làm tay: tách da thành lớp vân (lỗ chân lông) và lớp sáng tối, chỉ làm đều lớp sáng tối, nên da mịn, đều mà vẫn còn lỗ chân lông. «Tạo khối» làm rõ khối sẵn có của mặt: sống mũi, gò má sáng lên, viền hàm tối nhẹ.", items: [
+      ["dodgeBurn", "Dodge & Burn (làm đều mảng sáng tối)"],
+      ["highlight", "Tạo khối (contour)"],
+      ["glow", "Da căng bóng"],
+      ["skinTexture", "Vân da (lỗ chân lông)", "pm"],
+    ] },
     { id: "features", title: "Đẹp ngũ quan thông minh", items: [
       ["teethYellow", "Khử vàng răng", "sw"],
       ["teeth", "Trắng răng"],
       ["eyes", "Làm đẹp ánh mắt"],
-      ["highlight", "Tạo khối sáng"],
       ["sharpen", "Tăng nét (mặt)"],
       ["oil", "Giảm bóng dầu"],
     ] },
     { id: "makeup", title: "Trang điểm (chỉ dành cho nữ)", note: "Mẫu trang điểm (lông mày, mắt, má hồng, son) sẽ có ở bản sau.", items: [] },
   ] },
-  { id: "shape", icon: "⛹", title: "Dáng người & gương mặt", groups: [
-    { id: "body", title: "Mô hình toàn thân thông minh", note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân).", items: [
-      ["bodyAuto", "Chỉnh dáng thông minh"],
+  { id: "shape", icon: "⛹", title: "Dáng người, mặt & quần áo", groups: [
+    { id: "body", title: "Mô hình toàn thân thông minh", note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân). «Tự nắn dáng» là một thanh làm thon mặt, cổ, tay, eo, chân; thấy cả bàn chân thì kéo dài chân, không bao giờ đẩy chân ra khỏi ảnh.", items: [
+      ["bodyAuto", "Tự nắn dáng (auto liquify)"],
       ["slimNeck", "Thon cổ"],
       ["slimArms", "Thon tay"],
       ["slimWaist", "Thon eo"],
@@ -46,8 +51,8 @@ const RT_TABS = [
       ["hairSmooth", "Tóc mượt"],
       ["hairFlyaway", "Xoá tóc con"],
     ] },
-    { id: "clothes", title: "Quần áo (kiểu Retouch4me Fabric)", note: "AI tìm quần áo của người trong ảnh, giảm nếp nhăn và nếp gấp nhưng giữ vân vải, đường may, hoạ tiết.", items: [
-      ["fabric", "Là phẳng quần áo"],
+    { id: "clothes", title: "Quần áo: xoá nếp nhăn (kiểu Retouch4me Fabric)", note: "AI tìm quần áo của người trong ảnh, là phẳng nếp nhăn và nếp gấp nhưng giữ vân vải, ren, đường may, cúc, hoạ tiết. Kéo mạnh để xoá cả nếp gấp to.", items: [
+      ["fabric", "Xoá nếp nhăn quần áo (là phẳng)"],
     ] },
     { id: "face", title: "Tái tạo gương mặt", note: "Trái / phải theo ảnh. Bấm 🔗 để chỉnh hai bên cùng lúc.", items: [
       ["Thon mặt", "slimLeft", "slimRight", "pair"],
@@ -113,10 +118,10 @@ const RT_LOOKS = [
 ];
 // Gentle starting points per audience: retouched, still the same person.
 const RT_AUDIENCE = {
-  chung: { skinAi: 70, blemish: 45, blemishBody: 30, smooth: 35, evenTone: 35, wrinkleForehead: 30, wrinkleEyes: 30, darkCircles: 40, wrinkleMouth: 25, wrinkleNeck: 30, lips: 0, skinLight: 12, bodyEven: 25, doubleChin: 0, teethYellow: true, teeth: 35, eyes: 30, highlight: 0, sharpen: 20, oil: 40 },
-  nam: { skinAi: 60, blemish: 40, blemishBody: 20, smooth: 20, evenTone: 25, wrinkleForehead: 20, wrinkleEyes: 20, darkCircles: 35, wrinkleMouth: 15, wrinkleNeck: 15, lips: 0, skinLight: 0, bodyEven: 15, doubleChin: 0, teethYellow: true, teeth: 30, eyes: 25, highlight: 0, sharpen: 30, oil: 50 },
-  nu: { skinAi: 80, blemish: 60, blemishBody: 40, smooth: 50, evenTone: 45, wrinkleForehead: 40, wrinkleEyes: 40, darkCircles: 50, wrinkleMouth: 35, wrinkleNeck: 40, lips: 25, skinLight: 30, bodyEven: 35, doubleChin: 60, teethYellow: true, teeth: 45, eyes: 35, highlight: 20, sharpen: 15, oil: 45 },
-  tre: { skinAi: 40, blemish: 25, blemishBody: 15, smooth: 15, evenTone: 15, wrinkleForehead: 0, wrinkleEyes: 0, darkCircles: 15, wrinkleMouth: 0, wrinkleNeck: 0, lips: 0, skinLight: 5, bodyEven: 10, doubleChin: 0, teethYellow: false, teeth: 15, eyes: 15, highlight: 0, sharpen: 10, oil: 25 },
+  chung: { skinAi: 70, blemish: 45, blemishBody: 30, smooth: 35, evenTone: 35, wrinkleForehead: 30, wrinkleEyes: 30, darkCircles: 40, wrinkleMouth: 25, wrinkleNeck: 30, lips: 0, skinLight: 12, bodyEven: 25, doubleChin: 0, teethYellow: true, teeth: 35, eyes: 30, highlight: 15, sharpen: 20, oil: 35, dodgeBurn: 35, glow: 15, fabric: 40 },
+  nam: { skinAi: 60, blemish: 40, blemishBody: 20, smooth: 20, evenTone: 25, wrinkleForehead: 20, wrinkleEyes: 20, darkCircles: 35, wrinkleMouth: 15, wrinkleNeck: 15, lips: 0, skinLight: 0, bodyEven: 15, doubleChin: 0, teethYellow: true, teeth: 30, eyes: 25, highlight: 10, sharpen: 30, oil: 50, dodgeBurn: 25, fabric: 40 },
+  nu: { skinAi: 80, blemish: 60, blemishBody: 40, smooth: 50, evenTone: 45, wrinkleForehead: 40, wrinkleEyes: 40, darkCircles: 50, wrinkleMouth: 35, wrinkleNeck: 40, lips: 25, skinLight: 30, bodyEven: 35, doubleChin: 60, teethYellow: true, teeth: 45, eyes: 35, highlight: 30, sharpen: 15, oil: 30, dodgeBurn: 50, glow: 30, bodyAuto: 30, fabric: 50 },
+  tre: { skinAi: 40, blemish: 25, blemishBody: 15, smooth: 15, evenTone: 15, wrinkleForehead: 0, wrinkleEyes: 0, darkCircles: 15, wrinkleMouth: 0, wrinkleNeck: 0, lips: 0, skinLight: 5, bodyEven: 10, doubleChin: 0, teethYellow: false, teeth: 15, eyes: 15, highlight: 0, sharpen: 10, oil: 25, dodgeBurn: 15, fabric: 25 },
 };
 
 const rt = {
