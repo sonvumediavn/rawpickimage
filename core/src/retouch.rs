@@ -2774,7 +2774,7 @@ fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
         let mv = |k: f32, push_ed: f32| (inward.0 * push_ed * ed * k * seen, inward.1 * push_ed * ed * k * seen);
         // «Tự nắn dáng» gives a little of the slimming and the smoother jaw line by itself.
         let auto = a(s.body_auto);
-        let slim = pick(s.slim_left, s.slim_right, side).max(0.6 * auto);
+        let slim = pick(s.slim_left, s.slim_right, side).max(0.85 * auto);
         if slim > 0.0 {
             push(img, g.at(mm, side * 0.98, -0.05), mv(slim, 0.09), 0.8 * ed);
             push(img, g.at(mm, side * 0.72, -0.62), mv(slim, 0.07), 0.62 * ed);
@@ -2791,7 +2791,7 @@ fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
         if cn > 0.0 {
             push(img, g.at(mm, side * 0.32, -0.78), mv(cn, 0.05), 0.45 * ed);
         }
-        let fs = a(s.face_smooth).max(0.5 * auto);
+        let fs = a(s.face_smooth).max(0.65 * auto);
         if fs > 0.0 {
             push(img, g.at(mm, side * 0.9, -0.35), mv(fs, 0.05), 0.55 * ed);
             push(img, g.at(mm, side * 0.55, -0.75), mv(fs, 0.05), 0.5 * ed);
@@ -2850,44 +2850,137 @@ fn colour_pass(img: &mut RgbImage, s: &Settings) {
 
 // ------------------------------------------------------------------ body and hair
 
-/// Pull a limb (the capsule from `a` to `b`, `rr` wide on each side) toward its axis by up to `k`.
-fn squeeze(img: &mut RgbImage, a: (f32, f32), b: (f32, f32), rr: f32, k: f32) {
-    let (lx, ly) = (b.0 - a.0, b.1 - a.1);
-    let len = (lx * lx + ly * ly).sqrt();
-    if len < 4.0 || rr < 2.0 || k <= 0.0 {
-        return;
+/// A squeeze across a limb or the waist: points within `rr` of the segment from `a` to `b`
+/// are drawn in toward it, most near the middle of `rr`, so the contour comes in and the
+/// background beside it bends smoothly. `side` 0 works on both sides of the axis; +1 or −1
+/// only on one (`side · d > 0`, `d` along the normal): one contour of a limb, the outer one,
+/// so the other side (a waist beside an arm, the other leg) is not pushed out.
+struct Squeeze {
+    a: (f32, f32),
+    u: (f32, f32),
+    n: (f32, f32),
+    len: f32,
+    rr: f32,
+    k: f32,
+    side: f32,
+}
+
+impl Squeeze {
+    fn new(a: (f32, f32), b: (f32, f32), rr: f32, k: f32, side: f32) -> Option<Squeeze> {
+        let (lx, ly) = (b.0 - a.0, b.1 - a.1);
+        let len = (lx * lx + ly * ly).sqrt();
+        if len < 4.0 || rr < 2.0 || k <= 0.0 {
+            return None;
+        }
+        let u = (lx / len, ly / len);
+        Some(Squeeze { a, u, n: (-u.1, u.0), len, rr, k, side })
     }
-    let u = (lx / len, ly / len);
-    let n = (-u.1, u.0);
-    let (w, h) = (img.width() as i64, img.height() as i64);
-    let pad = rr * (1.0 + k) + 3.0;
-    let x0 = ((a.0.min(b.0) - pad) as i64).max(0);
-    let y0 = ((a.1.min(b.1) - pad) as i64).max(0);
-    let x1 = ((a.0.max(b.0) + pad) as i64 + 1).min(w);
-    let y1 = ((a.1.max(b.1) + pad) as i64 + 1).min(h);
+
+    /// The side of the axis away from `from` (a limb's outer contour).
+    fn away_from(a: (f32, f32), b: (f32, f32), from: (f32, f32)) -> f32 {
+        let (lx, ly) = (b.0 - a.0, b.1 - a.1);
+        let m = ((a.0 + b.0) / 2.0 - from.0, (a.1 + b.1) / 2.0 - from.1);
+        if -ly * m.0 + lx * m.1 >= 0.0 { 1.0 } else { -1.0 }
+    }
+
+    /// Where the picture at `q` comes from, as an offset from `q`. The warp never folds (it
+    /// would only from k = 1.25).
+    fn off(&self, q: (f32, f32)) -> (f32, f32) {
+        let rel = (q.0 - self.a.0, q.1 - self.a.1);
+        let t = (rel.0 * self.u.0 + rel.1 * self.u.1) / self.len;
+        if !(-0.15..=1.15).contains(&t) {
+            return (0.0, 0.0);
+        }
+        let d = rel.0 * self.n.0 + rel.1 * self.n.1;
+        if d.abs() >= self.rr {
+            return (0.0, 0.0);
+        }
+        let along = smoothstep(-0.15, 0.2, t) * (1.0 - smoothstep(0.8, 1.15, t));
+        let fall = (1.0 - (d / self.rr).powi(2)).powi(2);
+        let one = if self.side == 0.0 { 1.0 } else { smoothstep(-0.1 * self.rr, 0.1 * self.rr, self.side * d) };
+        let m = d * self.k * along * fall * one;
+        (self.n.0 * m, self.n.1 * m)
+    }
+
+    /// The box it can move, in picture pixels: [x0, y0, x1, y1].
+    fn bounds(&self) -> [f32; 4] {
+        let b = (self.a.0 + self.u.0 * self.len, self.a.1 + self.u.1 * self.len);
+        let pad = self.rr + 0.15 * self.len + 3.0;
+        [self.a.0.min(b.0) - pad, self.a.1.min(b.1) - pad, self.a.0.max(b.0) + pad, self.a.1.max(b.1) + pad]
+    }
+}
+
+/// A limb kept whole through a squeeze meant for something else (an arm beside the waist):
+/// within `r` of the segment from `a` to `b` everything moves as the limb's axis does, so it
+/// is carried along, never stretched. Beyond `r` the limb's move fades into the squeeze's own
+/// over a band five times as wide as the two differ, so what lies around the limb (the
+/// background beside an arm, the gap to the waist) is drawn out gently, never smeared (a
+/// narrow band left a smeared shelf beside a forearm).
+struct Keep {
+    a: (f32, f32),
+    b: (f32, f32),
+    r: f32,
+}
+
+impl Keep {
+    /// The distance from `q` to the limb's axis, and the nearest point of it.
+    fn near(&self, q: (f32, f32)) -> (f32, (f32, f32)) {
+        let (lx, ly) = (self.b.0 - self.a.0, self.b.1 - self.a.1);
+        let l2 = (lx * lx + ly * ly).max(1e-6);
+        let t = (((q.0 - self.a.0) * lx + (q.1 - self.a.1) * ly) / l2).clamp(0.0, 1.0);
+        let c = (self.a.0 + lx * t, self.a.1 + ly * t);
+        (((q.0 - c.0).powi(2) + (q.1 - c.1).powi(2)).sqrt(), c)
+    }
+
+    /// The band over which a difference of `m` pixels between two moves fades.
+    fn band(&self, m: f32) -> f32 {
+        (0.6 * self.r).max(5.0 * m)
+    }
+}
+
+/// Where the picture at `q` comes from, as an offset from `q`, for a squeeze that carries
+/// the limbs in `keep` whole.
+fn squeeze_off(sq: &Squeeze, keep: &[Keep], q: (f32, f32)) -> (f32, f32) {
+    let mut o = sq.off(q);
+    for kp in keep {
+        let (d, c) = kp.near(q);
+        let oc = sq.off(c);
+        let wk = 1.0 - smoothstep(kp.r, kp.r + kp.band(((o.0 - oc.0).powi(2) + (o.1 - oc.1).powi(2)).sqrt()), d);
+        if wk > 0.0 {
+            o = (o.0 + (oc.0 - o.0) * wk, o.1 + (oc.1 - o.1) * wk);
+        }
+    }
+    o
+}
+
+fn squeeze(img: &mut RgbImage, sq: &Squeeze, keep: &[Keep]) {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let mut bx = sq.bounds();
+    for kp in keep {
+        // A kept limb moves with the squeeze wherever it is, inside the box or not. The most a
+        // squeeze moves anything is under 0.3·k·rr (outside its box it moves nothing).
+        let pad = kp.r + kp.band(0.3 * sq.k * sq.rr) + 2.0;
+        bx = [bx[0].min(kp.a.0.min(kp.b.0) - pad), bx[1].min(kp.a.1.min(kp.b.1) - pad), bx[2].max(kp.a.0.max(kp.b.0) + pad), bx[3].max(kp.a.1.max(kp.b.1) + pad)];
+    }
+    let (x0, y0) = (bx[0].max(0.0) as u32, bx[1].max(0.0) as u32);
+    let (x1, y1) = ((bx[2] + 1.0).min(w).max(0.0) as u32, (bx[3] + 1.0).min(h).max(0.0) as u32);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let cur = image::imageops::crop_imm(img, x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32).to_image();
-    for y in y0..y1 {
+    let cur = image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
+    let stride = img.width() as usize * 3;
+    let buf: &mut [u8] = img;
+    buf.par_chunks_mut(stride).enumerate().skip(y0 as usize).take((y1 - y0) as usize).for_each(|(y, row)| {
         for x in x0..x1 {
-            let rel = (x as f32 + 0.5 - a.0, y as f32 + 0.5 - a.1);
-            let t = (rel.0 * u.0 + rel.1 * u.1) / len;
-            if !(-0.15..=1.15).contains(&t) {
+            let q = (x as f32 + 0.5, y as f32 + 0.5);
+            let o = squeeze_off(sq, keep, q);
+            if o.0.abs() < 1e-3 && o.1.abs() < 1e-3 {
                 continue;
             }
-            let d = rel.0 * n.0 + rel.1 * n.1;
-            if d.abs() >= rr {
-                continue;
-            }
-            let along = smoothstep(-0.15, 0.2, t) * (1.0 - smoothstep(0.8, 1.15, t));
-            let fall = (1.0 - (d / rr).powi(2)).powi(2);
-            let sd = d * (1.0 + k * along * fall);
-            let sx = a.0 + u.0 * t * len + n.0 * sd - 0.5 - x0 as f32;
-            let sy = a.1 + u.1 * t * len + n.1 * sd - 0.5 - y0 as f32;
-            img.put_pixel(x as u32, y as u32, sample(&cur, sx, sy));
+            let p = sample(&cur, q.0 + o.0 - 0.5 - x0 as f32, q.1 + o.1 - 0.5 - y0 as f32);
+            row[x as usize * 3..x as usize * 3 + 3].copy_from_slice(&p.0);
         }
-    }
+    });
 }
 
 /// Stretch everything below `top` taller by `f` (the bottom edge goes out of the frame).
@@ -2921,40 +3014,86 @@ fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
     }
     let mid = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
     let sm = mid(ls, rs, 0.5);
+    let hips = (p(L_HIP), p(R_HIP));
+    let hm = match hips {
+        (Some(lh), Some(rh)) => Some(mid(lh, rh, 0.5)),
+        _ => None,
+    };
+    // The arms as the pose has them: shoulder, elbow, wrist (each as far as it is seen).
+    let mut arms: Vec<[Option<(f32, f32)>; 3]> = [(L_SHOULDER, L_ELBOW, L_WRIST), (R_SHOULDER, R_ELBOW, R_WRIST)].iter().map(|&(a1, b1, c1)| [p(a1), p(b1), p(c1)]).collect();
+    // An arm kept whole: upper arm and forearm, as thick as an arm is for these shoulders.
+    let kept = |arms: &Vec<[Option<(f32, f32)>; 3]>| -> Vec<Keep> {
+        let mut v = vec![];
+        for arm in arms {
+            if let (Some(a1), Some(b1)) = (arm[0], arm[1]) {
+                v.push(Keep { a: mid(a1, b1, 0.15), b: b1, r: 0.2 * sw });
+                if let Some(c1) = arm[2] {
+                    v.push(Keep { a: b1, b: c1, r: 0.17 * sw });
+                }
+            }
+        }
+        v
+    };
     // At 100 an arm or the waist comes out about a fifth thinner at its edge, the neck and
-    // legs a little less; «Tự nắn dáng» at 100 gives that everywhere at once. The warp never
-    // folds (it would only from k = 1.25), and the background beside the body bends smoothly.
+    // legs a little less; «Tự nắn dáng» at 100 gives that everywhere at once, from the legs to
+    // the face (the face in `reshape_face`). The background beside the body bends smoothly.
     let k = amt(s.slim_neck, 0.75);
     if k > 0.0 {
         if let Some(nose) = p(NOSE) {
-            squeeze(img, mid(sm, nose, 0.05), mid(sm, nose, 0.6), 0.36 * sw, 0.42 * k);
+            if let Some(sq) = Squeeze::new(mid(sm, nose, 0.05), mid(sm, nose, 0.6), 0.36 * sw, 0.42 * k, 0.0) {
+                squeeze(img, &sq, &[]);
+            }
         }
     }
-    let k = amt(s.slim_arms, 1.0);
-    if k > 0.0 {
-        for (sh, el, wr) in [(L_SHOULDER, L_ELBOW, L_WRIST), (R_SHOULDER, R_ELBOW, R_WRIST)] {
-            if let (Some(a1), Some(b1)) = (p(sh), p(el)) {
-                squeeze(img, mid(a1, b1, 0.1), b1, 0.3 * sw, 0.42 * k);
-                if let Some(c1) = p(wr) {
-                    squeeze(img, b1, mid(b1, c1, 0.85), 0.24 * sw, 0.32 * k);
+    // The waist first, both sides, with the arms carried along whole: a squeeze stretches what
+    // lies just beyond the contour it pulls in, and an arm hanging there came out wider (the
+    // waist slimmer, the arm «forgotten»).
+    let k = amt(s.slim_waist, 1.0);
+    if let (true, (Some(lh), Some(rh)), Some(hm)) = (k > 0.0, hips, hm) {
+        let hw = ((lh.0 - rh.0).powi(2) + (lh.1 - rh.1).powi(2)).sqrt();
+        if let Some(sq) = Squeeze::new(mid(sm, hm, 0.35), mid(sm, hm, 1.05), 0.95 * sw.max(hw), 0.42 * k, 0.0) {
+            squeeze(img, &sq, &kept(&arms));
+            // The arms are where the squeeze carried them.
+            for arm in arms.iter_mut() {
+                for q in arm.iter_mut().flatten() {
+                    let o = sq.off(*q);
+                    *q = (q.0 - o.0, q.1 - o.1);
                 }
             }
         }
     }
-    let hips = (p(L_HIP), p(R_HIP));
-    let k = amt(s.slim_waist, 1.0);
-    if let (true, (Some(lh), Some(rh))) = (k > 0.0, hips) {
-        let hm = mid(lh, rh, 0.5);
-        let hw = ((lh.0 - rh.0).powi(2) + (lh.1 - rh.1).powi(2)).sqrt();
-        squeeze(img, mid(sm, hm, 0.35), mid(sm, hm, 1.05), 0.95 * sw.max(hw), 0.42 * k);
-    }
-    let k = amt(s.slim_legs, 1.0);
+    // Then each arm from its outer side (the side away from the body), upper arm and forearm.
+    let k = amt(s.slim_arms, 1.0);
     if k > 0.0 {
+        for arm in &arms {
+            if let (Some(a1), Some(b1)) = (arm[0], arm[1]) {
+                let (ua, ub) = (mid(a1, b1, 0.1), b1);
+                if let Some(sq) = Squeeze::new(ua, ub, 0.36 * sw, 0.62 * k, Squeeze::away_from(ua, ub, hm.map_or(sm, |h| mid(sm, h, 0.5)))) {
+                    squeeze(img, &sq, &[]);
+                }
+                if let Some(c1) = arm[2] {
+                    let (fa, fb) = (b1, mid(b1, c1, 0.85));
+                    if let Some(sq) = Squeeze::new(fa, fb, 0.28 * sw, 0.5 * k, Squeeze::away_from(fa, fb, hm.map_or(sm, |h| mid(sm, h, 0.5)))) {
+                        squeeze(img, &sq, &[]);
+                    }
+                }
+            }
+        }
+    }
+    // The legs from their outer side too (the other leg is not pushed out), the arms and hands
+    // beside them kept whole.
+    let k = amt(s.slim_legs, 1.0);
+    if let (true, Some(hm)) = (k > 0.0, hm) {
+        let keep = kept(&arms);
         for (hp, kn, an) in [(L_HIP, L_KNEE, L_ANKLE), (R_HIP, R_KNEE, R_ANKLE)] {
             if let (Some(a1), Some(b1)) = (p(hp), p(kn)) {
-                squeeze(img, a1, b1, 0.34 * sw, 0.38 * k);
+                if let Some(sq) = Squeeze::new(a1, b1, 0.4 * sw, 0.5 * k, Squeeze::away_from(a1, b1, hm)) {
+                    squeeze(img, &sq, &keep);
+                }
                 if let Some(c1) = p(an) {
-                    squeeze(img, b1, c1, 0.26 * sw, 0.26 * k);
+                    if let Some(sq) = Squeeze::new(b1, c1, 0.3 * sw, 0.4 * k, Squeeze::away_from(b1, c1, hm)) {
+                        squeeze(img, &sq, &keep);
+                    }
                 }
             }
         }
@@ -3644,10 +3783,11 @@ mod tests {
         };
         let (c0, f0, c1, f1) = (rms(15, 85, false), rms(115, 185, false), rms(15, 85, true), rms(115, 185, true));
         // The coarse half comes much nearer the fine one, and the fine one keeps its pores (a
-        // little stronger, if anything: skin left too smooth reads as smeared).
+        // little stronger, if anything: skin left too smooth reads as smeared). The coarse ones
+        // come down by about a fifth, no more: taken further the skin looked «bết» (2026-12-10).
         assert!(c1 / f1 < 0.65 * (c0 / f0), "coarse/fine {} → {}", c0 / f0, c1 / f1);
         assert!(f1 > 0.95 * f0, "fine pores {f0} → {f1}");
-        assert!(c1 < c0 * 0.75, "coarse pores {c0} → {c1}");
+        assert!(c1 < c0 * 0.8 && c1 > c0 * 0.6, "coarse pores {c0} → {c1}");
     }
 
     #[test]
@@ -3789,6 +3929,110 @@ mod tests {
         let some = width(&Settings { body_auto: 40.0, ..Default::default() });
         assert!(some < 48.0 * 0.95 && some > auto, "40: {some}");
         assert_eq!(width(&Settings::default()), 48.0);
+    }
+
+    /// `standing` with arms hanging beside the torso: elbows at 160, wrists at 215.
+    fn with_arms(mut sk: crate::pose::Skeleton) -> crate::pose::Skeleton {
+        use crate::pose::*;
+        for (i, x, y) in [(R_ELBOW, 100.0, 160.0), (R_WRIST, 102.0, 215.0), (L_ELBOW, 200.0, 160.0), (L_WRIST, 198.0, 215.0)] {
+            sk.pts[i] = Point { x, y, vis: 0.9, pres: 0.9 };
+        }
+        sk
+    }
+
+    #[test]
+    fn auto_liquify_slims_the_arms_beside_the_waist_too() {
+        // A dark torso 48 px wide and, 11 px beside it, arms 16 px thick (upper arm from the
+        // shoulder to the elbow, then the forearm), on a light ground. Half-length: no feet.
+        let mut half = with_arms(standing(0.0));
+        for i in [crate::pose::L_ANKLE, crate::pose::R_ANKLE, crate::pose::L_KNEE, crate::pose::R_KNEE] {
+            half.pts[i].vis = 0.0;
+        }
+        let near = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+            let (lx, ly) = (b.0 - a.0, b.1 - a.1);
+            let t = (((p.0 - a.0) * lx + (p.1 - a.1) * ly) / (lx * lx + ly * ly)).clamp(0.0, 1.0);
+            ((p.0 - a.0 - lx * t).powi(2) + (p.1 - a.1 - ly * t).powi(2)).sqrt()
+        };
+        let arm = |p: (f32, f32), sh: (f32, f32), el: (f32, f32), wr: (f32, f32)| p.1 > 105.0 && (near(p, sh, el) < 8.0 || near(p, el, wr) < 8.0);
+        let rows = |s: &Settings| {
+            let mut img = RgbImage::from_fn(300, 400, |x, y| {
+                let p = (x as f32 + 0.5, y as f32 + 0.5);
+                let torso = (126..174).contains(&x) && (100..200).contains(&y);
+                if torso || arm(p, (120.0, 100.0), (100.0, 160.0), (102.0, 215.0)) || arm(p, (180.0, 100.0), (200.0, 160.0), (198.0, 215.0)) {
+                    image::Rgb([60, 50, 45])
+                } else {
+                    image::Rgb([220, 220, 220])
+                }
+            });
+            reshape_body(&mut img, &half, s);
+            // The dark runs along a row: left arm, torso, right arm, each in one piece.
+            [140u32, 170].map(|y| {
+                let mut runs = vec![];
+                let mut start = None;
+                for x in 0..300 {
+                    let dark = img.get_pixel(x, y)[0] < 140;
+                    match (dark, start) {
+                        (true, None) => start = Some(x),
+                        (false, Some(x0)) => {
+                            runs.push((x - x0) as f32);
+                            start = None;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(runs.len(), 3, "row {y}: two arms and the torso, nothing torn or folded: {runs:?}");
+                runs
+            })
+        };
+        let before = rows(&Settings::default());
+        let after = rows(&Settings { body_auto: 100.0, ..Default::default() });
+        for (b, a) in before.iter().zip(&after) {
+            for side in [0, 2] {
+                // An arm beside the waist used to come out wider (the waist's squeeze drew it out).
+                assert!(a[side] < 0.92 * b[side] && a[side] > 0.6 * b[side], "arm {} -> {}", b[side], a[side]);
+            }
+        }
+        assert!(after[1][1] < 0.85 * before[1][1], "the waist still clearly thinner: {} -> {}", before[1][1], after[1][1]);
+    }
+
+    #[test]
+    fn a_kept_arm_moves_whole_and_nothing_around_it_is_smeared() {
+        // The waist squeeze of a real photo (a bride, arms hanging close beside her waist): a
+        // narrow fade around the kept arm drew a smeared shelf beside the forearm.
+        let mid = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let sw = 188.0;
+        let sq = Squeeze::new((529.0, 683.0), (529.5, 863.4), 178.6, 0.42, 0.0).unwrap();
+        let keep = [
+            Keep { a: mid((435.0, 595.0), (403.0, 778.0), 0.15), b: (403.0, 778.0), r: 0.2 * sw },
+            Keep { a: (403.0, 778.0), b: (411.0, 927.0), r: 0.17 * sw },
+            Keep { a: mid((623.0, 590.0), (743.0, 744.0), 0.15), b: (743.0, 744.0), r: 0.2 * sw },
+            Keep { a: (743.0, 744.0), b: (861.0, 814.0), r: 0.17 * sw },
+        ];
+        // How much the picture is drawn out (the area a pixel of it covers after the move).
+        let mut worst = f32::MAX;
+        for y in (560..1000).step_by(3) {
+            for x in (280..900).step_by(3) {
+                let q = (x as f32, y as f32);
+                let at = |dx: f32, dy: f32| {
+                    let o = squeeze_off(&sq, &keep, (q.0 + dx, q.1 + dy));
+                    (q.0 + dx + o.0, q.1 + dy + o.1)
+                };
+                let (xa, xb, ya, yb) = (at(-0.5, 0.0), at(0.5, 0.0), at(0.0, -0.5), at(0.0, 0.5));
+                let det = (xb.0 - xa.0) * (yb.1 - ya.1) - (xb.1 - xa.1) * (yb.0 - ya.0);
+                worst = worst.min(det);
+            }
+        }
+        assert!(worst > 0.5, "nothing drawn out more than twice: {worst}");
+        // The upper arm by the waist (31 px either side of its axis) moves as one piece: across
+        // it the move is the same, so it is never drawn wider.
+        let (a, b) = (keep[0].a, keep[0].b);
+        let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let n = ((b.1 - a.1) / len, -(b.0 - a.0) / len);
+        let c = mid(a, b, 0.5);
+        let o1 = squeeze_off(&sq, &keep, (c.0 - 31.0 * n.0, c.1 - 31.0 * n.1));
+        let o2 = squeeze_off(&sq, &keep, (c.0 + 31.0 * n.0, c.1 + 31.0 * n.1));
+        assert!(o1.0.abs() > 8.0, "the arm goes in with the waist: {o1:?}");
+        assert!((o1.0 - o2.0).abs() < 0.3 && (o1.1 - o2.1).abs() < 0.3, "{o1:?} {o2:?}");
     }
 
     #[test]
