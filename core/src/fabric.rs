@@ -1,29 +1,38 @@
-//! «Là phẳng quần áo»: creases and folds on clothes softened, in the spirit of Retouch4me
+//! «Là phẳng quần áo»: creases and folds on clothes smoothed away, in the spirit of Retouch4me
 //! Fabric, on the CPU.
 //!
 //! A crease is mostly light and shade: the cloth is the same, it only faces the light at
 //! another angle. So the work is on the brightness, as its logarithm (shading multiplies the
-//! light; the logarithm makes that a sum), in two parts: the fine one (the weave, stitches, a
-//! thin crease line) stays as it is; the rest, a base that an edge-keeping blur leaves with
-//! sharp seams, pocket edges and print outlines, is smoothed across gentle slopes only (Gastal
-//! and Oliveira's domain transform, where a steep step stops the smoothing). A fold's soft
-//! shading spreads out; a seam, a lapel, a button or a print does not. The reach stays about a
-//! fold wide, so the body's own volume under the cloth stays. Cloth is deeper in colour in its
-//! shadows: how much, the main cloth's colour against its light tells, and a lifted shadow loses
-//! that tint (no warm streak where a crease was). Colours are never averaged, so nothing carries
-//! one colour onto another (the leaves of a bouquet onto a white dress), and colour change adds
-//! up on the way across, so hair lying on the clothes (which the parser calls clothes) keeps its
-//! light even when its edge is soft. The light is averaged as light, and the garment keeps its
-//! overall brightness: ironed, not dimmed.
+//! light; the logarithm makes that a sum), in two parts, as a retoucher's frequency separation:
+//!
+//! - The base, a median that leaves out the weave and anything narrower than about a sixth of
+//!   an eye distance and keeps seams, pocket edges and print outlines as sharp as shot. It is
+//!   evened across gentle slopes only (Gastal and Oliveira's domain transform, where a steep
+//!   step or another colour stops it) toward the light of the lit cloth around: a fold's shade
+//!   comes up, a white shirt stays white. Its reach is about a fold wide, and near the
+//!   clothes' outline it works less, so the body's own volume under the cloth stays.
+//! - The fine part: a crease's line, narrower than the base's reach, goes back to the cloth
+//!   beside it at the picture's own resolution, down to a faint trace, so no thin line and no
+//!   light rim stays where the folds around it were evened out. What is sharp over a run of
+//!   cells (a stitch line, a seam, a button, lace, a print), very deep (a cast shadow, a
+//!   strap), another colour or skin keeps its own; so do the weave and anything fainter than
+//!   the trace (a seam's raised band).
+//!
+//! Cloth is deeper in colour in its shades (light bouncing inside a fold): a shade lifted
+//! takes the colour of the lit cloth around it as far as its light goes, and a crease's line
+//! its colour back with its light, so no warm streak stays where a crease was. A cell of
+//! another colour than what it was averaged with (beyond the deeper tint of a shade), or that
+//! the face parser calls skin, keeps its own light: skin in a collar's opening, hair lying on
+//! the clothes, a bouquet. The garment is never dimmed.
 //!
 //! Where: the clothes the face parser finds in a square nine faces wide around each of the
 //! biggest faces (down to the knees of someone standing), less what the person mask calls
 //! background when there is one. Sizes go by the face, so the 1600 px preview and the 24 MP
 //! file come out alike: the work is done at no more than 80 px per eye distance, and only the
-//! change is brought up to the picture's size.
+//! change is brought up to the picture's size (a crease's line, at that size).
 
 use crate::faces::RawFace;
-use crate::retouch::{guided, Parse, Plane, P_CLOTHES};
+use crate::retouch::{box_blur, max_filter, Parse, Plane, P_BODY, P_CLOTHES, P_FACE};
 use image::RgbImage;
 use rayon::prelude::*;
 
@@ -42,11 +51,29 @@ const RANGE: f32 = 0.05;
 /// Colour change per pixel (at 80 px per eye distance) that a fold's shadow may drift by, and
 /// how much colour change in all, beyond that, makes a full step of the smoothing's reach.
 const DRIFT_C: f32 = 0.01;
-const RANGE_TOTAL_C: f32 = 0.1;
-/// A cell whose colour is this far from the colour it was averaged with is ironed less, and
-/// not at all from the second on.
+const RANGE_TOTAL_C: f32 = 0.03;
+/// A cell whose colour is this far from the colour it was averaged with (beyond the deeper tint
+/// a fold's shade may have) is not this cloth: ironed less, and not at all from the sum of both.
 const SAME_C0: f32 = 0.04;
-const SAME_C1: f32 = 0.1;
+const SAME_C1: f32 = 0.06;
+/// How much more tint (L1, colour per brightness) a shade may have per unit of its depth (log
+/// brightness): cloth is deeper in colour in a fold, light bouncing inside it.
+const SHADE_TINT: f32 = 0.2;
+/// The same for a crease's line, measured against the cloth right beside it: the narrow core of
+/// a fold on a cream shirt is warm (log depth 0.3, tint 0.18), skin in a collar's opening far more.
+const LINE_TINT: f32 = 0.5;
+/// A crease's line deeper (log brightness) than this is a cast shadow, a dark print or a strap:
+/// kept, from the second on.
+const LINE_DEEP0: f32 = 0.35;
+const LINE_DEEP1: f32 = 0.6;
+/// A crease's line goes down to about this much (log brightness): a seam's raised band, a
+/// pocket's padding, the weave are fainter and stay as they are.
+const LINE_TRACE: f32 = 0.03;
+/// Sharp, not a crease: what a cell's 3×3 mean leaves of the fine part, for its size (from
+/// this ratio on, where cells are about pixels); or the brightness spread inside a cell beyond
+/// what the slope around it explains (this many times over).
+const SHARP_ROUGH: f32 = 0.4;
+const SHARP_SPREAD: f32 = 1.6;
 /// Change of log brightness that a crease gets in full; of a deeper shade, only some.
 const KNEE: f32 = 0.2;
 
@@ -78,17 +105,18 @@ pub fn iron(img: &mut RgbImage, parts: &[(&RawFace, &Parse)], person: Option<&Pl
     }
 }
 
-/// Four values per pixel: the channels the smoothing carries together.
+/// The channels the smoothing carries together, per pixel.
+const NQ: usize = 5;
 struct Quad {
     w: usize,
     h: usize,
-    d: Vec<[f32; 4]>,
+    d: Vec<[f32; NQ]>,
 }
 
 impl Quad {
     fn transpose(&self) -> Quad {
         let (w, h) = (self.w, self.h);
-        let mut out = vec![[0f32; 4]; w * h];
+        let mut out = vec![[0f32; NQ]; w * h];
         // Blocks of 32 columns: rows are read in order, 32 output rows written in step.
         out.par_chunks_mut(h * 32).enumerate().for_each(|(bi, blk)| {
             let x0 = bi * 32;
@@ -149,14 +177,14 @@ fn rows(j: &mut Quad, d: &Plane, c: f32) {
         for x in 1..w {
             let (a, p) = (v[x], row[x - 1]);
             let q = &mut row[x];
-            for ch in 0..4 {
+            for ch in 0..NQ {
                 q[ch] += a * (p[ch] - q[ch]);
             }
         }
         for x in (0..w.saturating_sub(1)).rev() {
             let (a, n) = (v[x + 1], row[x + 1]);
             let q = &mut row[x];
-            for ch in 0..4 {
+            for ch in 0..NQ {
                 q[ch] += a * (n[ch] - q[ch]);
             }
         }
@@ -194,67 +222,38 @@ fn ycc(p: &[u8]) -> (f32, f32, f32) {
     (y, (b - y) * 0.564, (r - y) * 0.713)
 }
 
-/// How the main cloth's colour (per brightness) goes with its light: in a fold's shadow cloth
-/// is deeper in colour (warmer, on cream or white), so a shadow that is lifted takes that much
-/// of its tint off too, and a crease does not stay behind as a warm streak. Fitted (robustly,
-/// twice reweighted) over the cells near the clothes' commonest colour, so a scarf, hair or a
-/// print does not sway it. Returns that colour and the slopes for both channels.
-fn light_colour_slope(low: &Plane, lb: &Plane, lr: &Plane, mask: &Plane) -> ([f32; 2], [f32; 2]) {
-    let idx: Vec<usize> = (0..mask.d.len()).filter(|&i| mask.d[i] >= 0.5).collect();
-    if idx.len() < 50 {
-        return ([0.0; 2], [0.0; 2]);
+/// How far a colour (chroma per brightness) is from another beyond what shade explains: the
+/// same hue, from a little less to a little more of it (up to `more` times more again, for a
+/// deeper shade).
+fn unlike(own: [f32; 2], avg: [f32; 2], more: f32) -> f32 {
+    let aa = avg[0] * avg[0] + avg[1] * avg[1];
+    let t = if aa > 1e-6 { ((own[0] * avg[0] + own[1] * avg[1]) / aa).clamp(0.8, 1.25 + more) } else { 1.0 };
+    (own[0] - avg[0] * t).abs() + (own[1] - avg[1] * t).abs()
+}
+
+/// How much of a cell is still this cloth, from its colour `own` against `avg`, for a shade of
+/// log depth `depth`: the tolerance grows with the depth by `tint` per unit.
+fn same_cloth(own: [f32; 2], avg: [f32; 2], depth: f32, tint: f32) -> f32 {
+    let t0 = SAME_C0 + tint * depth;
+    1.0 - smoothstep(t0, t0 + SAME_C1, unlike(own, avg, 1.5 * depth))
+}
+
+/// Mean over each 3×3 block (at the edges, over the cells that exist).
+fn box3(p: &Plane) -> Plane {
+    box_blur(p, 1)
+}
+
+/// Median of `p` over the cells where `mask` is at least a half.
+fn median_over(p: &Plane, mask: &Plane) -> f32 {
+    let mut v: Vec<f32> = p.d.iter().zip(&mask.d).filter(|(_, m)| **m >= 0.5).map(|(a, _)| *a).collect();
+    if v.is_empty() {
+        return 0.0;
     }
-    let median = |c: &Plane| {
-        let mut v: Vec<f32> = idx.iter().map(|&i| c.d[i]).collect();
-        let mid = v.len() / 2;
-        *v.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1
-    };
-    let med = [median(lb), median(lr)];
-    let near: Vec<usize> = idx.into_iter().filter(|&i| (lb.d[i] - med[0]).abs() + (lr.d[i] - med[1]).abs() < 0.1).collect();
-    let fit = |c: &Plane, prev: Option<(f64, f64)>| -> Option<(f64, f64)> {
-        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
-        for &i in &near {
-            let (x, y) = (low.d[i] as f64, c.d[i] as f64);
-            let w = mask.d[i] as f64
-                * match prev {
-                    Some((a, b)) => {
-                        let r = (y - (a + b * x)) / 0.03;
-                        1.0 / (1.0 + r * r)
-                    }
-                    None => 1.0,
-                };
-            sw += w;
-            sx += w * x;
-            sy += w * y;
-            sxx += w * x * x;
-            sxy += w * x * y;
-        }
-        if sw < 30.0 {
-            return None;
-        }
-        let (mx, my) = (sx / sw, sy / sw);
-        let var = sxx / sw - mx * mx;
-        let b = if var < 1e-4 { 0.0 } else { ((sxy / sw - mx * my) / var).clamp(-0.25, 0.25) };
-        Some((my - b * mx, b))
-    };
-    let slope = |c: &Plane| {
-        let mut f = fit(c, None);
-        for _ in 0..2 {
-            f = f.and_then(|p| fit(c, Some(p)));
-        }
-        f.map_or(0.0, |p| p.1 as f32)
-    };
-    (med, [slope(lb), slope(lr)])
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1
 }
 
 /// One face's clothes.
-/// How far a colour (chroma per brightness) is from another beyond what shade explains: the
-/// same hue, from a little less to a little more of it.
-fn unlike(own: [f32; 2], avg: [f32; 2]) -> f32 {
-    let aa = avg[0] * avg[0] + avg[1] * avg[1];
-    let t = if aa > 1e-6 { ((own[0] * avg[0] + own[1] * avg[1]) / aa).clamp(0.8, 1.25) } else { 1.0 };
-    (own[0] - avg[0] * t).abs() + (own[1] - avg[1] * t).abs()
-}
 
 fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: Option<&Plane>, k: f32) {
     // A face box is about 3.2 eye distances (turned heads too, unlike the eyes): the unit.
@@ -275,17 +274,24 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     // seams, lapels and print outlines are steeper still and stay.
     let sigma = (0.3 + 0.4 * k) * u;
     let slope_k = 1.0 + k;
-    let r = (0.075 * u).round().max(1.0) as usize;
+    // The base's reach: a crease narrower than about this (a sixth of an eye distance) is a
+    // crease's line, wider is a fold's shade.
+    let rm = (0.08 * u).round().max(1.0) as usize;
     // The clothes map on the working grid over the whole square.
     let (gw, gh) = (((rx1 - rx0) * sc).ceil() as usize, ((ry1 - ry0) * sc).ceil() as usize);
     let mut m = vec![0f32; gw * gh];
-    m.par_chunks_mut(gw).enumerate().for_each(|(j, row)| {
-        for (i, v) in row.iter_mut().enumerate() {
+    // And how much of it the parser calls skin (a collar's opening, a bare shoulder in a wide
+    // neckline): that keeps its own light, whatever the clothes map says.
+    let mut sk = vec![0f32; gw * gh];
+    m.par_chunks_mut(gw).zip(sk.par_chunks_mut(gw)).enumerate().for_each(|(j, (row, srow))| {
+        for (i, (v, sv)) in row.iter_mut().zip(srow.iter_mut()).enumerate() {
             let pt = (rx0 + (i as f32 + 0.5) / sc, ry0 + (j as f32 + 0.5) / sc);
-            let mut c = parse.at(pt).map(|p| smoothstep(0.3, 0.7, p[P_CLOTHES])).unwrap_or(0.0);
+            let Some(p) = parse.at(pt) else { continue };
+            let mut c = smoothstep(0.3, 0.7, p[P_CLOTHES]);
             if c <= 0.0 {
                 continue;
             }
+            *sv = smoothstep(0.25, 0.5, p[P_BODY] + p[P_FACE]);
             for d in done {
                 if let Some(p) = d.at(pt) {
                     c *= 1.0 - smoothstep(0.3, 0.7, p[P_CLOTHES]);
@@ -313,15 +319,17 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     if i1 <= i0 || j1 <= j0 {
         return;
     }
-    let margin = (2.5 * sigma) as usize + r + 2;
+    let margin = (2.5 * sigma) as usize + rm + 2;
     let (i0, j0) = (i0.saturating_sub(margin), j0.saturating_sub(margin));
     let (i1, j1) = ((i1 + margin).min(gw), (j1 + margin).min(gh));
     let (w, h) = (i1 - i0, j1 - j0);
     if w < 4 || h < 4 {
         return;
     }
-    let mask = Plane { w, h, d: (0..h).flat_map(|j| m[(j0 + j) * gw + i0..(j0 + j) * gw + i1].to_vec()).collect() };
-    drop(m);
+    let crop = |g: &[f32]| Plane { w, h, d: (0..h).flat_map(|j| g[(j0 + j) * gw + i0..(j0 + j) * gw + i1].to_vec()).collect() };
+    let mask = crop(&m);
+    let skin = crop(&sk);
+    drop((m, sk));
     // The picture on that grid (each cell the mean of the pixels in it): log brightness and
     // the colour per brightness.
     let xr: Vec<(u32, u32)> = (i0..i1).map(|i| cells(i, sc, rx0, iw)).collect();
@@ -330,10 +338,14 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     let mut lum = Plane::new(w, h, 0.0);
     let mut ncb = Plane::new(w, h, 0.0);
     let mut ncr = Plane::new(w, h, 0.0);
-    lum.d.par_chunks_mut(w).zip(ncb.d.par_chunks_mut(w)).zip(ncr.d.par_chunks_mut(w)).enumerate().for_each(|(j, ((lrow, brow), rrow))| {
+    // And how much the brightness spreads inside each cell, for its brightness: a stitch, a
+    // seam's edge, lace, a button or a print's outline is sharp within a cell; a crease is soft.
+    let mut spread = Plane::new(w, h, 0.0);
+    lum.d.par_chunks_mut(w).zip(ncb.d.par_chunks_mut(w)).zip(ncr.d.par_chunks_mut(w)).zip(spread.d.par_chunks_mut(w)).enumerate().for_each(|(j, (((lrow, brow), rrow), srow))| {
         let (ya, yb) = cells(j0 + j, sc, ry0, ih);
         for (i, (xa, xb)) in xr.iter().enumerate() {
             let mut acc = [0f32; 3];
+            let (mut sy, mut syy) = (0f32, 0f32);
             let mut n = 0f32;
             for y in ya..yb {
                 for x in *xa..*xb {
@@ -342,6 +354,9 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
                     acc[0] += p[0] as f32;
                     acc[1] += p[1] as f32;
                     acc[2] += p[2] as f32;
+                    let l = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                    sy += l;
+                    syy += l * l;
                     n += 1.0;
                 }
             }
@@ -350,18 +365,86 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
             lrow[i] = (yy + LOG_EPS).ln();
             brow[i] = cb / (yy + NC_EPS);
             rrow[i] = cr / (yy + NC_EPS);
+            if n > 1.0 {
+                let mean = sy / n;
+                srow[i] = (syy / n - mean * mean).max(0.0).sqrt() / (mean + 255.0 * LOG_EPS);
+            }
         }
     });
-    // Bases: weave and thin lines out, seams and print outlines kept sharp. The guide is a
-    // median (no weave, steps as sharp as shot): with the picture itself as guide the weave
-    // would ride along on every steep fold and be smoothed away with it; with a blur, print
-    // outlines would smear, the smoothing would leak across them and leave a coloured halo.
-    let rm = (0.05 * u).round().max(1.0) as usize;
-    let base = |p: &Plane, eps: f32| guided(&median2(p, rm), p, r, eps);
-    let low = base(&lum, 0.01);
-    let lb = base(&ncb, 0.0025);
-    let lr = base(&ncr, 0.0025);
-    drop((lum, ncb, ncr));
+    // Bases: weave and thin lines out, seams and print outlines kept sharp: a median (steps as
+    // sharp as shot; with a blur, print outlines would smear, the smoothing would leak across
+    // them and leave a coloured halo). Nothing of a narrow crease is in it, not even spread
+    // thin around it (as a blur, or a filter guided by the median, leaves it), so lifting
+    // the base never lights up the cloth beside a crease.
+    let low = median2(&lum, rm);
+    let lb = median2(&ncb, rm);
+    let lr = median2(&ncr, rm);
+    // A crease's line: what is left finer than the base (a crease narrower than its reach);
+    // colour likewise. It goes back to the cloth beside it, as a retoucher heals it on the fine
+    // layer of a frequency separation: else, with the folds around it evened out, the line
+    // stands out the more (on a cream shirt, warm and sharp). Here, on the grid, only where it
+    // may go; it goes at the picture's own size, at the end.
+    let fine = |a: &Plane, b: &Plane| box3(&Plane { w, h, d: a.d.iter().zip(&b.d).map(|(x, y)| x - y).collect() });
+    let det = Plane { w, h, d: lum.d.iter().zip(&low.d).map(|(a, b)| a - b).collect() };
+    let sdet = box3(&det);
+    let (sdb, sdr) = (fine(&ncb, &lb), fine(&ncr, &lr));
+    // Sharp at the grid's own scale (what the 3×3 mean leaves of it) or inside the cells, well
+    // beyond the weave and noise that are everywhere: a stitch, a seam, a button, lace, a print.
+    // The cloth right beside it keeps its light too (a seam's own little shadow, a placket's).
+    let rough = Plane { w, h, d: det.d.iter().zip(&sdet.d).map(|(a, b)| (a - b) * (a - b)).collect() };
+    let rough = Plane { w, h, d: box3(&rough).d.into_iter().map(|v| v.sqrt()).collect() };
+    let (rough_usual, spread_usual) = (median_over(&rough, &mask).max(1e-3), median_over(&spread, &mask).max(1e-3));
+    // Against how much fine detail there is right there: a crease's line, however deep, is
+    // smooth across the cells; a stitch or an edge is rough for its size.
+    let mag = Plane { w, h, d: box3(&Plane { w, h, d: det.d.iter().map(|v| v * v).collect() }).d.into_iter().map(|v| v.sqrt()).collect() };
+    // Inside a cell, a smooth slope (a crease's side) spreads the brightness as much as its
+    // steepness across the grid says; a stitch, an edge or a print, far more.
+    // The steepest around each cell: at a crease's sharp bottom the slope turns over inside
+    // the cell, steep on both sides of it.
+    let slope = max_filter(
+        &Plane {
+            w,
+            h,
+            d: (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let gx = (lum.d[y * w + (x + 1).min(w - 1)] - lum.d[y * w + x.saturating_sub(1)]) / 2.0;
+                    let gy = (lum.d[(y + 1).min(h - 1) * w + x] - lum.d[y.saturating_sub(1) * w + x]) / 2.0;
+                    (gx * gx + gy * gy).sqrt()
+                })
+                .collect(),
+        },
+        1,
+    );
+    let slope_at = |i: usize| slope.d[i];
+    // At the grid's own scale only where the cells are about the pixels (else the cells say it
+    // better): a crease's bottom can be as steep there as a stitch.
+    let grid_fine = smoothstep(0.6, 0.9, sc);
+    let sharp = Plane {
+        w,
+        h,
+        d: (0..w * h)
+            .map(|i| {
+                let a = smoothstep(SHARP_ROUGH, SHARP_ROUGH + 0.3, rough.d[i] / (mag.d[i] + 2.0 * rough_usual)) * smoothstep(2.0, 3.5, rough.d[i] / rough_usual) * grid_fine;
+                let b = smoothstep(SHARP_SPREAD, SHARP_SPREAD + 0.8, spread.d[i] / (0.3 * slope_at(i) + 1.5 * spread_usual)) * smoothstep(2.0, 3.5, spread.d[i] / spread_usual);
+                a.max(b)
+            })
+            .collect(),
+    };
+    // A seam, a stitch line, lace or a print is sharp over a run of cells; a lone sharp cell
+    // is a crease's steepest spot or a fleck of lint, and the crease goes all the same.
+    let runs = Plane { w, h, d: box_blur(&sharp, 2).d.into_iter().map(|v| smoothstep(0.05, 0.1, v)).collect() };
+    let keep_line = box3(&max_filter(&runs, (0.025 * u).round().max(1.0) as usize));
+    drop((ncb, ncr, rough, spread, sharp, slope));
+    let line: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let depth = sdet.d[i].abs();
+            let own = [lb.d[i] + sdb.d[i], lr.d[i] + sdr.d[i]];
+            mask.d[i] * (1.0 - keep_line.d[i]) * (1.0 - skin.d[i]) * (1.0 - smoothstep(LINE_DEEP0, LINE_DEEP1, depth)) * same_cloth(own, [lb.d[i], lr.d[i]], depth, LINE_TINT)
+        })
+        .collect();
+    drop((keep_line, sdet, sdb, sdr, lum));
     // How far apart neighbours are: 1 on a gentle slope, far beyond a steep one.
     let kd = sigma / RANGE;
     // Another material lying on the clothes (hair over a dress, a bouquet) is another colour:
@@ -390,110 +473,193 @@ fn one(img: &mut RgbImage, f: &RawFace, parse: &Parse, done: &[&Parse], person: 
     let dy_t = transpose(&dy);
     drop(dy);
     // Smooth the bases over the clothes only (each value weighted by the clothes map, then
-    // divided by the smoothed map).
-    // The brightness is averaged as light (not as its logarithm, whose mean is darker).
-    // The colour is averaged too, only to see what each cell was averaged with: it is never
-    // laid on the picture.
-    let q = Quad { w, h, d: (0..w * h).map(|i| [low.d[i].exp() * mask.d[i], lb.d[i] * mask.d[i], lr.d[i] * mask.d[i], mask.d[i]]).collect() };
+    // divided by the smoothed map). The brightness is averaged as light (not as its logarithm,
+    // whose mean is darker), and weighed by its light too; the colour weighed by the square of
+    // it: what a lifted shade comes up to is the lit cloth around it.
+    let q = Quad {
+        w,
+        h,
+        d: (0..w * h)
+            .map(|i| {
+                let e = low.d[i].exp();
+                let e2 = e * e * mask.d[i];
+                [e * mask.d[i], lb.d[i] * e2, lr.d[i] * e2, e2, mask.d[i]]
+            })
+            .collect(),
+    };
     let q = domain_filter(q, &dx, &dy_t, sigma);
     drop((dx, dy_t));
-    // The change per cell: to the log brightness, a factor on the colour, and a colour shift.
+    // Near the clothes' outline a shade is mostly the body's roundness under them and the
+    // garment's make (a collar's inside, a sleeve turning away): it softens less there.
+    let form = box_blur(&mask, (0.2 * u).round().max(1.0) as usize);
+    // Per cell: the base's change (the folds' light evened, the colour following it), and how
+    // much of a crease's line goes there.
     let change: Vec<[f32; 4]> = (0..w * h)
         .into_par_iter()
         .map(|i| {
-            let mm = mask.d[i] * k;
+            let mm = mask.d[i] * k * (0.4 + 0.6 * smoothstep(0.6, 0.92, form.d[i]));
             if mm <= 1e-3 {
-                return [0.0, 1.0, 0.0, 0.0];
+                return [0.0; 4];
             }
             let s = q.d[i];
-            let den = s[3].max(1e-4);
+            let lit = s[3].max(1e-6);
+            // Toward the light around as the lit cloth has it (each weighed by its light): a
+            // shade comes up most of the way, a lit part comes down only a little, and a white
+            // shirt stays white, not a flat grey.
+            let lift = (s[3] / s[0].max(1e-6)).max(1e-4).ln() - low.d[i];
+            // The colour around, the lit cloth leading (weighed by the square of its light: in a
+            // fold's shade the cloth is deeper in colour).
+            let avg = [s[1] / lit, s[2] / lit];
+            let own = [lb.d[i], lr.d[i]];
             // A cell of another colour than what it was averaged with (skin in a collar's
-            // opening, the deep tinted shade under a placket, the fringe of a scarf) is not this
-            // cloth's fold: it keeps its own light. A fold's shade on a coloured cloth is the
-            // same hue, a little more or less of it: that is still the cloth.
-            let same = 1.0 - smoothstep(SAME_C0, SAME_C1, unlike([lb.d[i], lr.d[i]], [s[1] / den, s[2] / den]));
-            let dl = ((s[0] / den).max(1e-4).ln() - low.d[i]) * mm * same;
+            // opening, the fringe of a scarf) is not this cloth's fold: it keeps its own light.
+            // A fold's shade is the same cloth: the same hue, deeper in a deeper shade.
+            let same = same_cloth(own, avg, lift.abs(), SHADE_TINT) * (1.0 - skin.d[i]);
+            let dl = lift * mm * same;
             // A crease goes; a deep shade (under an arm, cast by a scarf or a bouquet, the
             // body's own roundness) only softens: past the knee, a third of the rest.
             let dl = dl.signum() * (dl.abs().min(KNEE) + 0.3 * (dl.abs() - KNEE).max(0.0));
-            [dl.clamp(-0.5, 0.6), 1.0, 0.0, 0.0]
+            // The colour follows the light: as much of the way to the colour around as the
+            // light goes (a lifted shade loses its tint, no warm streak where a crease was).
+            // A lit part darkened toward the folds' light keeps its colour: the cloth's own.
+            let frac = if lift > 1e-3 { (dl / lift).clamp(0.0, 1.0) } else { 0.0 };
+            [dl.clamp(-0.5, 0.6), (avg[0] - own[0]) * frac, (avg[1] - own[1]) * frac, line[i] * k]
         })
         .collect();
-    // The garment keeps its overall brightness: its folds even out, it is not dimmed.
+    drop((line, skin, q, form));
+    // The garment is never dimmed by it (a crease's line counted as the grid sees it); lifted
+    // shades may leave it a little brighter, as ironed cloth is.
     let mut change = change;
     let (mut s0, mut s1) = (0f64, 0f64);
     for i in 0..w * h {
         let wgt = (mask.d[i] * k) as f64;
         if wgt > 1e-3 {
-            let e = (low.d[i] as f64).exp();
+            let e = ((low.d[i] + det.d[i]) as f64).exp();
             s0 += wgt * e;
-            s1 += wgt * e * (change[i][0] as f64).exp();
+            s1 += wgt * e * ((change[i][0] - det.d[i] * change[i][3]) as f64).exp();
         }
     }
-    if s0 > 0.0 && s1 > 0.0 {
+    if s0 > 0.0 && s1 > 0.0 && s1 < s0 {
         let g = (s0 / s1).ln() as f32;
         for (i, c) in change.iter_mut().enumerate() {
             c[0] = (c[0] + g * mask.d[i] * k).clamp(-0.5, 0.6);
         }
     }
-    // The colour follows the light: a lifted shadow loses the tint the shadow gave it.
-    {
-        let (med, sl) = light_colour_slope(&low, &lb, &lr, &mask);
-        for (i, c) in change.iter_mut().enumerate() {
-            let nc = [lb.d[i], lr.d[i]];
-            // Only on the main cloth (another colour keeps its own), and never past taking
-            // away most of the cell's own tint (no cyan in a lifted cream crease).
-            let wm = 1.0 - smoothstep(0.05, 0.12, (nc[0] - med[0]).abs() + (nc[1] - med[1]).abs());
-            let mut sh = [sl[0] * c[0] * wm, sl[1] * c[0] * wm];
-            let (mag, cap) = ((sh[0] * sh[0] + sh[1] * sh[1]).sqrt(), 0.6 * (nc[0] * nc[0] + nc[1] * nc[1]).sqrt() + 0.005);
-            if mag > cap {
-                sh = [sh[0] * cap / mag, sh[1] * cap / mag];
-            }
-            *c = [c[0], 1.0, sh[0], sh[1]];
-        }
-    }
-    drop((q, low, lb, lr, mask));
-    // Onto the picture, the change brought up to its size.
+    drop((det, mask));
+    // Onto the picture at its own size. The base's change comes up from the grid as it is; a
+    // crease's line goes at the picture's own resolution: its brightness and colour against the
+    // base, a touch blurred (so the weave, finer still, stays), so a sharp-bottomed crease goes
+    // without a thin line or a light rim left where the grid could not follow it.
+    let grid: Vec<[f32; 7]> = (0..w * h).map(|i| { let c = change[i]; [c[0], c[1], c[2], c[3], low.d[i], lb.d[i], lr.d[i]] }).collect();
+    drop((change, low, lb, lr));
     let (xa, xb) = (xr[0].0, xr[w - 1].1);
     let (ya, yb) = (cells(j0, sc, ry0, ih).0, cells(j1 - 1, sc, ry0, ih).1);
-    let at = |cx: f32, cy: f32| -> [f32; 4] {
-        let fx = cx.clamp(0.0, (w - 1) as f32);
-        let fy = cy.clamp(0.0, (h - 1) as f32);
-        let (x0, y0) = (fx as usize, fy as usize);
+    if xb <= xa || yb <= ya {
+        return;
+    }
+    let at = |x: u32, y: u32| -> [f32; 7] {
+        let cx = ((x as f32 - rx0 + 0.5) * sc - 0.5 - i0 as f32).clamp(0.0, (w - 1) as f32);
+        let cy = ((y as f32 - ry0 + 0.5) * sc - 0.5 - j0 as f32).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (cx as usize, cy as usize);
         let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let mut o = [0f32; 4];
-        for c in 0..4 {
-            let v = |x: usize, y: usize| change[y * w + x][c];
-            o[c] = (v(x0, y0) * (1.0 - tx) + v(x1, y0) * tx) * (1.0 - ty) + (v(x0, y1) * (1.0 - tx) + v(x1, y1) * tx) * ty;
+        let (tx, ty) = (cx - x0 as f32, cy - y0 as f32);
+        let mut o = [0f32; 7];
+        for (c, v) in o.iter_mut().enumerate() {
+            let g = |x: usize, y: usize| grid[y * w + x][c];
+            *v = (g(x0, y0) * (1.0 - tx) + g(x1, y0) * tx) * (1.0 - ty) + (g(x0, y1) * (1.0 - tx) + g(x1, y1) * tx) * ty;
         }
         o
     };
-    let buf: &mut [u8] = img;
-    buf.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
-        if (y as u32) < ya || (y as u32) >= yb {
-            return;
+    // The blur under a crease's line: binomial passes, about a pixel and a half on a picture
+    // with 400 px per eye distance, never under one.
+    let sig = (0.004 * unit).max(1.0);
+    let passes = (2.0 * sig * sig).round().max(1.0) as usize;
+    let pw = (xb - xa) as usize;
+    // The region as shot (strips below read rows the strip above has already written).
+    let src: Vec<u8> = (ya..yb).flat_map(|y| img.as_raw()[y as usize * stride + xa as usize * 3..y as usize * stride + xb as usize * 3].to_vec()).collect();
+    let ph = (yb - ya) as usize;
+    let px = |y: usize, x: usize| -> (f32, f32, f32) { ycc(&src[(y * pw + x) * 3..(y * pw + x) * 3 + 3]) };
+    const STRIP: usize = 256;
+    let mut s_top = 0usize;
+    while s_top < ph {
+        let s_bot = (s_top + STRIP).min(ph);
+        let (e_top, e_bot) = (s_top.saturating_sub(passes), (s_bot + passes).min(ph));
+        let eh = e_bot - e_top;
+        // The fine part against the base, for light and colour, over the strip and its margin.
+        let mut fine3: Vec<Vec<f32>> = vec![vec![0f32; pw * eh]; 3];
+        {
+            let [fl, fb, fr] = &mut fine3[..] else { unreachable!() };
+            fl.par_chunks_mut(pw).zip(fb.par_chunks_mut(pw)).zip(fr.par_chunks_mut(pw)).enumerate().for_each(|(r, ((lrow, brow), rrow))| {
+                let y = e_top + r;
+                for x in 0..pw {
+                    let g = at(xa + x as u32, ya + y as u32);
+                    if g[3] <= 1e-4 {
+                        continue;
+                    }
+                    let (yy, cb, cr) = px(y, x);
+                    lrow[x] = (yy + LOG_EPS).ln() - g[4];
+                    brow[x] = cb / (yy + NC_EPS) - g[5];
+                    rrow[x] = cr / (yy + NC_EPS) - g[6];
+                }
+            });
         }
-        let cy = (y as f32 - ry0 + 0.5) * sc - 0.5 - j0 as f32;
-        for x in xa..xb {
-            let cx = (x as f32 - rx0 + 0.5) * sc - 0.5 - i0 as f32;
-            let [dl, a, eb, er] = at(cx, cy);
-            if dl.abs() < 1e-4 && (a - 1.0).abs() < 1e-4 && eb.abs() < 1e-5 && er.abs() < 1e-5 {
-                continue;
-            }
-            let o = x as usize * 3;
-            let (yy, cb, cr) = ycc(&row[o..o + 3]);
-            let y2 = ((yy + LOG_EPS) * dl.exp() - LOG_EPS).clamp(0.0, 1.0);
-            let (nb, nr) = (cb / (yy + NC_EPS) * a + eb, cr / (yy + NC_EPS) * a + er);
-            let (cb2, cr2) = (nb * (y2 + NC_EPS), nr * (y2 + NC_EPS));
-            let rr = y2 + 1.403 * cr2;
-            let bb = y2 + 1.773 * cb2;
-            let gg = (y2 - 0.299 * rr - 0.114 * bb) / 0.587;
-            for (c, v) in [rr, gg, bb].into_iter().enumerate() {
-                row[o + c] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
+        for f in fine3.iter_mut() {
+            binomial(f, pw, eh, passes);
         }
-    });
+        let buf: &mut [u8] = img;
+        buf.par_chunks_mut(stride).enumerate().skip(ya as usize + s_top).take(s_bot - s_top).for_each(|(y, row)| {
+            let r = y - ya as usize - e_top;
+            for x in 0..pw {
+                let [dl, eb, er, gone, ..] = at(xa + x as u32, y as u32);
+                if dl.abs() < 1e-4 && eb.abs() < 1e-5 && er.abs() < 1e-5 && gone <= 1e-4 {
+                    continue;
+                }
+                let i = r * pw + x;
+                // Of the line's light, what stands out beyond a faint trace: a seam's raised
+                // band, a pocket's padding and the weave are fainter than that and stay.
+                let d = fine3[0][i];
+                let d = d - LINE_TRACE * (d / LINE_TRACE).tanh();
+                let (dl, eb, er) = (dl - d * gone, eb - fine3[1][i] * gone, er - fine3[2][i] * gone);
+                let o = (xa as usize + x) * 3;
+                let (yy, cb, cr) = px(y - ya as usize, x);
+                let y2 = ((yy + LOG_EPS) * dl.clamp(-0.6, 0.7).exp() - LOG_EPS).clamp(0.0, 1.0);
+                let (nb, nr) = (cb / (yy + NC_EPS) + eb, cr / (yy + NC_EPS) + er);
+                let (cb2, cr2) = (nb * (y2 + NC_EPS), nr * (y2 + NC_EPS));
+                let rr = y2 + 1.403 * cr2;
+                let bb = y2 + 1.773 * cb2;
+                let gg = (y2 - 0.299 * rr - 0.114 * bb) / 0.587;
+                for (c, v) in [rr, gg, bb].into_iter().enumerate() {
+                    row[o + c] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        });
+        s_top = s_bot;
+    }
+}
+
+/// `passes` rounds of a [1 2 1]/4 blur along rows and columns (edges repeated), in place.
+fn binomial(p: &mut [f32], w: usize, h: usize, passes: usize) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    for _ in 0..passes {
+        p.par_chunks_mut(w).for_each(|row| {
+            let mut prev = row[0];
+            for x in 0..w {
+                let cur = row[x];
+                let next = row[(x + 1).min(w - 1)];
+                row[x] = 0.25 * prev + 0.5 * cur + 0.25 * next;
+                prev = cur;
+            }
+        });
+        let src = p.to_vec();
+        p.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let (a, c) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            for x in 0..w {
+                row[x] = 0.25 * src[a * w + x] + 0.5 * src[y * w + x] + 0.25 * src[c * w + x];
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -748,17 +914,103 @@ mod tests {
 
     #[test]
     fn a_folds_shade_is_the_same_cloth_and_skin_beside_a_shirt_is_not() {
-        // How much of its ironing a cell keeps.
-        let kept = |own: [f32; 2], avg: [f32; 2]| 1.0 - smoothstep(SAME_C0, SAME_C1, unlike(own, avg));
         let red = [-0.12f32, 0.2];
         // A fold's shade on red cloth: a little less of the same hue, a little redder.
-        assert_eq!(kept([red[0] * 0.8, red[1] * 0.8 + 0.01], red), 1.0);
-        // A cell half skin, half bluish-white shirt, among the shirt: another material.
+        assert_eq!(same_cloth([red[0] * 0.8, red[1] * 0.8 + 0.01], red, 0.1, SHADE_TINT), 1.0);
+        // The shade of a fold on a cream shirt, a quarter darker: warmer than the lit cloth
+        // around it (light bouncing in the fold), the same cloth all the same.
+        let (shade, lit) = ([-0.036f32, 0.039], [0.009f32, -0.008]);
+        assert!(same_cloth(shade, lit, 0.23, SHADE_TINT) > 0.9, "{}", same_cloth(shade, lit, 0.23, SHADE_TINT));
+        // Skin beside a bluish-white shirt, as much darker as it is, or beside a shirt whose
+        // average already took some of it: another material.
         let (skin, shirt) = ([-0.146f32, 0.202], [0.012f32, -0.008]);
-        let half = [(skin[0] + shirt[0]) / 2.0, (skin[1] + shirt[1]) / 2.0];
         let mostly_shirt = [0.8 * shirt[0] + 0.2 * skin[0], 0.8 * shirt[1] + 0.2 * skin[1]];
-        assert!(kept(half, mostly_shirt) < 0.05, "{}", kept(half, mostly_shirt));
-        assert_eq!(kept(skin, shirt), 0.0);
+        assert_eq!(same_cloth(skin, shirt, 0.66, SHADE_TINT), 0.0);
+        assert_eq!(same_cloth(skin, mostly_shirt, 0.3, SHADE_TINT), 0.0);
+    }
+
+    /// Cream cloth (lit like a shirt) with a narrow crease down it at `x = 300`: steep, a
+    /// quarter darker at its bottom, and warmer, as a real one is; and a seam at `x = 150`: a
+    /// raised band a touch brighter, with a stitch line along each side. 900 px square, with a
+    /// face 400 px tall above (125 px per eye distance: the work is done on a coarser grid).
+    fn crease_and_seam() -> (RgbImage, RawFace, Parse) {
+        let (w, h) = (900u32, 900u32);
+        let top = 420u32;
+        let img = RgbImage::from_fn(w, h, |x, y| {
+            if y < top {
+                return image::Rgb([90, 110, 130]);
+            }
+            let xf = x as f32;
+            // The crease: 12 px across, its bottom rounded only a little.
+            let d = (xf - 300.0).abs();
+            let depth = 0.28 * (1.0 - (d / 6.0).powi(2)).max(0.0).powi(2);
+            // The seam: a band 10 px wide 4 % brighter; stitches every 4 px on its sides.
+            let band = if (145.0..155.0).contains(&xf) { 0.04 } else { 0.0 };
+            let stitch = if (x == 144 || x == 155) && y % 4 < 2 { -0.25 } else { 0.0 };
+            let l = (band + stitch - depth).exp();
+            // Warmer as it gets darker: less blue, a little less green.
+            let t = depth * 1.5;
+            image::Rgb([(232.0 * l).min(255.0) as u8, (228.0 * l * (1.0 - 0.15 * t)) as u8, (218.0 * l * (1.0 - 0.45 * t)) as u8])
+        });
+        let face = RawFace { x: 250.0, y: 0.0, w: 400.0, h: 400.0, score: 0.9, lm: [(380.0, 170.0), (520.0, 170.0), (450.0, 240.0), (390.0, 300.0), (510.0, 300.0)] };
+        let k = 1400.0 / P_SIDE as f32;
+        let grid = (0..P_SIDE * P_SIDE)
+            .map(|i| {
+                let y = -250.0 + ((i / P_SIDE) as f32 + 0.5) * k;
+                let mut p = [0f32; 6];
+                p[if y > top as f32 + 3.0 { P_CLOTHES } else { 0 }] = 1.0;
+                p
+            })
+            .collect();
+        (img, face, Parse::new(-250.0, -250.0, k, grid).unwrap())
+    }
+
+    #[test]
+    fn a_narrow_crease_goes_with_its_warmth_and_leaves_no_line_or_rim() {
+        let (img, face, parse) = crease_and_seam();
+        let mut out = img.clone();
+        iron(&mut out, &[(&face, &parse)], None, 1.0);
+        // Down a column, averaged over rows: brightness, and warmth (red over blue) per light.
+        let col = |im: &RgbImage, x: u32| {
+            let (mut l, mut wm) = (0f32, 0f32);
+            for y in 560..860 {
+                let p = im.get_pixel(x, y);
+                l += lum(im, x, y);
+                wm += (p[0] as f32 - p[2] as f32) / (lum(im, x, y) + 1.0);
+            }
+            (l / 300.0, wm / 300.0)
+        };
+        let lit = |im: &RgbImage| (col(im, 380).0 + col(im, 420).0) / 2.0;
+        let warm_lit = |im: &RgbImage| (col(im, 380).1 + col(im, 420).1) / 2.0;
+        let (c0, c1) = (col(&img, 300).0 / lit(&img), col(&out, 300).0 / lit(&out));
+        assert!(1.0 - c1 < 0.25 * (1.0 - c0), "crease bottom {c0} → {c1}");
+        let (w0, w1) = (col(&img, 300).1 - warm_lit(&img), col(&out, 300).1 - warm_lit(&out));
+        assert!(w1 < 0.3 * w0, "crease warmth {w0} → {w1}");
+        // No light rim beside it, and of the line no more than a faint trace.
+        for x in 285..316 {
+            let r = col(&out, x).0 / lit(&out);
+            assert!((0.94..1.03).contains(&r), "at {x}: {r}");
+        }
+    }
+
+    #[test]
+    fn a_seams_stitches_and_raised_band_stay() {
+        let (img, face, parse) = crease_and_seam();
+        let mut out = img.clone();
+        iron(&mut out, &[(&face, &parse)], None, 1.0);
+        let col = |im: &RgbImage, x: u32| (560..860).map(|y| lum(im, x, y)).sum::<f32>() / 300.0;
+        // The stitches: one-pixel dark dots against the band beside them.
+        let stitch = |im: &RgbImage| {
+            let mut s = 0.0;
+            for y in (560..860).step_by(4) {
+                s += lum(im, 146, y) - lum(im, 144, y);
+            }
+            s
+        };
+        assert!(stitch(&out) > 0.8 * stitch(&img), "stitches {} → {}", stitch(&img), stitch(&out));
+        // The band: still a touch brighter than the cloth beside it.
+        let band = |im: &RgbImage| col(im, 150) / ((col(im, 130) + col(im, 170)) / 2.0) - 1.0;
+        assert!(band(&out) > 0.7 * band(&img), "band {} → {}", band(&img), band(&out));
     }
 
     #[test]

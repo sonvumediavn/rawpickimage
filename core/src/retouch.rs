@@ -2161,7 +2161,7 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
         let mid = usual.len() / 2;
         let t = usual.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1.max(1e-8);
         // Squared amplitudes: half the exponent.
-        (0..n).map(|i| (t / amp.d[i].max(1e-8)).powf(0.5 * db.min(1.0)).clamp(0.4, 1.0)).collect()
+        (0..n).map(|i| (t / amp.d[i].max(1e-8)).powf(0.5 * db.min(1.0)).clamp(0.5, 1.0)).collect()
     });
     // How much of a swing goes: all of a small one, a tenth of a big one.
     let take = |x: f32, t: f32| 1.0 - 0.9 * smoothstep(t, 3.0 * t, x.abs());
@@ -2195,7 +2195,7 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
                 // A big swing (a ring, a hair strand, a kept mole) is no coarse skin: it is
                 // never evened further.
                 let cs = coarse.as_ref().map_or(1.0, |c| 1.0 - (1.0 - c[i]) * (1.0 - smoothstep(0.05, 0.15, sb.abs())));
-                let ab = 1.0 - (1.0 - 0.95 * db * take(sb, 0.05)) * cs;
+                let ab = 1.0 - (1.0 - 0.85 * db * take(sb, 0.04)) * cs;
                 let ap = 0.8 * db * take(sp, 0.05);
                 f *= (1.0 + sb * (1.0 - ab)) / (1.0 + sb);
                 f *= (1.0 + sp * (1.0 - ap)) / (1.0 + sp);
@@ -2236,13 +2236,14 @@ fn dodge_burn(out: &mut [Plane; 3], mask: &Plane, z: &Zones, tone: &SkinTone, fa
     }
 }
 
-/// Refined, even pores, as a retoucher leaves them. The skin's fine texture has two parts: the
-/// speckle of single pixels (sensor noise, JPEG blocks: «hạt» on smooth skin), and the pores
-/// (from `r_mu` to `r_t`). This gives the factor for each pixel's pores, from the skin's
-/// brightness `lum`: a little softer all over (more so with a stronger `k`, 0–1), softer still
-/// where they swing more than is usual on this face (open pores beside the nose), a little
-/// stronger where they are fainter, and the deepest rounded off, so the texture reads alike all
-/// over the face. Anything far stronger than any pore (a nose ring, a hair strand, a mole kept
+/// Even pores, as a retoucher leaves them: as crisp as the face's usual ones everywhere. The
+/// skin's fine texture has two parts: the speckle of single pixels (sensor noise, JPEG blocks),
+/// and the pores (from `r_mu` to `r_t`). This gives the factor for each pixel's pores, from the
+/// skin's brightness `lum`: softer where they swing more than is usual on this face (open pores
+/// beside the nose), stronger where they are fainter (skin an earlier step left too smooth),
+/// the deepest rounded off, and the usual ones kept nearly as they are (with less of them the
+/// skin reads as «bết», smeared), so the texture reads alike all over the face. `k` 0–1: how
+/// far toward alike. Anything far stronger than any pore (a nose ring, a hair strand, a mole kept
 /// on purpose) is not skin grain: there the factor is 1 and the second vector, how much of a
 /// pixel is such a thing (0–1), keeps its speckle too.
 fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Option<(Vec<f32>, Vec<f32>)> {
@@ -2260,9 +2261,9 @@ fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Op
     }
     let mid = usual.len() / 2;
     let t = usual.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1.max(1e-4);
-    let soft = 1.0 - 0.25 * k;
+    let soft = 1.0 - 0.08 * k;
     let gamma = 0.8 * k;
-    let cap = (2.6 - 1.0 * k) * t;
+    let cap = (3.4 - 1.2 * k) * t;
     // The deepest open pore swings a few times `t`; jewellery and hair many times more. The
     // strongest swing nearby decides, so a ring's halo is kept with it.
     let peak = max_filter(&tl.map2(&tl, |a, _| a.abs()), r_t);
@@ -2270,7 +2271,7 @@ fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Op
     let f = (0..mask.d.len())
         .into_par_iter()
         .map(|i| {
-            let g = soft * (t / amp.d[i].max(0.0).sqrt().max(1e-4)).powf(gamma).clamp(0.5, 1.4);
+            let g = soft * (t / amp.d[i].max(0.0).sqrt().max(1e-4)).powf(gamma).clamp(0.5, 1.5);
             let v = tl.d[i];
             let f = if v.abs() < 1e-5 { g } else { cap * (v * g / cap).tanh() / v };
             f + (1.0 - f) * prot[i]
@@ -2280,7 +2281,7 @@ fn pore_factor(lum: &Plane, mask: &Plane, r_mu: usize, r_t: usize, k: f32) -> Op
 }
 
 /// Largest value over a (2r+1)² box (edges: over the pixels that exist).
-fn max_filter(p: &Plane, r: usize) -> Plane {
+pub(crate) fn max_filter(p: &Plane, r: usize) -> Plane {
     let (w, h) = (p.w, p.h);
     if r == 0 || w == 0 || h == 0 {
         return p.clone();
@@ -2483,12 +2484,13 @@ fn retouch_skin(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // most of it, so the face keeps the same grain as the neck, hands and clothes. Less of it
     // where a wrinkle slider works.
     // Pores are what make skin look real (with less of them back the face read as «mất hết chi
-    // tiết»): nearly all of them come back, a little less on a strong smoothing or wrinkle slider.
-    let keep = (1.0 - 0.15 * sm) * (1.0 + 0.5 * (s.skin_texture / 100.0).clamp(-1.0, 1.0));
-    // Single-pixel speckle goes down with the smoothing; the pores themselves stay, refined.
+    // tiết», then «bết»): nearly all of them come back, a little less on a strong smoothing or
+    // wrinkle slider.
+    let keep = (1.0 - 0.06 * sm) * (1.0 + 0.5 * (s.skin_texture / 100.0).clamp(-1.0, 1.0));
+    // The finest speckle only a touch softer; the pores evened out, not faded.
     let r_mu = 1;
     let pores = pore_factor(&blum, mask, r_mu, r_t, sm.max(dbn));
-    let speckle = 0.45 * sm.max(dbn);
+    let speckle = 0.12 * sm.max(dbn);
     for c in 0..3 {
         let of = box_blur(&out[c], r_t);
         let bf = box_blur(&base[c], r_t);
@@ -3641,9 +3643,10 @@ mod tests {
             (s / n as f32).sqrt()
         };
         let (c0, f0, c1, f1) = (rms(15, 85, false), rms(115, 185, false), rms(15, 85, true), rms(115, 185, true));
-        // The coarse half comes much nearer the fine one, and the fine one keeps its pores.
+        // The coarse half comes much nearer the fine one, and the fine one keeps its pores (a
+        // little stronger, if anything: skin left too smooth reads as smeared).
         assert!(c1 / f1 < 0.65 * (c0 / f0), "coarse/fine {} → {}", c0 / f0, c1 / f1);
-        assert!(f1 > 0.75 * f0, "fine pores {f0} → {f1}");
+        assert!(f1 > 0.95 * f0, "fine pores {f0} → {f1}");
         assert!(c1 < c0 * 0.75, "coarse pores {c0} → {c1}");
     }
 
@@ -3666,9 +3669,9 @@ mod tests {
         for x in [95, 99, 103] {
             assert!(f[at(x)] > 0.97 && prot[at(x)] > 0.95, "line at {x}: {} {}", f[at(x)], prot[at(x)]);
         }
-        // Away from it the pores are still refined.
+        // Away from it the pores are the face's usual ones: kept nearly as they are, not faded.
         let far = (20..60).map(|x| f[at(x)]).sum::<f32>() / 40.0;
-        assert!(far < 0.85, "{far}");
+        assert!((0.85..1.05).contains(&far), "{far}");
     }
 
     #[test]
