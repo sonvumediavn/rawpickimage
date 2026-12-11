@@ -15,7 +15,7 @@ path = "src/bin/rawpick.rs"
 [features]
 default = ["faces"]
 # Face detection (YuNet ONNX) through tract, a pure-Rust inference engine: no GPU, no native runtime to ship.
-faces = ["dep:tract-onnx"]
+faces = ["dep:tract-onnx", "dep:tract-linalg"]
 
 [dependencies]
 jpeg-decoder = { version = "0.3", default-features = false }
@@ -32,7 +32,11 @@ zune-heic = "0.5"
 heic-decoder = "0.1.1"
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 clap = { version = "4", features = ["derive"] }
+# Real RAW decoding for «Chỉnh ảnh» (dnglab's decoder, LGPL-2.1): CR2/CR3, NEF, ARW, RAF, RW2, ORF, PEF, DNG…
+rawler = "0.8"
 tract-onnx = { version = "0.23", optional = true }
+# Only to switch on its multithreaded matrix products: the big skin models run on every core.
+tract-linalg = { version = "0.23", optional = true, features = ["multithread-mm"] }
 
 [dev-dependencies]
 tempfile = "3"

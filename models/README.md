@@ -21,6 +21,25 @@ mặt, tay đang diễn tả, khoanh tay, xoay người khỏi máy, hai ngườ
 "đẹp tổng thể" của cả bức ảnh như số đông người xem (huấn luyện trên 250 000 ảnh AVA). File này được
 chuyển từ Keras sang ONNX một lần và lưu thẳng trong git (không có bản ONNX công khai để tải).
 
+`u2net_human_seg.onnx` (U²-Net tách người, Apache-2.0, bản của rembg, 176 MB) không nằm trong bản cài: tab «Chỉnh ảnh»
+tải nó về thư mục dữ liệu của app lần đầu anh dùng «Tách nền / Làm mờ nền» (kiểm tra sha256). Có file này thì
+«Làm trắng & sáng da» làm cả cổ, vai, tay; không có thì chỉ làm mặt và cổ.
 `face_mesh_mediapipe.onnx` (lưới 478 điểm mặt) và `face_blendshapes_mediapipe.onnx` (52 số đo nét mặt) của MediaPipe
 Face Landmarker (Google, Apache-2.0), đổi từ `face_landmarker.task` (float16, bản 1) bằng tf2onnx 1.17, opset 13,
 có sẵn trong git. Dùng để thấy miệng đang nói dở hoặc méo và mắt nhìn xuống, khoảng 20 ms mỗi khuôn mặt.
+Tab «Chỉnh ảnh» cũng dùng lưới này để khoanh đúng mắt, lông mày, môi, răng và viền mặt.
+`selfie_multiclass_256x256.onnx`: MediaPipe Multi-class Selfie Segmenter (Google, Apache-2.0), đổi từ
+`selfie_multiclass_256x256.tflite` (float32, bản latest) bằng tf2onnx 1.17, opset 13, có sẵn trong git
+(sha256 b673fe4a…92414551b). Chia vùng quanh mỗi khuôn mặt thành nền, tóc, da người, da mặt, quần áo, phụ kiện;
+tab «Chỉnh ảnh» dùng nó để chỉ làm mịn và làm sáng đúng chỗ da, không lan sang tóc, áo hay tường màu da.
+`migan_512_places2.onnx`: MI-GAN 512 Places2 (Picsart AI Research, MIT cả mã lẫn trọng số), lấy bản TorchScript
+`migan_traced.pt` của IOPaint (GitHub Sanster/models, md5 76eb3b1a…7a11b89c) đổi sang ONNX bằng torch 2.5.1, opset 13,
+có sẵn trong git (sha256 7a6b4bba…9838db). Tab «Chỉnh ảnh» dùng nó để vẽ lại chỗ nốt ruồi, mụn đã xoá cho liền
+với lỗ chân lông xung quanh (ô 512 × 512 ở đúng độ phân giải ảnh, khoảng 1 giây mỗi ô trên CPU).
+`skin_gen.onnx` (27 MB) và `skin_det.onnx` (36 MB): mô hình làm da chân dung của ModelScope
+`damo/cv_unet_skin-retouching` (Alibaba DAMO, giấy phép Apache License 2.0 ghi trên trang mô hình), lấy
+`pytorch_model.pt` (mạng tạo lớp sáng tối) và `joint_20210926.pth` (mạng tìm mụn, vết thâm) đổi sang ONNX bằng
+job GitHub `skin-models.yml` (torch 2.5.1, opset 13, trọng số lưu float16 rồi đổi lại float32 khi nạp; báo cáo,
+sha256 và ảnh đối chiếu ở `scripts/skin-models/out/`). Thanh «AI làm đều da» dùng mạng thứ nhất trên ô vuông
+1,5 lần khung mặt thu về 512 × 512; «Khử khuyết điểm» dùng thêm mạng thứ hai (768 × 768) để thấy cả vết đỏ, mụn
+mờ; chỗ tìm được vẫn do MI-GAN vẽ lại. Mạng vẽ lại riêng của gói này (144 MB) không đưa vào app.

@@ -6,3 +6,7 @@ app/src-tauri/gen/
 !/models/nima_mobilenet_aesthetic.onnx
 !/models/face_mesh_mediapipe.onnx
 !/models/face_blendshapes_mediapipe.onnx
+!/models/selfie_multiclass_256x256.onnx
+!/models/migan_512_places2.onnx
+!/models/skin_gen.onnx
+!/models/skin_det.onnx

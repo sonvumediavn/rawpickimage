@@ -1,0 +1,54 @@
+name: Mô hình AI làm da
+
+# Tải mô hình làm da của ModelScope (damo/cv_unet_skin-retouching, Alibaba DAMO), kiểm giấy
+# phép, đổi sang ONNX và lưu vào models/ trên chính nhánh này. Máy dev không tải được từ
+# modelscope.cn nên việc này chạy trên máy của GitHub. Chạy lại khi script đổi.
+on:
+  push:
+    branches: [claude/project-thread-tyig70]
+    paths:
+      - scripts/skin-models/**
+      - .github/workflows/skin-models.yml
+
+concurrency:
+  group: skin-models-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Cài thư viện
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          pip install numpy==1.26.4 opencv-python-headless==4.10.0.84 onnx==1.17.0 onnxruntime==1.20.1
+      - name: Tải, kiểm giấy phép và đổi mô hình
+        run: python scripts/skin-models/convert.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-models-report
+          path: scripts/skin-models/out
+      - name: Lưu vào nhánh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A models scripts/skin-models/out
+          if git diff --cached --quiet; then echo "Không có gì mới để lưu"; exit 0; fi
+          git commit -q -F - <<'MSG'
+          Mô hình AI làm da (ModelScope damo/cv_unet_skin-retouching) đổi sang ONNX
+
+          Tạo bởi job «Mô hình AI làm da»; báo cáo và ảnh đối chiếu ở scripts/skin-models/out.
+
+          Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+          Claude-Session: https://claude.ai/code/session_0136G3oRLSXoh6D1eYDjESaq
+          MSG
+          git pull -q --rebase origin "${GITHUB_REF_NAME}"
+          git push -q origin HEAD:"${GITHUB_REF_NAME}"

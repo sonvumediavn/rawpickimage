@@ -110,6 +110,27 @@ function ask(text, { value = null, ok = "Đồng ý", title = "", cancel = "Hu�
     if (input) input.select();
   });
 }
+/** Like ask(), with several answers: resolves to the chosen key, or null when dismissed. */
+function choose(text, options, title = "") {
+  return new Promise((resolve) => {
+    const wrap = document.createElement("div");
+    wrap.className = "modal ask";
+    wrap.innerHTML = `<form class="box">
+      ${title ? `<h3>${esc(title)}</h3>` : ""}
+      <p class="asktext">${esc(text)}</p>
+      <div class="row2 end"><button type="button" class="btn" data-no>Huỷ</button>${options.map(([k, label], i) => `<button type="button" class="btn ${i ? "" : "primary"}" data-k="${esc(k)}">${esc(label)}</button>`).join("")}</div>
+    </form>`;
+    const done = (v) => { wrap.remove(); document.removeEventListener("keydown", onKey, true); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    for (const b of wrap.querySelectorAll("[data-k]")) b.onclick = () => done(b.dataset.k);
+    wrap.querySelector("form").onsubmit = (e) => { e.preventDefault(); done(options[0][0]); };
+    wrap.querySelector("[data-no]").onclick = () => done(null);
+    wrap.onclick = (e) => { if (e.target === wrap) done(null); };
+    document.addEventListener("keydown", onKey, true);
+    document.body.append(wrap);
+    wrap.querySelector("[data-k]").focus();
+  });
+}
 function cls(v) { return v >= 7.5 ? "hi" : v >= 5 ? "mid" : "lo"; }
 function decKind(d) { return d.kind; }
 /** AI picking switched off: nothing is chosen until Sơn chooses. */
@@ -398,10 +419,10 @@ function renderTabs() {
   const box = $("stabs");
   box.innerHTML =
     st.metas
-      .map((m) => `<div class="stab ${m.id === st.sid ? "on" : ""} ph-${m.phase}" data-id="${m.id}" title="${esc(m.source || "Chưa có thư mục")}">
+      .map((m) => `<div class="stab ${m.id === st.sid ? "on" : ""} ph-${m.phase}" data-id="${m.id}" title="${esc(sourcesTip(m))}">
         <span class="nm">${esc(m.source ? m.name : "Phiên mới")}</span><span class="st">${sessionLabel(m)}</span>
         <button class="x" data-close="${m.id}" aria-label="Đóng phiên">×</button></div>`)
-      .join("") + `<button class="btn sm" id="btnNewSession" title="Mở thêm một thư mục khác">+ Phiên mới</button>`;
+      .join("") + `<button class="btn sm" id="btnNewSession" title="Mở thêm một phiên khác (thư mục hoặc ảnh lẻ)">+ Phiên mới</button>`;
   for (const t of box.querySelectorAll(".stab")) t.onclick = (e) => { if (!e.target.dataset.close) selectSession(+t.dataset.id); };
   for (const x of box.querySelectorAll("[data-close]")) x.onclick = () => closeSession(+x.dataset.close);
   $("btnNewSession").onclick = async () => selectSession((await newSession()).id);
@@ -594,23 +615,48 @@ function renderProgress() {
   const pr = st.progress[m.id] || { done: 0, total: 0, stage: "" };
   $("sprogText").textContent = m.phase === "waiting" ? "Đang chờ phiên khác phân tích xong (máy chạy từng thư mục một để không bị chậm)…" : (pr.stage || "Đang đọc thư mục") + "…";
   $("sprogBar").style.width = pr.total ? (100 * pr.done) / pr.total + "%" : "0%";
-  $("sprogCount").textContent = pr.total ? `${pr.done} / ${pr.total} · ${esc(m.source || "")}` : esc(m.source || "");
+  $("sprogCount").textContent = pr.total ? `${pr.done} / ${pr.total} · ${m.name || m.source || ""}` : m.name || m.source || "";
+}
+
+const baseName = (p) => String(p).split(/[\\/]/).filter(Boolean).pop() || p;
+const PHOTO_EXTS = ["jpg", "jpeg", "jfif", "jpe", "png", "tif", "tiff", "webp", "heic", "heif", "hif", "bmp", "gif", "tga",
+  "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "pef", "srw", "3fr", "iiq", "erf", "kdc", "mrw", "x3f", "rwl"];
+
+/** Everything a session holds, for its tab's tooltip. */
+function sourcesTip(m) {
+  const list = m.sources && m.sources.length ? m.sources : m.source ? [{ path: m.source, photo: false, missing: false }] : [];
+  if (!list.length) return "Chưa có thư mục";
+  const dirs = list.filter((x) => !x.photo), photos = list.filter((x) => x.photo);
+  const lines = dirs.map((x) => "📁 " + x.path + (x.missing ? " (không thấy)" : ""));
+  for (const x of photos.slice(0, 12)) lines.push("🖼 " + x.path + (x.missing ? " (không thấy)" : ""));
+  if (photos.length > 12) lines.push(`… và ${photos.length - 12} ảnh lẻ khác`);
+  return lines.join("\n");
 }
 
 /** Analyse `path` in session `id` (a new session if omitted and the current one is busy). */
 async function openFolder(path, id) {
-  if (!path) return;
+  if (path) return openSources([path], id);
+}
+
+/** Open folders and single photos in session `id` (a new session if omitted and the current one
+ * holds photos already); `add` puts them with what the session holds. */
+async function openSources(paths, id, add = false) {
+  paths = (paths || []).filter(Boolean);
+  if (!paths.length) return;
   if (id == null) {
     const cur = meta();
     id = cur && cur.phase === "empty" ? cur.id : (await newSession()).id;
   }
   if (st.sid !== id) await selectSession(id);
   const m = meta(id);
-  if (m) { m.phase = "waiting"; m.source = path; m.name = path.split(/[\\/]/).filter(Boolean).pop() || path; }
+  if (m) {
+    m.phase = "waiting";
+    if (!add || !m.source) { m.source = paths[0]; m.name = baseName(paths[0]) + (paths.length > 1 ? ` + ${paths.length - 1}` : ""); }
+  }
   renderTabs();
   renderMain();
   try {
-    const v = await invoke("analyze", { id, source: path });
+    const v = await invoke("analyze", { id, sources: paths, add });
     st.views[id] = v;
     Object.assign(meta(id) || {}, v.meta);
     if (st.sid === id) {
@@ -647,10 +693,35 @@ async function pickFolder(title) {
   return await T.dialog.open({ directory: true, multiple: false, title });
 }
 
+/** Several folders at once (Ctrl/Shift in the dialog). */
+async function pickFolders(title) {
+  const r = await T.dialog.open({ directory: true, multiple: true, title });
+  return r ? [].concat(r) : [];
+}
+
+/** Single photos, picked one by one (Ctrl/Shift for several). */
+async function pickPhotos(title) {
+  const r = await T.dialog.open({ multiple: true, title, filters: [{ name: "Ảnh (RAW, JPEG, HEIC, PNG…)", extensions: PHOTO_EXTS.concat(PHOTO_EXTS.map((x) => x.toUpperCase())) }] });
+  return r ? [].concat(r) : [];
+}
+
+/** Dropped or picked while the session shows photos: add them to it, or start a new session. */
+async function addOrNew(paths) {
+  const m = meta();
+  if (!m || m.phase === "empty" || (m.phase === "failed" && !st.views[m.id])) return openSources(paths, m ? m.id : null);
+  if (!["ready", "failed"].includes(m.phase)) return openSources(paths, (await newSession()).id);
+  const what = paths.length === 1 ? `«${baseName(paths[0])}»` : `${paths.length} mục (thư mục hoặc ảnh)`;
+  const c = await choose(`Thêm ${what} vào phiên «${m.name}» để lọc chung, hay mở một phiên mới?`, [["add", "Thêm vào phiên này"], ["new", "Mở phiên mới"]], "Thêm ảnh");
+  if (c === "add") return openSources(paths, m.id, true);
+  if (c === "new") return openSources(paths, (await newSession()).id);
+}
+
 function wireIn() {
   const drop = $("drop");
-  drop.onclick = async () => openFolder(await pickFolder("Chọn thư mục ảnh"));
-  $("btnPickMain").onclick = async () => openFolder(await pickFolder("Chọn thư mục ảnh cho phiên này"), st.sid);
+  drop.onclick = async () => openSources(await pickFolders("Chọn thư mục ảnh (giữ Ctrl để chọn nhiều thư mục cho một phiên)"));
+  $("btnPickPhotos").onclick = async () => { const p = await pickPhotos("Chọn ảnh lẻ (giữ Ctrl hoặc Shift để chọn nhiều ảnh)"); if (p.length) addOrNew(p); };
+  $("btnPickMain").onclick = async () => openSources(await pickFolders("Chọn thư mục ảnh cho phiên này (giữ Ctrl để chọn nhiều thư mục)"), st.sid);
+  $("btnPickMainPhotos").onclick = async () => openSources(await pickPhotos("Chọn ảnh lẻ cho phiên này (giữ Ctrl hoặc Shift để chọn nhiều ảnh)"), st.sid);
   $("sprogStop").onclick = () => invoke("cancel", { id: st.sid });
   $("btnLiveMain").onclick = async () => {
     const p = await pickFolder("Chọn thư mục bạn chép ảnh sự kiện vào (trống cũng được)");
@@ -670,12 +741,8 @@ function wireIn() {
     const t = e.payload.type;
     if (t === "over" || t === "enter") drop.classList.add("over");
     else drop.classList.remove("over");
-    if (t === "drop" && e.payload.paths?.length) {
-      // Several folders dropped at once: one session each.
-      const [first, ...rest] = e.payload.paths;
-      openFolder(first);
-      for (const p of rest) newSession().then((m) => openFolder(p, m.id));
-    }
+    // Everything dropped at once (folders and photos) goes into one session.
+    if (t === "drop" && e.payload.paths?.length) addOrNew(e.payload.paths);
   });
 
   $("btnCard").onclick = () => { $("cardDlg").hidden = false; };
@@ -713,10 +780,10 @@ function wireIn() {
 }
 
 /** Copy the photos starred on the camera, straight from the card or a folder (no AI needed). */
-async function copyStarred(source, dest, min, thenCull) {
+async function copyStarred(source, dest, min, thenCull, id = null) {
   busy(true, "Đang đọc số sao trên ảnh…");
   try {
-    const r = await invoke("copy_starred", { source, dest, minStars: min });
+    const r = await invoke("copy_starred", { id, source, dest, minStars: min });
     busy(false);
     if (!r.starred) return toast(`Không thấy ảnh nào gắn ${min > 1 ? `từ ${min}★` : "sao"} trong ${r.photos} ảnh.`, 8000);
     toast(
@@ -758,7 +825,12 @@ function renderSummary() {
     <div class="stat"><b>${s.review}</b><span>${aiOff() ? "chưa chọn" : "cần xem lại"}</span></div>
     <div class="stat"><b>${s.rejected}</b><span>bị loại</span></div>
     <div class="stat"><b>${s.total}</b><span>ảnh${s.moments > 1 ? ` · ${s.moments} khoảnh khắc` : ""}</span></div>
-    <p class="meta">${esc(st.session.meta.source)} · phân tích trong ${secs} (${Math.round(t.per_photo_ms)} ms/ảnh${t.from_cache ? `, ${t.from_cache} ảnh lấy lại từ lần trước` : ""})</p>`;
+    <p class="meta"><span title="${esc(sourcesTip(st.session.meta))}">${esc(sourcesLine(st.session.meta))}</span> · phân tích trong ${secs} (${Math.round(t.per_photo_ms)} ms/ảnh${t.from_cache ? `, ${t.from_cache} ảnh lấy lại từ lần trước` : ""})
+      <span class="addsrc">Thêm vào phiên: <button class="btn sm" id="btnAddDirs" title="Thêm thư mục ảnh khác (máy 2, máy 3…) để lọc chung trong phiên này">+ Thư mục…</button>
+      <button class="btn sm" id="btnAddPhotos" title="Thêm vài ảnh lẻ vào phiên này" ${T.web ? "hidden" : ""}>+ Ảnh lẻ…</button></span></p>`;
+  const addTo = async (paths) => { if (paths.length && meta()) openSources(paths, st.sid, true); };
+  $("btnAddDirs").onclick = async () => addTo(await pickFolders("Thêm thư mục vào phiên này (giữ Ctrl để chọn nhiều)"));
+  $("btnAddPhotos").onclick = async () => addTo(await pickPhotos("Thêm ảnh lẻ vào phiên này (giữ Ctrl hoặc Shift để chọn nhiều)"));
   const sel = $("reasonSel");
   const cur = sel.value;
   sel.innerHTML = `<option value="">Mọi lý do</option>` + s.by_reason.map(([r, n]) => `<option value="${esc(r)}">${esc(r)} (${n})</option>`).join("");
@@ -768,6 +840,16 @@ function renderSummary() {
   $("suggest").innerHTML = `<b>AI gợi ý cho thư mục này</b> (bật ở mục Tuỳ chọn bên trái):<ul>${sug
     .map((x) => `<li>${esc(st.info.catalog.find((f) => f.key === x.key)?.title || x.key)}: ${esc(x.reason)}</li>`)
     .join("")}</ul>`;
+}
+
+/** Where a session's photos come from, in one line: «D:/Show/Cam1 + 1 thư mục, 3 ảnh lẻ». */
+function sourcesLine(m) {
+  const list = m.sources && m.sources.length ? m.sources : [];
+  const dirs = list.filter((x) => !x.photo), photos = list.filter((x) => x.photo);
+  const lost = list.filter((x) => x.missing).length;
+  const head = dirs.length ? dirs[0].path : photos.length === 1 ? photos[0].path : m.source || "";
+  const more = [dirs.length > 1 ? `${dirs.length - 1} thư mục` : "", photos.length && (dirs.length || photos.length > 1) ? `${photos.length} ảnh lẻ` : ""].filter(Boolean).join(", ");
+  return head + (more ? (dirs.length ? " + " : " · ") + more : "") + (lost ? ` (không thấy ${lost} mục)` : "");
 }
 
 function topWhy(p, v) {
@@ -872,6 +954,8 @@ function renderSel() {
   $("selAll").indeterminate = n > 0 && n < all;
   $("selBar").hidden = !n;
   $("selCount").textContent = `Đã tích ${n} ảnh`;
+  // retouch.js loads after this file.
+  $("btnPasteRt").hidden = !(typeof rtClip === "function" && rtClip());
   renderLive();
 }
 
@@ -1097,6 +1181,8 @@ function wireResults() {
     if (!$("chat").hidden && $("chat").contains(e.target)) return;
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === "a") { e.preventDefault(); tickAll(true); return; }
+    // Ctrl+V: the retouch settings copied in «Chỉnh ảnh» on the ticked photos.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === "KeyV" || k === "v") && typeof rtClip === "function" && rtClip()) { e.preventDefault(); rtPasteSel(); return; }
     if (!st.sel.size || e.ctrlKey || e.metaKey || e.altKey) return;
     if (k === "escape") tickAll(false);
     else if (k === "p") bulkDecide("selected");
@@ -1120,7 +1206,7 @@ function wireResults() {
     const m = meta();
     if (!m || !m.source) return;
     const dest = await T.dialog.open({ directory: true, multiple: false, title: "Chọn thư mục để chép ảnh gắn sao" });
-    if (dest) copyStarred(m.source, dest, st.starMin, false);
+    if (dest) copyStarred(m.source, dest, st.starMin, false, m.id);
   };
   $("btnStarLearn").onclick = async () => {
     const k = st.session.photos.filter(isStarred).length, all = st.session.photos.length;
