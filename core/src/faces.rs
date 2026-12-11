@@ -205,9 +205,47 @@ pub struct FaceInfo {
     /// How this person stands and moves ([`crate::pose`]); only for the largest main faces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<crate::pose::Body>,
+    /// The face mesh's 52 expression measures (0–255, [`crate::mesh`]); empty when the face
+    /// was too small or the model is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape: Vec<u8>,
+    /// Gap between the inner lips over the mouth width, from the face mesh (0 when not measured).
+    #[serde(default)]
+    pub lips: f32,
 }
 
 impl FaceInfo {
+    /// One of the face mesh's expression measures, 0–1 (`i` = [`crate::mesh`] index).
+    pub fn blend(&self, i: usize) -> Option<f32> {
+        self.shape.get(i).map(|&v| v as f32 / 255.0)
+    }
+
+    fn blend2(&self, i: [usize; 2]) -> Option<f32> {
+        Some((self.blend(i[0])? + self.blend(i[1])?) / 2.0)
+    }
+
+    /// Caught mid-word: lips clearly apart without a smile (a smile shows teeth too, but lifts
+    /// the corners). Measured on Sơn's photos: closed ≈ 0.02, mid-word ≈ 0.09, a broad smile
+    /// ≈ 0.17 at 0.9. A smiling face talking is fine: Sơn kept those on the sofa interviews.
+    pub fn talking(&self) -> bool {
+        self.blend2(crate::mesh::MOUTH_SMILE).is_some_and(|smile| self.lips >= 0.08 && smile < 0.5)
+    }
+
+    /// The mouth pulled to one side, or smiling with one side only.
+    pub fn lopsided(&self) -> bool {
+        use crate::mesh::{MOUTH_LEFT, MOUTH_RIGHT, MOUTH_SMILE};
+        let (Some(l), Some(r), Some(sl), Some(sr)) = (self.blend(MOUTH_LEFT), self.blend(MOUTH_RIGHT), self.blend(MOUTH_SMILE[0]), self.blend(MOUTH_SMILE[1])) else {
+            return false;
+        };
+        l.max(r) >= 0.35 || (sl - sr).abs() >= 0.3
+    }
+
+    /// The face mesh sees the eyes looking down with the lids lowered (reading notes).
+    fn mesh_looks_down(&self) -> bool {
+        use crate::mesh::{EYE_BLINK, EYE_LOOK_DOWN};
+        self.blend2(EYE_LOOK_DOWN).is_some_and(|d| d >= 0.45) && self.blend2(EYE_BLINK).is_some_and(|b| b >= 0.35)
+    }
+
     /// Probability (0–1) of expression `k` ([`crate::faceid::EXPRESSIONS`]), None when unknown.
     pub fn expression(&self, k: usize) -> Option<f32> {
         (self.expr.len() == crate::faceid::EXPRESSIONS.len()).then(|| self.expr[k] as f32 / 255.0)
@@ -216,6 +254,33 @@ impl FaceInfo {
     /// Smiling (0–1).
     pub fn happy(&self) -> Option<f32> {
         self.expression(crate::faceid::HAPPY)
+    }
+
+    /// Eyelids lowered without the eyes shut: reading notes, looking at a phone or the floor.
+    /// The head may stay upright, so the head angle misses it; the eye model, half sure the eyes
+    /// are closed, does not. Only eyes seen well enough, and not where Sơn said they are open.
+    pub fn eyes_down(&self) -> bool {
+        if !self.eye_seen || self.closed || self.by_hand {
+            return false;
+        }
+        // The mesh, when it read the face, sees the lids better than the eye patch does.
+        if self.mesh_eyes_open() {
+            return self.mesh_looks_down();
+        }
+        self.p_closed >= 0.2 || self.eye_p.is_some_and(|p| p >= 0.3) || self.mesh_looks_down()
+    }
+
+    /// The face mesh read this face and sees the eyes clearly open. The eye network looks at a
+    /// small patch around one landmark; on a medium face (guests walking in, a row of people
+    /// a few metres away) that landmark can sit on the brow or the lash line, and the patch then
+    /// reads as a closed eye. The mesh fits 478 points to the whole face and is not fooled.
+    pub fn mesh_eyes_open(&self) -> bool {
+        self.blend2(crate::mesh::EYE_BLINK).is_some_and(|b| b < MESH_OPEN)
+    }
+
+    /// The face mesh sees the lids shut.
+    pub fn mesh_eyes_shut(&self) -> bool {
+        self.blend2(crate::mesh::EYE_BLINK).is_some_and(|b| b >= 0.5)
     }
 
     /// Angry, disgusted, afraid or sad (0–1): the faces nobody wants in an event photo.
@@ -247,6 +312,18 @@ pub struct People {
     #[serde(default)]
     pub hands_meet: bool,
 }
+
+/// MediaPipe eyeBlink (both eyes averaged) below which the eyes are open: open eyes read about
+/// 0.05–0.3, a squint or lids lowered on notes 0.4–0.55, shut eyes 0.6 and more.
+const MESH_OPEN: f32 = 0.35;
+/// Inner-lip gap over mouth width (from the mesh) below which the mouth is not open: closed
+/// about 0.02, a word 0.09, a broad smile 0.17.
+const MESH_LIPS_APART: f32 = 0.1;
+/// Face width (share of the photo's width) under which the eye patch alone cannot reject a photo.
+const FAR_EYES: f32 = 0.035;
+/// Face width (share of the photo's width) under which the mesh may overrule the eye network.
+/// Guests walking in measure 0.02–0.05; a portrait 0.15 and more.
+const MESH_OVER_NET: f32 = 0.08;
 
 /// Fraction of a short vertical band through the eye that is iris/pupil-dark. Landmark models
 /// happily place an eye on a closed lid; the pixels do not lie: an open eye shows a tall dark iris,
@@ -476,6 +553,8 @@ pub fn assess_with(img: &RgbImage, g: &Gray, raw: &[RawFace], net: Option<&EyeNe
                 id: vec![],
                 expr: vec![],
                 body: None,
+                shape: vec![],
+                lips: 0.0,
             }
         })
         .collect();
@@ -498,8 +577,9 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
     if faces.is_empty() {
         return People { notes: vec!["Không thấy khuôn mặt nào, tiêu chí này không tính vào điểm".into()], ..Default::default() };
     }
+    let few = faces.iter().filter(|f| f.main && !f.small).count() <= 2;
     for (i, f) in faces.iter_mut().enumerate() {
-        f.issues.retain(|x| !matches!(x.as_str(), "nhắm mắt" | "mắt lim dim" | "khẩu hình chưa đẹp" | "đang há miệng" | "mặt nghiêng" | "cúi đầu" | "nét mặt khó chịu" | "nét mặt hơi căng" | "nét mặt đờ" | "tay che mặt"));
+        f.issues.retain(|x| !matches!(x.as_str(), "nhắm mắt" | "mắt lim dim" | "mắt nhìn xuống" | "đang nói dở" | "miệng méo" | "khẩu hình chưa đẹp" | "đang há miệng" | "mặt nghiêng" | "cúi đầu" | "nét mặt khó chịu" | "nét mặt hơi căng" | "nét mặt đờ" | "tay che mặt"));
         let mut s = f.base;
         f.hand_marks.clear();
         let mut marks = [false; 3];
@@ -512,13 +592,22 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
                 Some(v) => v,
                 // Too small to see the mouth or head reliably.
                 None if f.small => false,
+                // The pixel guess of an open mouth (a dark gap between the lips) also fires on a
+                // shadow under the lip of a face a few metres away: when the mesh measured the
+                // lips, they must really be apart.
+                None if m == Mark::Mouth && !f.shape.is_empty() && f.lips < MESH_LIPS_APART => false,
                 None => book.p_mark(m, &mark_features(m, f.mouth_open, f.yaw, f.pitch)) >= 0.5,
             };
         }
+        // Mid-word or a lopsided mouth, read on the face mesh, unless Sơn said otherwise. Only
+        // in a photo of one or two people: in a meeting or a crowd people talk, it is the moment.
+        let mouth_hand = f.hand_marks.contains(&Mark::Mouth);
+        let (talking, lopsided) = if mouth_hand || f.small || !few { (false, false) } else { (f.talking(), f.lopsided()) };
+        marks[0] = marks[0] || talking || lopsided;
         [f.mouth_bad, f.turned, f.down] = marks;
         if f.mouth_bad {
             s -= 0.8;
-            f.issues.push("khẩu hình chưa đẹp".into());
+            f.issues.push(if talking { "đang nói dở" } else if lopsided { "miệng méo" } else { "khẩu hình chưa đẹp" }.into());
         }
         if f.turned {
             // A turned face can be the best frame: no penalty, Sơn's own choices decide.
@@ -555,6 +644,23 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
             None if f.eye_seen => book.p_closed(&f.eye_features()),
             None => 0.0,
         };
+        if hand.is_none() {
+            // Only where the eye patch is small: on a close face the network reads the lids well,
+            // and the mesh misses eyes shut in a broad smile (the cheeks push its points up).
+            if f.p_closed >= 0.2 && f.bbox[2] < MESH_OVER_NET && f.mesh_eyes_open() {
+                f.p_closed = 0.15;
+            } else if f.eye_p.is_some_and(|p| (0.4..=0.6).contains(&p)) && f.eye_open < 0.02 {
+                // The network cannot tell (a coin toss) and the pixel measure found no iris at
+                // all, as on a face in bright sun or half turned: nothing says the eyes are shut.
+                f.p_closed = f.p_closed.min(0.29);
+            }
+            // A face a few metres away (guests walking in, a row on stage): the eye patch is a
+            // couple of dozen pixels and wrong too often to throw the photo away on it. Only the
+            // mesh seeing the lids shut, or Sơn, says it is a blink; otherwise it costs points.
+            if f.p_closed >= 0.5 && f.bbox[2] < FAR_EYES && !f.mesh_eyes_shut() {
+                f.p_closed = 0.45;
+            }
+        }
         f.closed = f.p_closed >= 0.5;
         if f.closed {
             s -= 6.0;
@@ -562,6 +668,9 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
         } else if hand.is_none() && f.p_closed >= 0.3 {
             s -= 2.0;
             f.issues.insert(0, "mắt lim dim".to_string());
+        } else if f.eyes_down() {
+            s -= 0.5;
+            f.issues.insert(0, "mắt nhìn xuống".to_string());
         }
         f.score = s.clamp(0.0, 10.0);
     }
@@ -679,6 +788,15 @@ impl People {
         seen.iter().filter(|f| !f.closed).count() as f32 / seen.len() as f32
     }
 
+    /// Share of the main faces looking at the camera (not turned away).
+    pub fn facing_share(&self) -> f32 {
+        let m: Vec<&FaceInfo> = self.faces.iter().filter(|f| f.main && !f.small).collect();
+        if m.is_empty() {
+            return 1.0;
+        }
+        m.iter().filter(|f| !f.turned).count() as f32 / m.len() as f32
+    }
+
     /// Share of the main faces looking up (not bowed).
     pub fn up_share(&self) -> f32 {
         let m: Vec<&FaceInfo> = self.faces.iter().filter(|f| f.main && !f.small).collect();
@@ -782,5 +900,41 @@ mod tests {
             let p = assess(&img, &Gray::from_rgb(&img), &[face]);
             assert_eq!(p.closed_eyes, !open, "open={open} ratio={}", p.faces[0].eye_open);
         }
+    }
+
+    #[test]
+    fn the_mesh_overrules_the_eye_patch_on_guests_walking_in() {
+        // Three guests at the door, faces 3 % of the frame: the eye network is sure two of them
+        // blink (its patch sat on the brow). The mesh sees one with open eyes, one really blinking.
+        let mk = |x: f32, blink: u8, lips: f32| {
+            let mut shape = vec![0u8; 52];
+            shape[crate::mesh::EYE_BLINK[0]] = blink;
+            shape[crate::mesh::EYE_BLINK[1]] = blink;
+            FaceInfo { bbox: [x, 0.3, 0.03, 0.05], main: true, eye_seen: true, eye_p: Some(0.99), eye_open: 0.1, eye_min: 0.05, mouth_open: 0.6, shape, lips, base: 9.0, ..Default::default() }
+        };
+        let book = crate::eyes::EyeBook::default();
+        let p = judge(vec![mk(0.2, 40, 0.03), mk(0.5, 50, 0.04), mk(0.8, 50, 0.02)], &book, None);
+        assert!(!p.closed_eyes, "{:?}", p.notes);
+        assert!(p.faces.iter().all(|f| !f.closed && !f.eyes_down() && !f.mouth_bad), "{:?}", p.notes);
+        let p = judge(vec![mk(0.2, 40, 0.03), mk(0.5, 190, 0.03)], &book, None);
+        assert!(p.closed_eyes && p.faces[1].closed && !p.faces[0].closed);
+        // A close face with the eyes shut in a broad smile: the mesh reads them open, the eye
+        // network is right (tests/data/chan-dung-nham-mat.jpg: blink 0.19, network 0.99998).
+        let mut near = mk(0.2, 49, 0.17);
+        near.bbox[2] = 0.18;
+        assert!(judge(vec![near], &book, None).closed_eyes);
+        // No mesh reading on a face a few metres away: a lowered score, not a rejected photo.
+        let mut f = mk(0.2, 0, 0.0);
+        f.shape.clear();
+        let p = judge(vec![f.clone()], &book, None);
+        assert!(!p.closed_eyes && p.faces[0].issues.contains(&"mắt lim dim".to_string()), "{:?}", p.notes);
+        // A closer face: the eye network still decides on its own.
+        f.bbox[2] = 0.06;
+        assert!(judge(vec![f.clone()], &book, None).closed_eyes);
+        // ...unless it cannot tell and the pixels found no iris at all (HANU9130).
+        f.eye_p = Some(0.5);
+        f.eye_open = 0.0;
+        f.eye_min = 0.0;
+        assert!(!judge(vec![f], &book, None).closed_eyes);
     }
 }
