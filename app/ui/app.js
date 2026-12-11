@@ -28,7 +28,8 @@ const CORE_OPTS = [
   ["mouth_mid_word", "Nhân vật chính đang nói dở hoặc miệng méo: đưa vào «Cần xem lại»"],
   ["centre_facing", "Hàng người đứng chụp (nhóm lên sân khấu…): người đứng giữa quay mặt đi hoặc nhắm mắt thì đưa vào «Cần xem lại»"],
   ["story", "Đủ loại ảnh kể câu chuyện (toàn cảnh, phát biểu, chi tiết, tập thể…)"],
-  ["per_subject", "Mỗi chủ thể chọn vừa đủ: người phát biểu 3–5 tấm, mỗi nhóm và mỗi nhân vật quan trọng khoảng 3 tấm đẹp nhất"],
+  ["for_post", "Chọn để đăng fanpage, website: mỗi cảnh 1 ảnh đẹp nhất, cả show tối đa 80 ảnh (một bài Facebook), hoặc theo «Giới hạn số ảnh chọn»"],
+  ["per_subject", "Khi không chọn để đăng: người phát biểu 3–5 tấm, mỗi nhóm và mỗi nhân vật quan trọng khoảng 3 tấm đẹp nhất"],
   ["use_learned", "Dùng điều AI đã học từ lựa chọn của bạn"],
   ["self_tune", "AI tự kiểm tra trên các show bạn đã dạy và tự chỉnh cài đặt cho khớp bạn nhất"],
 ];
