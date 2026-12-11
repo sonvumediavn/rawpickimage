@@ -371,6 +371,8 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .rtrail button[aria-pressed="true"] { background: var(--raised); border-color: var(--line); color: var(--fg); }
 .seg.four { grid-template-columns: repeat(4, 1fr); }
 .seg.four button { text-align: center; }
+.seg.five { grid-template-columns: repeat(5, 1fr); gap: 4px; }
+.seg.five button { text-align: center; padding: 6px 2px; font-size: 12px; white-space: nowrap; }
 .rtsw { display: flex; align-items: center; justify-content: space-between; font-size: 13px; padding: 4px 0; cursor: pointer; }
 .rtsw input { position: absolute; opacity: 0; pointer-events: none; }
 .rtsw i { width: 36px; height: 20px; border-radius: 10px; background: var(--raised); border: 1px solid var(--line); position: relative; transition: background .15s; }

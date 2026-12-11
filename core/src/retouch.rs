@@ -3258,11 +3258,34 @@ fn face_geos(faces: &[RawFace], extras: &[FaceExtra]) -> Vec<FaceGeo> {
                 if !x.mesh.is_empty() {
                     g = g.with_mesh(&x.mesh);
                 }
-                g.parse = x.parse.clone();
+                g.parse = x.parse.clone().filter(|p| parse_sees_face(p, &g));
             }
             Some(g)
         })
         .collect()
+}
+
+/// Whether the segmenter found this face's skin at all. On a small face behind glasses (the back
+/// rows of a hall) it can call the whole face background, and trusted, it left those faces
+/// untouched: then the colour tests decide alone, as for a face it never saw.
+fn parse_sees_face(p: &Parse, g: &FaceGeo) -> bool {
+    let em = g.eye_mid();
+    let spots = [
+        g.at(g.eyes[0], -0.08, -0.45),
+        g.at(g.eyes[1], 0.08, -0.45),
+        g.at(em, 0.0, 0.42),
+        ((em.0 + g.nose.0) / 2.0, (em.1 + g.nose.1) / 2.0),
+        g.at(g.mouth_mid(), 0.0, -0.35),
+    ];
+    let v: Vec<f32> = spots.iter().filter_map(|pt| p.at(*pt)).map(|q| q[P_FACE] + q[P_BODY]).collect();
+    if v.is_empty() {
+        return false;
+    }
+    let m = v.iter().sum::<f32>() / v.len() as f32;
+    if std::env::var("RT_DEBUG").is_ok() {
+        eprintln!("parse sees face {:.0}: {m:.2}", g.face.x);
+    }
+    m > 0.35
 }
 
 /// The skin models take a second or two a face: the biggest few faces only.

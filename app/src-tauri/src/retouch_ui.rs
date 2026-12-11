@@ -262,10 +262,11 @@ fn inpainter(app: &App) -> Option<Arc<retouch::FaceAi>> {
 /// Exact outlines (eyes, brows, lips, face) and the skin map around each face.
 fn extras_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<retouch::FaceExtra> {
     let (m, p) = (mesh_model(app), parser(app));
-    // The skin map takes ~0.3 s a face: only the biggest few (crowds keep the colour test).
+    // The skin map takes ~0.3 s a face: the biggest dozen (an event hall keeps the colour test
+    // for the rest).
     let mut by_size: Vec<usize> = (0..faces.len()).collect();
     by_size.sort_by(|a, b| faces[*b].w.partial_cmp(&faces[*a].w).unwrap_or(std::cmp::Ordering::Equal));
-    let big: Vec<usize> = by_size.into_iter().take(6).collect();
+    let big: Vec<usize> = by_size.into_iter().take(12).collect();
     faces
         .iter()
         .enumerate()
