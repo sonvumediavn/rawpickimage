@@ -20,6 +20,9 @@ pub enum StarMode {
     Pick,
 }
 
+/// Photos one Facebook post holds (Sơn, 2026-12-11: «tối đa khoảng 80 ảnh»).
+pub const POST_MAX: usize = 80;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Options {
@@ -48,6 +51,9 @@ pub struct Options {
     /// Sơn's count per subject: about 3 of the best photos of each group or key person, 3 to 5
     /// of each speaker, never more; filled up to 3 from the next best usable frames.
     pub per_subject: bool,
+    /// Picks made for posting (fanpage, website): one best photo of each scene, and no more than
+    /// a post holds (`Settings::max_selected`, else [`POST_MAX`]). Replaces `per_subject`.
+    pub for_post: bool,
     /// After each lesson the AI checks itself on the shows taught and puts the settings matching
     /// Sơn best into use (pick score, photos per subject…).
     pub self_tune: bool,
@@ -102,6 +108,7 @@ impl Default for Options {
             mouth_mid_word: true,
             story: true,
             per_subject: true,
+            for_post: true,
             self_tune: true,
             use_learned: true,
             ai_pick: true,
