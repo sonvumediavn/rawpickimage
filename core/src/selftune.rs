@@ -533,7 +533,10 @@ mod tests {
             Exam { name: show.into(), items, keep, paths }
         };
         let exams = vec![mk("/a", 60), mk("/b", 40)];
-        let t = tune(&Profile::new("x"), &exams, &Settings::default(), &|_, _| {}).unwrap();
+        // Picking for a post fills every scene; these shows test the pick score alone.
+        let mut base = Settings::default();
+        base.options.for_post = false;
+        let t = tune(&Profile::new("x"), &exams, &base, &|_, _| {}).unwrap();
         assert!(t.before.f1 < 0.8, "{:?}", t.before);
         assert!(t.after.f1 > 0.95, "{:?}", t.after);
         assert!(t.threshold > 8.0 && t.threshold <= 8.75, "{}", t.threshold);

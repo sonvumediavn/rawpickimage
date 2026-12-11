@@ -397,11 +397,13 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
     if o.story {
         cover_story(items, &mut out, s);
     }
-    if o.per_subject {
+    if o.for_post {
+        post_plan(items, &mut out, &order, s, &rank, gain);
+    } else if o.per_subject {
         subject_quotas(items, &mut out, &order, s, &rank, gain);
     }
-    if let Some(n) = s.max_selected {
-        limit(&mut out, n);
+    if let Some(n) = s.max_selected.or(o.for_post.then_some(crate::options::POST_MAX)) {
+        limit(&mut out, n, o.for_post);
     }
     for v in &mut out {
         // Sơn's stars are his own choice: they win over anything the AI did afterwards.
@@ -1136,8 +1138,78 @@ fn subject_quotas(items: &[Option<&Analysis>], out: &mut [Verdict], order: &[usi
 /// Long side (pixels) under which a photo is fine for the web but not for large prints.
 const LOW_RES: u32 = 2000;
 
-/// Keep at most `n` selected photos; each moment's best goes in first.
-fn limit(out: &mut [Verdict], n: usize) {
+/// Scenes for a post: a speaker's speech, one group, the same people talking (see [`subjects`]),
+/// a burst, and in one moment the photos that show the same thing from about the same place
+/// (the stage during one song, the hall from the back, the welcome desk).
+fn scenes(items: &[Option<&Analysis>], out: &[Verdict], order: &[usize]) -> Vec<Vec<usize>> {
+    let mut of: Vec<Option<usize>> = vec![None; out.len()];
+    let mut scenes: Vec<Vec<usize>> = vec![];
+    for g in subjects(items, out, order) {
+        for &i in &g.members {
+            of[i] = Some(scenes.len());
+        }
+        scenes.push(g.members);
+    }
+    for &i in order {
+        let Some(a) = items[i] else { continue };
+        if of[i].is_some() {
+            continue;
+        }
+        // A frame of a burst goes with the burst's best frame.
+        let mut found = out[i].series.and_then(|b| of[b]);
+        if found.is_none() {
+            found = scenes.iter().enumerate().rev().take(30).find_map(|(k, g)| {
+                let alike = g.iter().rev().take(12).any(|&j| {
+                    out[j].moment == out[i].moment
+                        && out[j].scene == out[i].scene
+                        && items[j].is_some_and(|b| !other_people(a, b) && same_people_layout(a, b) && crate::visual::similarity_content(&a.embed, &b.embed) >= SAME_SCENE)
+                });
+                alike.then_some(k)
+            });
+        }
+        match found {
+            Some(k) => {
+                scenes[k].push(i);
+                of[i] = Some(k);
+            }
+            None => {
+                of[i] = Some(scenes.len());
+                scenes.push(vec![i]);
+            }
+        }
+    }
+    scenes
+}
+
+/// Two photos of one moment this alike (image model, content only) show the same scene.
+const SAME_SCENE: f32 = 0.8;
+
+/// Sơn posts the show (fanpage, website): one photo of each scene, the best usable one.
+fn post_plan(items: &[Option<&Analysis>], out: &mut [Verdict], order: &[usize], s: &Settings, rank: &[Option<f32>], gain: f32) {
+    let floor = s.threshold - s.review_margin.max(0.5);
+    for g in scenes(items, out, order) {
+        let key: HashMap<usize, f32> = g.iter().map(|&i| (i, frame_rank(items[i], &out[i], s, rank[i], gain))).collect();
+        let mut ranked = g.clone();
+        ranked.sort_by(|&x, &y| key[&y].total_cmp(&key[&x]).then(x.cmp(&y)));
+        let best = ranked.iter().copied().find(|&i| out[i].decision == Decision::Selected).or_else(|| ranked.iter().copied().find(|&i| fills_gap(&out[i], items[i], floor, s)));
+        let Some(best) = best else { continue };
+        if out[best].decision != Decision::Selected {
+            out[best].decision = Decision::Selected;
+            out[best].notes.push("Tấm đẹp nhất của cảnh này".into());
+        }
+        let name = items[best].map(|a| a.name.clone()).unwrap_or_default();
+        for &i in &g {
+            if i != best && out[i].decision == Decision::Selected {
+                out[i].decision = Decision::Rejected(Reason::Enough);
+                out[i].notes.push(format!("Mỗi cảnh một ảnh: đã chọn {name}"));
+            }
+        }
+    }
+}
+
+/// Keep at most `n` selected photos; each moment's best goes in first. For a post the ones left
+/// out are dropped (the post is full), otherwise they wait in review.
+fn limit(out: &mut [Verdict], n: usize, post: bool) {
     let mut sel: Vec<usize> = out.iter().filter(|v| v.decision == Decision::Selected).map(|v| v.idx).collect();
     if sel.len() <= n {
         return;
@@ -1152,8 +1224,13 @@ fn limit(out: &mut [Verdict], n: usize) {
     }
     key.sort_by(|a, b| a.0.cmp(&b.0).then(out[b.1].score.total_cmp(&out[a.1].score)));
     for &(_, i) in &key[n..] {
-        out[i].decision = Decision::Review;
-        out[i].notes.push(format!("Vượt giới hạn {n} ảnh đã chọn"));
+        if post {
+            out[i].decision = Decision::Rejected(Reason::Enough);
+            out[i].notes.push(format!("Bài đăng đã đủ {n} ảnh"));
+        } else {
+            out[i].decision = Decision::Review;
+            out[i].notes.push(format!("Vượt giới hạn {n} ảnh đã chọn"));
+        }
     }
 }
 
@@ -1197,6 +1274,13 @@ pub fn summarize(v: &[Verdict]) -> Summary {
 
 #[cfg(test)]
 mod tests {
+    /// The rules before picking for a post (one photo per scene): what most tests check.
+    fn classic() -> Settings {
+        let mut s = Settings::default();
+        s.options.for_post = false;
+        s
+    }
+
     use super::*;
     use crate::metrics::Signature;
 
@@ -1223,7 +1307,7 @@ mod tests {
         eyes.scores.people = Some(3.0);
         let mid = photo("d", 300.0, [7.0, 7.0, 6.5, 7.0, 7.0], 4);
         let items = vec![Some(&good), Some(&blurry), Some(&eyes), Some(&mid), None];
-        let v = cull(&items, &Settings::default(), None);
+        let v = cull(&items, &classic(), None);
         assert_eq!(v[0].decision, Decision::Selected);
         assert_eq!(v[1].decision, Decision::Rejected(Reason::Blurry));
         assert!(v[1].score <= 4.5);
@@ -1239,7 +1323,7 @@ mod tests {
         let c = photo("c", 2.0, [8.5, 8.5, 8.5, 8.5, 8.5], 0xFE);
         let d = photo("d", 3.0, [9.0, 9.0, 9.0, 9.0, 9.0], !0xFF);
         let items = vec![Some(&a), Some(&b), Some(&c), Some(&d)];
-        let v = cull(&items, &Settings::default(), None);
+        let v = cull(&items, &classic(), None);
         assert_eq!(v[1].decision, Decision::Selected);
         assert_eq!(v[0].decision, Decision::Rejected(Reason::Duplicate));
         assert_eq!(v[2].decision, Decision::Rejected(Reason::Duplicate));
@@ -1253,7 +1337,7 @@ mod tests {
         let b = photo("b", 10.0, [8.0; 5], 0xF0F0);
         let c = photo("c", 1000.0, [6.0; 5], 3);
         let items = vec![Some(&a), Some(&b), Some(&c)];
-        let mut s = Settings::default();
+        let mut s = classic();
         let v = cull(&items, &s, None);
         assert_eq!((v[0].moment, v[2].moment), (0, 1));
         assert_ne!(v[2].decision, Decision::Selected);
@@ -1271,7 +1355,7 @@ mod tests {
         a.comp.horizon_found = true;
         a.comp.tilt_deg = 5.0;
         let items = vec![Some(&a)];
-        let mut s = Settings::default();
+        let mut s = classic();
         assert_eq!(cull(&items, &s, None)[0].decision, Decision::Rejected(Reason::Tilted));
         s.options.fix_instead_of_reject = true;
         // A good photo that only needs straightening is chosen, the fix noted.
@@ -1289,7 +1373,7 @@ mod tests {
         items[1].stars = 3;
         items[4].protected = true;
         let refs: Vec<Option<&Analysis>> = items.iter().map(Some).collect();
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.stars = StarMode::Pick;
         let v = cull(&refs, &s, None);
         let picked: Vec<usize> = v.iter().filter(|x| x.decision.keep()).map(|x| x.idx).collect();
@@ -1343,7 +1427,7 @@ mod tests {
         let c = crate::visual::similarity_content(&burst[0].embed, &burst[1].embed);
         assert!(c > 0.78 && c < 0.86, "test frames should be in the burst-only band: {c}");
         let refs: Vec<_> = burst.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         assert_eq!(v.iter().filter(|x| x.decision == Decision::Selected).count(), 1, "{:?}", v.iter().map(|x| x.decision).collect::<Vec<_>>());
         assert_eq!(v[3].decision, Decision::Selected);
 
@@ -1356,7 +1440,7 @@ mod tests {
             }
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["g0-2", "g1-2", "g2-2"], "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series, x.score)).collect::<Vec<_>>());
     }
@@ -1373,8 +1457,67 @@ mod tests {
             f.id = person(80 + k as u32);
         }
         assert!(other_people(&a, &b), "the test needs faces the fingerprints tell apart");
-        let v = cull(&[Some(&a), Some(&b)], &Settings::default(), None);
+        let v = cull(&[Some(&a), Some(&b)], &classic(), None);
         assert_eq!(v.iter().filter(|x| x.decision == Decision::Selected).count(), 1, "{:?}", v.iter().map(|x| (x.decision, x.series)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn for_a_post_each_scene_gives_its_one_best_photo() {
+        let ids: Vec<Vec<i8>> = (90..100).map(person).collect();
+        let mut g = vec![];
+        // A speech: 12 good photos of one speaker over four minutes.
+        for k in 0..12u32 {
+            let mut a = shot(&format!("pb{k}"), 1000.0 + k as f64 * 20.0, 8.0 + (k % 5) as f32 * 0.2, 100 + k, 1.0, k, 1);
+            a.people.faces[0].id = ids[0].clone();
+            a.objects = vec![(650, 30)];
+            g.push(a);
+        }
+        // A song on stage from the back of the hall: 10 frames 20 s apart, the same view.
+        for k in 0..10u32 {
+            let mut a = shot(&format!("ca{k}"), 2000.0 + k as f64 * 20.0, 8.5 + (k % 3) as f32 * 0.2, 7, 0.97, 200 + k, 0);
+            a.signature.bits = (k as u64 + 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            g.push(a);
+        }
+        // Three award groups called up one after another, the same backdrop.
+        for (n, people) in [5usize, 3, 6].iter().enumerate() {
+            for k in 0..2 {
+                let mut a = shot(&format!("g{n}-{k}"), 3000.0 + n as f64 * 25.0 + k as f64 * 3.0, 8.2 + k as f32 * 0.1, 2, 0.97, (n * 10 + k) as u32 + 300, *people);
+                for (j, f) in a.people.faces.iter_mut().enumerate() {
+                    f.id = ids[1 + (n * 3 + j) % 9].clone();
+                }
+                g.push(a);
+            }
+        }
+        // The welcome desk, nothing quite at the pick score: its best frame still goes in.
+        for k in 0..3u32 {
+            g.push(shot(&format!("le{k}"), 4000.0 + k as f64 * 15.0, 6.8 + k as f32 * 0.1, 9, 0.97, 400 + k, 0));
+        }
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &Settings::default(), None);
+        let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
+        let count = |p: &str| picked.iter().filter(|n| n.starts_with(p)).count();
+        assert_eq!((count("pb"), count("ca"), count("g0"), count("g1"), count("g2"), count("le")), (1, 1, 1, 1, 1, 1), "{picked:?}");
+        assert!(picked.contains(&"le2"), "{picked:?}");
+        // The speaker's best pose is the one kept.
+        assert!(["pb4", "pb9"].iter().any(|n| picked.contains(n)), "{picked:?}");
+    }
+
+    #[test]
+    fn a_post_holds_eighty_photos_spread_over_the_moments() {
+        // 100 different good photos in 5 moments: 80 go in, 16 of each moment.
+        let g: Vec<Analysis> = (0..100u32).map(|k| photo(&format!("p{k}"), (k / 20) as f64 * 1000.0 + (k % 20) as f64 * 30.0, [8.0 + (k % 7) as f32 * 0.2; 5], (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &Settings::default(), None);
+        let sel: Vec<&Verdict> = v.iter().filter(|x| x.decision == Decision::Selected).collect();
+        assert_eq!(sel.len(), crate::options::POST_MAX);
+        for m in 0..5 {
+            assert_eq!(sel.iter().filter(|x| x.moment == m).count(), 16);
+        }
+        assert!(v.iter().filter(|x| x.decision != Decision::Selected).all(|x| x.decision == Decision::Rejected(Reason::Enough)));
+        // His own limit wins.
+        let mut s = Settings::default();
+        s.max_selected = Some(30);
+        assert_eq!(cull(&refs, &s, None).iter().filter(|x| x.decision == Decision::Selected).count(), 30);
     }
 
     fn person(k: u32) -> Vec<i8> {
@@ -1416,7 +1559,7 @@ mod tests {
             }
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["sv1-1", "sv2-1", "sv3-1", "sv4-1", "sv5-1"], "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series)).collect::<Vec<_>>());
 
@@ -1425,7 +1568,7 @@ mod tests {
             a.people.faces.iter_mut().for_each(|f| f.id.clear());
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        assert_eq!(cull(&refs, &Settings::default(), None).iter().filter(|x| x.decision == Decision::Selected).count(), 1);
+        assert_eq!(cull(&refs, &classic(), None).iter().filter(|x| x.decision == Decision::Selected).count(), 1);
     }
 
     #[test]
@@ -1448,7 +1591,7 @@ mod tests {
         let c = crate::visual::similarity_content(&g[0].embed, &g[1].embed);
         assert!(c > 0.78 && c < 0.86, "frames of one group should only match as one group: {c}");
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["nhom0-4", "nhom1-4"], "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series)).collect::<Vec<_>>());
         // Without fingerprints the pictures alone are too different 3 s apart.
@@ -1456,7 +1599,7 @@ mod tests {
             a.people.faces.iter_mut().for_each(|f| f.id.clear());
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         assert!(v.iter().filter(|x| x.decision == Decision::Selected).count() > 2, "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series, x.score)).collect::<Vec<_>>());
     }
 
@@ -1472,14 +1615,14 @@ mod tests {
         kp.key_faces = vec![(0, 7)];
         g.push(kp);
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let mut on = Settings::default();
+        let mut on = classic();
         on.options.key_people = true;
         let v = cull(&refs, &on, None);
         assert_eq!(v[10].scene, crate::scene::Scene::Detail);
         assert_eq!(v[10].decision, Decision::Selected, "{:?}", v[10].notes);
         assert_eq!(v[11].key_people, vec![7]);
         assert_eq!(v[11].decision, Decision::Selected, "{:?}", v[11].notes);
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.story = false;
         s.options.key_people = false;
         let v = cull(&refs, &s, None);
@@ -1500,11 +1643,11 @@ mod tests {
         g[0].scores.exposure = 7.3;
         g[0].people.faces[2].closed = true;
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<usize> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| x.idx).collect();
         assert_eq!(picked.len(), 1, "{:?}", v.iter().map(|x| (x.decision, x.score)).collect::<Vec<_>>());
         assert_ne!(picked[0], 0, "the frame with someone blinking loses");
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.keep_each_shot = false;
         s.options.story = false;
         assert!(cull(&refs, &s, None).iter().all(|x| x.decision != Decision::Selected));
@@ -1528,13 +1671,13 @@ mod tests {
         e.people.faces[1].eye_p = Some(0.5);
         e.people.faces[1].p_closed = 0.26;
         let refs = vec![Some(&a), Some(&b), Some(&c), Some(&d), Some(&e)];
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         assert_eq!(v[0].decision, Decision::Review);
         assert_eq!(v[1].decision, Decision::Selected, "looking down in a moment with others is fine");
         assert_eq!(v[2].decision, Decision::Review, "{:?}", v[2].notes);
         assert_eq!(v[3].decision, Decision::Selected);
         assert_eq!(v[4].decision, Decision::Review, "{:?}", v[4].notes);
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.speaker_head_up = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
     }
@@ -1568,7 +1711,7 @@ mod tests {
             g.push(a);
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.story = false;
         let v = cull(&refs, &s, None);
         let names = |pre: &str| v.iter().filter(|x| x.decision == Decision::Selected && g[x.idx].name.starts_with(pre)).map(|x| g[x.idx].name.clone()).collect::<Vec<_>>();
@@ -1621,7 +1764,7 @@ mod tests {
             g.push(a);
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         let sofa = picked.iter().filter(|n| n.starts_with("sofa")).count();
         assert!((1..=2).contains(&sofa), "{picked:?}");
@@ -1647,7 +1790,7 @@ mod tests {
         c.people.faces[0].shape = half;
         c.people.faces[0].lips = 0.126;
         let refs = vec![Some(&a), Some(&b), Some(&c)];
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         assert_eq!(v[0].decision, Decision::Review, "{:?}", v[0].notes);
         assert_eq!(v[1].decision, Decision::Selected);
         assert_eq!(v[2].decision, Decision::Selected);
@@ -1655,8 +1798,8 @@ mod tests {
         let mut d = shot("meeting", 1500.0, 9.0, 7, 1.0, 4, 3);
         d.people.faces[0].shape = vec![0u8; 52];
         d.people.faces[0].lips = 0.12;
-        assert_eq!(cull(&[Some(&d)], &Settings::default(), None)[0].decision, Decision::Selected);
-        let mut s = Settings::default();
+        assert_eq!(cull(&[Some(&d)], &classic(), None)[0].decision, Decision::Selected);
+        let mut s = classic();
         s.options.mouth_mid_word = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
         // A singer holding the microphone up to the mouth: singing is the moment (HANU0090).
@@ -1668,7 +1811,7 @@ mod tests {
         sing.people.faces[0].body = Some(crate::pose::Body { hands: vec![(0.13, 0.28)], ..Default::default() });
         let mut lectern = sing.clone();
         lectern.people.faces[0].body = Some(crate::pose::Body { hands: vec![(0.13, 0.45)], ..Default::default() });
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.review_open_mouth = true;
         assert_eq!(cull(&[Some(&sing)], &s, None)[0].decision, Decision::Selected);
         assert_eq!(cull(&[Some(&lectern)], &s, None)[0].decision, Decision::Review);
@@ -1691,7 +1834,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked.len(), 1, "{picked:?}");
     }
@@ -1713,7 +1856,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["nhom-2"]);
     }
@@ -1730,7 +1873,7 @@ mod tests {
             a.people.faces.push(at(x, y, 0.08, 0.13, true));
         }
         assert_eq!(posed_row(&a).map(|r| r.len()), Some(5));
-        let s = Settings::default();
+        let s = classic();
         assert_eq!(cull(&[Some(&a)], &s, None)[0].decision, Decision::Selected);
         a.people.faces[1].turned = true;
         assert_eq!(cull(&[Some(&a)], &s, None)[0].decision, Decision::Selected, "someone at the side may turn");
@@ -1794,7 +1937,7 @@ mod tests {
         bow(&mut g[1], 0.1);
         bow(&mut g[2], 0.25);
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.story = false;
         let pick = |v: Vec<Verdict>| v.iter().filter(|x| x.decision == Decision::Selected).map(|x| x.idx).collect::<Vec<usize>>();
         assert_ne!(pick(cull(&refs, &s, None)), vec![1], "the rules alone prefer a bowed frame");
