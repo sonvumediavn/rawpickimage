@@ -1582,6 +1582,37 @@ mod tests {
     }
 
     #[test]
+    fn shoot_modes_judge_their_own_way() {
+        let good = photo("a", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 1);
+        let mut eyes = photo("c", 200.0, [9.0, 9.0, 8.0, 8.0, 9.0], 3);
+        eyes.people.closed_eyes = true;
+        eyes.scores.people = Some(3.0);
+        let soft = photo("d", 400.0, [9.0, 5.2, 8.0, 8.0, 9.0], 4);
+        let items = vec![Some(&good), Some(&eyes), Some(&soft)];
+        let mut s = classic();
+        // Events: closed eyes out.
+        assert_eq!(cull(&items, &s, None)[1].decision, Decision::Rejected(Reason::ClosedEyes));
+        // Studio: closed eyes only warned, never rejected for them.
+        s.options.mode = ShootMode::Studio;
+        let v = cull(&items, &s, None);
+        assert_ne!(v[1].decision, Decision::Rejected(Reason::ClosedEyes));
+        assert!(v[1].notes.iter().any(|n| n.contains("chỉ cảnh báo")), "{:?}", v[1].notes);
+        assert_eq!(v[0].decision, Decision::Selected);
+        // Product: faces ignored, a frame softer than product sharpness rejected.
+        s.options.mode = ShootMode::Product;
+        let v = cull(&items, &s, None);
+        assert_eq!(v[0].decision, Decision::Selected);
+        assert_ne!(v[1].decision, Decision::Rejected(Reason::ClosedEyes));
+        assert_eq!(v[2].decision, Decision::Rejected(Reason::Blurry));
+        // Same angle shot twice: the clearly softer frame is a shake.
+        let a = photo("p1", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 7);
+        let b = photo("p2", 60.0, [9.0, 7.0, 8.0, 8.0, 9.0], 7);
+        let v = cull(&[Some(&a), Some(&b)], &s, None);
+        assert_eq!(v[0].series, v[1].series, "same angle");
+        assert_eq!(v[1].decision, Decision::Rejected(Reason::Blurry), "{:?}", v[1].notes);
+    }
+
+    #[test]
     fn decisions_follow_scores_and_faults() {
         let good = photo("a", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 1);
         let blurry = photo("b", 100.0, [9.0, 1.5, 8.0, 8.0, 9.0], 2);

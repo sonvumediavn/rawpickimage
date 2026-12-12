@@ -37,6 +37,68 @@ pub struct Read {
     pub hierarchical: Vec<String>,
 }
 
+/// Stars and colour label the photographer gave inside the app (keys 1–5 and 6–9).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    /// 0–5.
+    pub stars: u8,
+    /// One of [`LABELS`].
+    pub label: Option<String>,
+}
+
+impl Mark {
+    pub fn is_empty(&self) -> bool {
+        self.stars == 0 && self.label.is_none()
+    }
+}
+
+/// «14:32» from the timeline's seconds (camera clock, counted from 2000-01-01).
+fn clock(t: f64) -> String {
+    let d = (t.rem_euclid(86_400.0)) as u32;
+    format!("{:02}:{:02}", d / 3600, d / 60 % 60)
+}
+
+/// What to write for one photo: the stars given in the app (else those from the camera, −1 when
+/// rejected), its label, and keywords for the decision, kind of photo, AI score and the part of
+/// the event it belongs to («Đoạn 03 · 14:32», by time; rename the part in Lightroom).
+pub fn meta_for(v: &crate::cull::Verdict, a: Option<&crate::analyze::Analysis>, mark: Option<&Mark>, part_start: Option<f64>) -> Meta {
+    use crate::cull::Decision;
+    let stars = mark.map(|m| m.stars).filter(|&s| s > 0).or_else(|| a.map(|a| a.stars).filter(|&s| s > 0));
+    let rating = match (stars, v.decision) {
+        (Some(s), _) => Some(s.min(5) as i8),
+        (None, Decision::Rejected(_)) => Some(-1),
+        (None, _) => None,
+    };
+    let mut keywords = vec![match v.decision {
+        Decision::Selected => "Đã chọn".to_string(),
+        Decision::Review => "Cần xem lại".to_string(),
+        Decision::Rejected(r) => format!("Bị loại|{}", r.label()),
+    }];
+    if a.is_some() {
+        keywords.push(format!("Cảnh|{}", v.scene.label()));
+        keywords.push(format!("Điểm AI|{}", v.score.floor().clamp(0.0, 10.0) as u8));
+    }
+    if let Some(t) = part_start {
+        keywords.push(format!("Đoạn sự kiện|Đoạn {:02} · {}", v.moment + 1, clock(t)));
+    }
+    Meta { rating, label: mark.map(|m| m.label.clone().unwrap_or_default()), keywords }
+}
+
+/// When each part of the event (`Verdict::moment`) starts.
+pub fn part_starts(verdicts: &[crate::cull::Verdict]) -> std::collections::HashMap<usize, f64> {
+    let mut m = std::collections::HashMap::new();
+    for v in verdicts {
+        if let Some(t) = v.time {
+            let e = m.entry(v.moment).or_insert(t);
+            if t < *e {
+                *e = t;
+            }
+        }
+    }
+    m
+}
+
 /// The sidecar Lightroom pairs with `photo`: same folder, same name, `.xmp`.
 pub fn sidecar_for(photo: &Path) -> PathBuf {
     photo.with_extension("xmp")
@@ -361,6 +423,24 @@ mod tests {
         assert!(x.contains("crs:HasCrop=\"True\""));
         assert_eq!(read(&x).rating, Some(3));
         assert!(x.trim_end().ends_with("<?xpacket end=\"w\"?>"));
+    }
+
+    #[test]
+    fn meta_from_verdict() {
+        use crate::cull::{Decision, Reason, Verdict};
+        let mut v = Verdict { idx: 0, score: 8.7, rule_score: 8.7, learned: None, decision: Decision::Selected, ai_decision: Decision::Selected, overridden: false, notes: vec![], fixes: vec![], series: None, moment: 2, time: Some(52_320.0), scene: Default::default(), key_people: vec![] };
+        let a = crate::analyze::Analysis::default();
+        let m = meta_for(&v, Some(&a), Some(&Mark { stars: 4, label: Some("Green".into()) }), Some(52_000.0));
+        assert_eq!(m.rating, Some(4));
+        assert_eq!(m.label.as_deref(), Some("Green"));
+        assert!(m.keywords.contains(&"Đã chọn".to_string()));
+        assert!(m.keywords.contains(&"Điểm AI|8".to_string()));
+        assert!(m.keywords.contains(&"Đoạn sự kiện|Đoạn 03 · 14:26".to_string()), "{:?}", m.keywords);
+        v.decision = Decision::Rejected(Reason::ClosedEyes);
+        let m = meta_for(&v, Some(&a), None, None);
+        assert_eq!(m.rating, Some(-1));
+        assert_eq!(m.label, None);
+        assert!(m.keywords[0].starts_with("Bị loại|"));
     }
 
     #[test]
