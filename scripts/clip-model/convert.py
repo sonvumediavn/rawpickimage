@@ -113,7 +113,7 @@ def main():
     # Ảnh: phần nhìn ra vector 512 (chưa chuẩn hoá).
     x = torch.randn(1, 3, SIDE, SIDE)
     fp32 = os.path.join(TMP, 'visual.onnx')
-    torch.onnx.export(model.visual, x, fp32, opset_version=14, input_names=['image'], output_names=['embedding'])
+    torch.onnx.export(model.visual, x, fp32, opset_version=14, input_names=['image'], output_names=['embedding'], dynamo=False)
     out = os.path.join(DIST, 'clip_vit_b32_visual.onnx')
     slim(fp32, out, {'image': x.numpy()})
     data = open(out, 'rb').read()
