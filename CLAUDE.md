@@ -1,0 +1,126 @@
+# Son Vu Media (trước là SonVu Raw Pick): kiến trúc tham chiếu (5 Phase)
+
+Tài liệu tham chiếu xuyên suốt cho mọi phiên làm việc trên repo này. Đặc tả gốc do anh Sơn (Duong) gửi
+ngày 2026-12-12, gồm 5 Phase. Mỗi mục ghi **đặc tả** và **hiện trạng trong repo**, để không làm lại thứ đã có.
+Trả lời người dùng bằng tiếng Việt.
+
+## Nguyên tắc chung
+
+- Ứng dụng desktop **Tauri v2**: lõi Rust trong `core/` (crate `rawpick-core`), vỏ ứng dụng trong
+  `app/src-tauri/`, giao diện web trong `app/ui/` (HTML/CSS/JS thuần, không có bước build npm).
+- Chạy hoàn toàn trên máy, không gửi ảnh đi đâu. Mặc định chỉ dùng CPU (máy văn phòng, Windows 10/11).
+- **Không bao giờ sửa, chuyển hay xoá file gốc** trừ khi người dùng chọn «Chuyển»; mọi bản xuất là bản sao
+  có kiểm tra checksum. Thư mục xuất: `<thư mục gốc>_anh chon`.
+- Chỉ đóng gói bản cài Windows (Mac khi được yêu cầu, `-f mac=true`).
+- Giấy phép model (app dùng cho kinh doanh): **không dùng** InsightFace / SCRFD (trọng số chỉ cho nghiên cứu),
+  TOPIQ / LIQE, BiSeNet học trên CelebAMask-HQ, SegFormer của NVIDIA (phi thương mại), YOLOv8-Pose (AGPL-3.0,
+  buộc mở mã cả app). Dùng YuNet + SFace (Apache-2.0), MediaPipe Face Mesh / Pose / selfie_multiclass
+  (Apache-2.0), RTMPose (Apache-2.0), CLIP OpenAI / LAION (MIT), LaMa / MobileSAM (Apache-2.0),
+  BiRefNet (MIT, nặng ~180 MB bản lite).
+- Tên app «Son Vu Media» (đổi 2026-12-13, commit f87e45c); identifier vẫn `vn.sonvumedia.rawpick` nên dữ liệu
+  người dùng không đổi chỗ.
+- Chạy `cargo test -p rawpick-core` (profile test, có kiểm tra tràn số) trước khi đẩy.
+
+## Cấu trúc thư mục
+
+```
+rawpickimage/
+├── CLAUDE.md                 tài liệu này
+├── Cargo.toml                workspace: core, app/src-tauri
+├── core/                     rawpick-core: toàn bộ xử lý ảnh và AI, không phụ thuộc giao diện
+│   └── src/
+│       ├── exif.rs           đọc TIFF/EXIF thuần Rust (CR2/CR3/NEF/ARW/RAF/DNG/ORF/RW2…)
+│       ├── preview.rs        bóc JPEG nhúng lớn nhất trong RAW (không giải mã RAW), xoay đúng chiều
+│       ├── analyze.rs        quét thư mục (rayon), ghép RAW+JPEG+XMP theo tên, phân tích từng ảnh
+│       ├── metrics.rs        phơi sáng, độ nét Laplacian theo ô, nhiễu, bố cục, resize SIMD
+│       ├── faces.rs eyes.rs faceid.rs mesh.rs pose.rs   YuNet, mắt, SFace, lưới mặt, dáng người
+│       ├── aesthetic.rs visual.rs scene.rs              NIMA, vector hình ảnh, loại cảnh
+│       ├── cull.rs           quyết định Chọn / Xem lại / Loại, gom liên thanh, 3 thể loại chụp
+│       ├── options.rs        công tắc tính năng, `ShootMode`
+│       ├── learn.rs lesson.rs selftune.rs              học gu người dùng
+│       ├── rating.rs         đọc sao trên máy ảnh (EXIF/XMP nhúng/sidecar)
+│       ├── xmp.rs            đọc/ghi sidecar .xmp: xmp:Rating, xmp:Label, lr:hierarchicalSubject
+│       ├── export.rs         xuất ảnh chọn, kiểm tra CRC32
+│       ├── rawdev.rs develop.rs lut.rs                 giải mã RAW thật (rawler), chỉnh màu, LUT
+│       └── retouch.rs denoise.rs fabric.rs crop.rs     chỉnh da, khử nhiễu, ủi nếp vải, crop
+├── app/
+│   ├── src-tauri/src/        main.rs (lệnh Tauri, phiên, bộ đệm), web.rs (truy cập từ xa), retouch_ui.rs
+│   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), style.css
+├── models/                   model ONNX đi kèm bản cài
+└── scripts/                  tải model, công cụ phụ
+```
+
+## Phase 1: Core Speed, RAM Pre-fetcher & XMP
+
+Đặc tả: quét thư mục đa luồng, bóc JPEG nhúng trong RAW bằng Rust thuần (~15–30 ms/ảnh), thumbnail bằng
+`rayon` + `fast_image_resize`, bộ đệm đĩa, tải trước vào RAM 10 ảnh phía trước + 5 ảnh phía sau,
+Grid + Loupe, phím một tay (`1-5` sao, `P` chọn, `X` loại, tự sang ảnh kế), đọc/ghi `.xmp`.
+
+Hiện trạng:
+- Đã có: `preview.rs` + `exif.rs` (Rust thuần, không LibRaw/ExifTool), thumbnail đa luồng, bộ đệm phiên
+  (JSON + thư mục thumbnail trong `%LOCALAPPDATA%\vn.sonvumedia.rawpick`), lưới + xem ảnh lớn, P/X/U.
+- Thêm 2026-12-12: `xmp.rs`; sao 1–5 và nhãn màu trong app; tự chuyển ảnh; tải trước 10/5; ghi XMP khi xuất.
+- Quyết định: **giữ giao diện JS hiện có** thay vì viết lại React/Tailwind, **giữ bộ đệm JSON** thay vì SQLite
+  (đủ nhanh cho show 3.000+ ảnh; chỉ chuyển SQLite khi cần truy vấn chéo nhiều show).
+
+## Phase 2: Basic AI & Instant 1:1 Loupe
+
+Đặc tả: AI chạy nền sau khi nhập (gom liên thanh, nhắm mắt, nét theo 3 Profile); khung soi mặt / điểm lấy
+nét EXIF ở 1:1 ở góc màn hình; so sánh 2–4 ảnh cùng nhóm, zoom/pan đồng bộ.
+
+Hiện trạng: AI đã có và chạy bằng `tract` (ONNX thuần Rust, CPU). Gom liên thanh theo thời gian + vector hình
+ảnh; nhắm mắt bằng YuNet + mạng mắt + lưới mặt; nét toàn ảnh và nét ở mắt.
+3 Profile (`options::ShootMode`): `Event` (Cưới/Sự kiện), `Studio` (chân dung/thời trang), `Product`.
+- Event: loại nhắm mắt, 1 tấm/nhóm liên thanh, quota theo người, chia khoảnh khắc theo giờ.
+- Studio: giữ ≥3 biến thể mỗi nhóm, nhắm mắt chỉ cảnh báo, mắt mềm → Xem lại, nét < 3.5 loại.
+- Product: bỏ qua khuôn mặt, nhóm theo góc (cửa sổ 300 s), nét < 5.5 loại, kém tấm nét nhất cùng góc
+  ≥ 1.5 điểm → loại (rung nhẹ).
+Còn thiếu: điểm lấy nét đọc từ EXIF (maker note Canon/Sony/Nikon), CLIP để gom nhóm (đã có kế hoạch).
+`ort` + DirectML/CoreML: để sau, chỉ khi cần GPU (bản cài nặng thêm ~50 MB, dễ lỗi driver máy cũ).
+
+## Phase 3: Pro Studio & Smart Workflow
+
+Đặc tả: tethering theo thời gian thực; cảnh báo trước khi xuất khi một chuỗi ảnh liên tiếp bị loại hết;
+tinh chỉnh độ khắt khe theo lịch sử chọn/xoá.
+
+Hiện trạng: «Chế độ sự kiện trực tiếp» theo dõi thư mục (dùng được cho tethering); học gu (`learn.rs`,
+`selftune.rs`) đã có. Cảnh báo trước khi xuất: thêm 2026-12-12.
+
+## Phase 4: RAW Develop & AI Editing Engine
+
+Đặc tả: hai tầng (Culling dùng JPEG nhúng; Develop chỉ bật trên ảnh đã chọn). Giải mã RAW đầy đủ sang f32
+tuyến tính, pipeline `wgpu` + WGSL 60 FPS, `lcms2`, `lensfun`, mặt nạ AI (BiRefNet / MobileSAM), xoá vật thể
+(PatchMatch / LaMa). `EditRecipe` không phá huỷ, lưu JSON + `crs:` trong `.xmp`. Proxy 2K/4K khi xem vừa
+khung, độ phân giải gốc khi zoom 100% / xuất. Basic tone, WB, Presence, Tone Curve, HSL 8 dải, Color Grading
+3 bánh xe, LUT `.cube`, preset, crop/xoay/phối cảnh, mặt nạ cục bộ, đồng bộ hàng loạt, hàng đợi xuất.
+
+Thiết kế chi tiết: https://claude.ai/artifact/Q4wgds2tdZi3L33tKoSE5B
+
+Điều chỉnh so với đặc tả:
+- RAW: giữ `rawler` (Rust thuần, LGPL-2.1) thay vì `libraw-rs` (cần C++), chỉ đổi đầu ra sang f32 tuyến tính.
+- `lensfun` là LGPL-3, cần GLib, dữ liệu CC-BY-SA: chép mô hình méo ống kính sang Rust thay vì link thư viện.
+- `wgpu` cần DX12/Vulkan; máy nâng từ Win7 có thể không có, nên luôn giữ đường CPU dự phòng. Texture tối đa
+  8192 px nên ảnh 45 MP phải xử lý theo ô (tile).
+
+Hiện trạng: tab «Chỉnh ảnh» và «Màu kiểu Camera Raw» đã có trên CPU: giải mã RAW thật bằng `rawler`
+(`rawdev.rs`), chỉnh màu (`develop.rs`, `lut.rs`), crop ghi `crs:` vào `.xmp` (`crop.rs`), copy/dán thông số
+(Ctrl+C/V), bắt màu theo ảnh mẫu. Chưa có: `wgpu`, `lcms2`, `lensfun`, mặt nạ cục bộ.
+
+## Phase 5: AI Portrait & Commercial Retouch Engine
+
+Đặc tả: retouch kiểu Evoto/MagiMir, Crop-Delta-Blend (chỉ xử lý vùng cắt, cộng bản đồ chênh lệch về ảnh gốc),
+tách tần số giữ lỗ chân lông, nhóm nhân vật Female/Male/Child/Senior với thông số riêng và ghi đè theo
+khuôn mặt, nắn mặt/dáng có bảo vệ phông nền, khử lóa kính, tia máu mắt, trắng răng, tóc con, ủi nếp vải,
+trang điểm AI, đồng bộ hàng loạt theo nhóm.
+
+Thiết kế chi tiết: https://claude.ai/artifact/QfH7GLLi6bCB3tG8Fu3Pmj
+
+Điều chỉnh so với đặc tả:
+- Crop-Delta-Blend: delta từ model 512 px rồi phóng to chỉ hợp với sửa tần số thấp (màu da, quầng mắt).
+  Xoá mụn, tóc con phải làm ở 1:1 quanh từng vết, nếu không lỗ chân lông chỗ đó bị nhoè.
+- Nhóm Nữ/Nam/Trẻ em/Người lớn tuổi: gán theo danh tính (SFace; đánh dấu cô dâu một lần là áp cho cả album).
+  Đoán giới tính/tuổi chỉ để gợi ý, vì model thương mại hiếm và đoán sai rất khó chịu.
+
+Hiện trạng: `retouch.rs` đã có làm mịn da tách tần số, Dodge & Burn, xoá nốt ruồi (MI-GAN), nắn mặt/dáng
+tự động, ủi nếp quần áo (`fabric.rs`), mặt nạ người (selfie multiclass), lưới 478 điểm. Chạy CPU.
+Chưa có: phân nhóm giới tính/tuổi, khử lóa kính, tia máu mắt, trang điểm AI, `wgpu`.
