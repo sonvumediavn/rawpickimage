@@ -76,6 +76,11 @@ pub struct Analysis {
     /// Sơn's crop for export (set by the app from the session, never cached).
     #[serde(skip)]
     pub crop: Option<crate::crop::Rect>,
+    /// How the photo looks to CLIP ([`crate::clip`]): taste learning, LAION beauty, kind of
+    /// scene. Empty without the CLIP model (it is downloaded once) or for older analyses until
+    /// they are topped up from the thumbnail.
+    #[serde(default, with = "crate::visual::hex", skip_serializing_if = "Vec::is_empty")]
+    pub clip: Vec<i8>,
     /// What the image model sees: likeliest ImageNet classes as (class, percent).
     #[serde(default)]
     pub objects: Vec<(u16, u8)>,
@@ -100,10 +105,42 @@ pub struct Analyzer {
     pub beauty: Option<crate::aesthetic::AestheticModel>,
     #[cfg(feature = "faces")]
     pub mesh: Option<crate::mesh::MeshModel>,
+    #[cfg(feature = "faces")]
+    pub clip: Option<crate::clip::ClipModel>,
     pub thumbs_dir: Option<PathBuf>,
 }
 
 impl Analyzer {
+    /// Take the CLIP model (downloaded into the app's data folder) into use.
+    #[cfg(feature = "faces")]
+    pub fn load_clip(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.clip = Some(crate::clip::ClipModel::load(path)?);
+        Ok(())
+    }
+
+    /// CLIP is loaded.
+    pub fn has_clip(&self) -> bool {
+        #[cfg(feature = "faces")]
+        return self.clip.is_some();
+        #[cfg(not(feature = "faces"))]
+        false
+    }
+
+    /// An analysis from before CLIP (or before the model arrived): add the CLIP vector from its
+    /// thumbnail (480 px, plenty for CLIP's 224) instead of analysing the photo again.
+    pub fn top_up_clip(&self, a: &mut Analysis) -> bool {
+        #[cfg(feature = "faces")]
+        if let (Some(m), true) = (&self.clip, a.clip.is_empty()) {
+            let img = a.thumb.as_ref().and_then(|t| image::open(t).ok()).map(|i| i.to_rgb8());
+            if let Some(e) = img.and_then(|i| m.embed(&i).ok()) {
+                a.clip = e;
+                return true;
+            }
+        }
+        let _ = a;
+        false
+    }
+
     /// `face_model` is the YuNet file; the image model ([`crate::visual::MODEL`]) is looked
     /// for in the same folder.
     pub fn new(face_model: Option<&Path>, thumbs_dir: Option<PathBuf>) -> (Self, Option<String>) {
@@ -142,7 +179,7 @@ impl Analyzer {
                 .filter(|p| p.exists())
                 .and_then(|p| crate::aesthetic::AestheticModel::load(&p).ok());
             let mesh = face_model.and_then(|p| p.parent()).filter(|d| d.join(crate::mesh::MODEL).exists()).and_then(|d| crate::mesh::MeshModel::load(d).ok());
-            (Self { faces: det, visual, eyes, ids, pose, beauty, mesh, thumbs_dir }, warn)
+            (Self { faces: det, visual, eyes, ids, pose, beauty, mesh, clip: None, thumbs_dir }, warn)
         }
         #[cfg(not(feature = "faces"))]
         {
@@ -258,6 +295,10 @@ impl Analyzer {
         let aesthetic = self.beauty.as_ref().and_then(|m| m.mean(&a640)).map(|m| (crate::aesthetic::to_score(m) * 10.0).round() / 10.0);
         #[cfg(not(feature = "faces"))]
         let aesthetic = None;
+        #[cfg(feature = "faces")]
+        let clip = self.clip.as_ref().and_then(|m| m.embed(&a640).ok()).unwrap_or_default();
+        #[cfg(not(feature = "faces"))]
+        let clip: Vec<i8> = vec![];
         let thumb = self.thumbs_dir.as_ref().and_then(|d| {
             let t = metrics::resize_long(&hi, 480);
             // Named after the file, not its position, so cached thumbnails stay right
@@ -301,6 +342,7 @@ impl Analyzer {
             stars: 0,
             protected: false,
             aesthetic,
+            clip,
             crop: None,
             key_faces: vec![],
         })
