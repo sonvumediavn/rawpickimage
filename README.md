@@ -12,8 +12,14 @@ toàn bằng CPU, không cần card đồ hoạ, không gửi ảnh đi đâu.
    Có thẻ nhớ thì bấm **Chép từ thẻ nhớ…** để chép an toàn trước (kiểm tra checksum, có thể sao lưu thêm một ổ).
 2. Ứng dụng chấm điểm và chia ảnh thành **Đã chọn**, **Cần xem lại**, **Bị loại** kèm lý do.
 3. Bấm vào ảnh để xem điểm từng tiêu chí, khung khuôn mặt, mắt nhắm. Cuộn chuột hoặc chụm hai ngón để phóng
-   to, kéo để di chuyển, nhấp đúp (hoặc phím `1`) để xem 100% kiểm tra độ nét, phím `0` về vừa khung.
-   Phím `P` chọn, `X` loại, `U` trả về quyết định của AI, `←` `→` chuyển ảnh.
+   to, kéo để di chuyển, nhấp đúp (hoặc phím `Z`) để xem 100% kiểm tra độ nét, phím `F` về vừa khung.
+   Phím `P` chọn, `X` loại, `U` trả về quyết định của AI, `←` `→` chuyển ảnh; bật «Tự sang ảnh kế» thì
+   chấm xong tự mở ảnh tiếp theo (bàn tay trái làm hết). Phím `1`–`5` gắn sao, `0` bỏ sao, `6`–`9` nhãn màu
+   Đỏ / Vàng / Xanh lá / Xanh dương. Khung «Soi mặt 1:1» ở góc (phím `L`) hiện khuôn mặt chính, hoặc vùng nét
+   nhất khi không có người, ở đúng 100% điểm ảnh. Phím `G` so sánh với các tấm cùng loạt liên thanh; ở lưới
+   tích 2–4 ảnh rồi bấm `C` để so sánh cạnh nhau, phóng to và kéo cùng lúc.
+   Chọn **Thể loại chụp**: Cưới / Sự kiện, Studio chân dung (giữ nhiều dáng, nhắm mắt chỉ cảnh báo, khắt khe
+   nét ở mắt), Sản phẩm (bỏ qua mặt, gom theo góc, loại ảnh rung nhẹ).
    Chọn nhiều ảnh một lúc ngay ở lưới: bấm ô tròn ở góc ảnh (hoặc Ctrl+bấm), Shift+bấm để tích cả dải,
    **Ctrl+A** hoặc ô «Tích tất cả» để tích mọi ảnh đang hiện, rồi bấm Chọn / Xem lại / Loại / Theo AI
    (hoặc phím `P` `X` `U`) cho cả nhóm; `Esc` bỏ tích.

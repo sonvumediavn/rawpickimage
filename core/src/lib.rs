@@ -22,6 +22,7 @@ pub mod lesson;
 pub mod selftune;
 pub mod webref;
 pub mod xmp;
+pub mod loupe;
 pub mod convert;
 pub mod retouch;
 pub mod denoise;

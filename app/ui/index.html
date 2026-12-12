@@ -46,6 +46,16 @@
     </section>
 
     <section class="sec">
+      <h2>Thể loại chụp</h2>
+      <div class="seg modes" id="shootMode" role="radiogroup" aria-label="Thể loại chụp">
+        <button data-m="event" role="radio" title="Loại ảnh nhắm mắt, mỗi loạt liên thanh giữ tấm đẹp nhất, chia đoạn sự kiện theo giờ">Cưới / Sự kiện</button>
+        <button data-m="studio" role="radio" title="Giữ nhiều biến thể dáng và biểu cảm, nhắm mắt chỉ cảnh báo, khắt khe nét ở mắt, tóc, trang phục">Studio chân dung</button>
+        <button data-m="product" role="radio" title="Bỏ qua khuôn mặt, gom theo góc chụp, loại ngay ảnh rung nhẹ hoặc lệch nét">Sản phẩm</button>
+      </div>
+      <p class="note" id="shootModeNote"></p>
+    </section>
+
+    <section class="sec">
       <h2>Cách chấm điểm</h2>
       <div class="seg" id="presets">
         <button data-p="event">Sự kiện</button>
@@ -103,6 +113,8 @@
         <label class="field" id="expQualityRow">Chất lượng JPG: <b id="expQualityVal"></b>
           <input type="range" id="expQuality" min="60" max="100" step="1">
         </label>
+        <label class="chk" title="Lightroom, Capture One, Bridge đọc được khi nhập ảnh: sao, nhãn màu, từ khoá (Đã chọn, loại ảnh, điểm AI, đoạn sự kiện). Chỉ ghi cho ảnh RAW."><input type="checkbox" id="expXmp"> Ghi sao, nhãn màu, từ khoá vào file .xmp (Lightroom, Capture One)</label>
+        <button class="btn sm" id="btnWriteXmp" title="Ghi file .xmp ngay cạnh file RAW gốc cho mọi ảnh của phiên, để nhập cả thư mục gốc vào Lightroom / Capture One. File RAW không bị đụng tới.">Ghi XMP cạnh ảnh gốc</button>
         <label class="chk" title="Toan-canh, Phat-bieu, Nhan-vat, Tuong-tac, Tap-the, Hoat-dong, Chi-tiet, Khoanh-khac"><input type="checkbox" id="expByScene"> Chia ảnh chọn vào thư mục theo loại ảnh</label>
         <label class="field">Ảnh RAW đã crop
           <select id="expRawCrop">
@@ -198,6 +210,8 @@
         <button class="btn sm" data-bulk="rejected" title="Phím X">Loại <kbd>X</kbd></button>
         <button class="btn sm" data-bulk="ai" title="Trả về quyết định của AI (phím U)">Theo AI <kbd>U</kbd></button>
         <button class="btn sm" data-bulk="clear" title="Phím Esc">Bỏ tích</button>
+        <button class="btn sm" id="btnCompare" title="So sánh 2–4 ảnh đang tích cạnh nhau, phóng to cùng lúc (phím C)">So sánh <kbd>C</kbd></button>
+        <span class="note">Phím 1–5 gắn sao, 0 bỏ sao, 6–9 nhãn màu</span>
         <button class="btn sm" id="btnPasteRt" hidden title="Chỉnh các ảnh đang tích bằng cài đặt chỉnh ảnh đã sao chép rồi lưu (Ctrl+V)">Dán chỉnh ảnh <kbd>Ctrl+V</kbd></button>
         <span class="note">Ctrl+bấm để tích từng ảnh, Shift+bấm để tích cả dải. Ô tròn ở góc ảnh là chọn để xuất</span>
       </div>
@@ -240,6 +254,15 @@
   </form>
 </aside>
 
+<div class="compare" id="compare" hidden role="dialog" aria-modal="true" aria-label="So sánh ảnh">
+  <div class="cmphead">
+    <b id="cmpTitle">So sánh</b>
+    <span class="note">Cuộn để phóng to cùng lúc, kéo để di chuyển, nhấp đúp xem 100%. Bấm vào ảnh (hoặc ← →) rồi P chọn, X loại, 1–5 gắn sao.</span>
+    <button class="btn sm" id="cmpClose" aria-label="Đóng">✕</button>
+  </div>
+  <div class="cmpgrid" id="cmpGrid"></div>
+</div>
+
 <div class="detail" id="detail" hidden role="dialog" aria-modal="true">
   <div class="dview">
     <div class="dimg" id="dstage">
@@ -252,9 +275,10 @@
         <button class="btn sm" id="zOut" title="Thu nhỏ (phím −)">−</button>
         <span id="zPct">Vừa khung</span>
         <button class="btn sm" id="zIn" title="Phóng to (phím +)">+</button>
-        <button class="btn sm" id="zFit" title="Vừa khung (phím 0)">Vừa khung</button>
-        <button class="btn sm" id="z100" title="Xem 100% điểm ảnh để kiểm tra nét (phím 1 hoặc nhấp đúp)">100%</button>
+        <button class="btn sm" id="zFit" title="Vừa khung (phím F)">Vừa khung</button>
+        <button class="btn sm" id="z100" title="Xem 100% điểm ảnh để kiểm tra nét (phím Z hoặc nhấp đúp)">100%</button>
       </div>
+      <div class="loupe" id="loupe" hidden><img id="loupeImg" alt=""><span id="loupeTag"></span></div>
     </div>
     <div class="dside">
       <div class="dhead">
@@ -270,6 +294,15 @@
         <button class="btn" data-d="review">Xem lại</button>
         <button class="btn" data-d="rejected" title="Phím X">Loại <kbd>X</kbd></button>
         <button class="btn" data-d="ai" title="Phím U">Theo AI <kbd>U</kbd></button>
+      </div>
+      <div class="dmark" id="dmark">
+        <div class="stars" id="dstars" role="radiogroup" aria-label="Gắn sao (phím 1–5, 0 bỏ sao)"></div>
+        <div class="labels" id="dlabels" role="radiogroup" aria-label="Nhãn màu (phím 6–9)"></div>
+      </div>
+      <div class="row dopts">
+        <label class="chk" title="Sau khi bấm P, X, U hoặc gắn sao, tự mở ảnh kế tiếp"><input type="checkbox" id="optAdvance"> Tự sang ảnh kế</label>
+        <label class="chk" title="Khung nhỏ ở góc hiện khuôn mặt (hoặc vùng nét nhất) ở 100% điểm ảnh (phím L)"><input type="checkbox" id="optLoupe"> Soi mặt 1:1 <kbd>L</kbd></label>
+        <button class="btn sm" id="dCompare" title="So sánh với các tấm cùng loạt liên thanh (phím G)">So cùng loạt <kbd>G</kbd></button>
       </div>
       <button class="btn wide" id="dRetouch" title="Làm đẹp da, ngũ quan, thon mặt, màu, nền">✨ Chỉnh ảnh này</button>
       <div class="dcrop" id="dcrop">
