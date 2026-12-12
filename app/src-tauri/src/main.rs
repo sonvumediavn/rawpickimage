@@ -2699,7 +2699,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![call])
         .build(tauri::generate_context!())
-        .expect("không khởi động được SonVu Raw Pick")
+        .expect("không khởi động được Son Vu Media")
         .run(|handle, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(app) = handle.try_state::<Arc<App>>() {

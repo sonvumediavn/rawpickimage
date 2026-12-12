@@ -130,7 +130,7 @@ impl Lut {
 
     /// As a .cube file.
     pub fn to_cube(&self, title: &str) -> String {
-        let mut s = format!("TITLE \"{}\"\n# SonVu Raw Pick\nLUT_3D_SIZE {}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'"), self.n);
+        let mut s = format!("TITLE \"{}\"\n# Son Vu Media\nLUT_3D_SIZE {}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'"), self.n);
         for v in &self.d {
             s.push_str(&format!("{:.6} {:.6} {:.6}\n", v[0], v[1], v[2]));
         }

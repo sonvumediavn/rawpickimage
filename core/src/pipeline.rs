@@ -304,7 +304,7 @@ pub fn gather_selected(source: &Path, items: &[Item], verdicts: &[Verdict], sub:
     anyhow::ensure!(!sub.is_empty() && !sub.contains("..") && !sub.contains(['/', '\\', ':']), "Tên thư mục không hợp lệ");
     let dir = source.join(sub);
     std::fs::create_dir_all(&dir)?;
-    let _ = std::fs::write(dir.join(COPY_MARKER), "Thư mục ảnh chọn do SonVu Raw Pick chép ra, không phân tích lại.\n");
+    let _ = std::fs::write(dir.join(COPY_MARKER), "Thư mục ảnh chọn do Son Vu Media chép ra, không phân tích lại.\n");
     let mut rep = GatherReport { dir: dir.clone(), ..Default::default() };
     let chosen: Vec<&Item> = items.iter().zip(verdicts).filter(|(it, v)| v.decision == Decision::Selected && !it.path.starts_with(&dir)).map(|(it, _)| it).collect();
     let total = chosen.len();

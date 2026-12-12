@@ -127,7 +127,7 @@ pub fn crc_file(p: &Path) -> std::io::Result<(u32, u64)> {
 pub fn explain_io(e: &std::io::Error) -> String {
     match (e.kind(), e.raw_os_error()) {
         (_, Some(32)) | (_, Some(33)) => "file đang được chương trình khác mở (Lightroom, Photoshop, Photo Mechanic, trình xem ảnh…), đóng chương trình đó rồi thử lại".into(),
-        (std::io::ErrorKind::PermissionDenied, _) => "Windows không cho đổi chỗ file. Thường do file đang mở trong chương trình khác (Lightroom, Photoshop, trình xem ảnh), hoặc phần mềm diệt virus / «Controlled folder access» của Windows Security đang chặn SonVu Raw Pick".into(),
+        (std::io::ErrorKind::PermissionDenied, _) => "Windows không cho đổi chỗ file. Thường do file đang mở trong chương trình khác (Lightroom, Photoshop, trình xem ảnh), hoặc phần mềm diệt virus / «Controlled folder access» của Windows Security đang chặn Son Vu Media".into(),
         _ => e.to_string(),
     }
 }

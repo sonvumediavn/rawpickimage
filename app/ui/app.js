@@ -1,4 +1,4 @@
-// SonVu Raw Pick UI. Talks to the Rust side through Tauri commands; all heavy work happens there.
+// Son Vu Media UI. Talks to the Rust side through Tauri commands; all heavy work happens there.
 "use strict";
 
 const T = window.__TAURI__;
@@ -2547,7 +2547,7 @@ async function checkClaude(asked) {
 function renderWeb(w) {
   const box = $("webBox");
   if (window.RP_WEB) {
-    box.innerHTML = `<p class="note">Bạn đang dùng bản web. Thư mục, ảnh và AI đã học đều là của máy tính đang mở SonVu Raw Pick; chọn hay chuyển ảnh ở đây là làm trên máy đó.</p>
+    box.innerHTML = `<p class="note">Bạn đang dùng bản web. Thư mục, ảnh và AI đã học đều là của máy tính đang mở Son Vu Media; chọn hay chuyển ảnh ở đây là làm trên máy đó.</p>
       <button class="btn" id="webLogout">Đăng xuất</button>`;
     $("webLogout").onclick = async () => { await fetch("/api/logout", { method: "POST", headers: { "X-RP": "1" } }); location.reload(); };
     return;
