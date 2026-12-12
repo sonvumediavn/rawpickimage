@@ -29,6 +29,8 @@ const CORE_OPTS = [
   ["centre_facing", "Hàng người đứng chụp (nhóm lên sân khấu…): người đứng giữa quay mặt đi hoặc nhắm mắt thì đưa vào «Cần xem lại»"],
   ["story", "Đủ loại ảnh kể câu chuyện (toàn cảnh, phát biểu, chi tiết, tập thể…)"],
   ["for_post", "Chọn để đăng fanpage, website: mỗi cảnh 1 ảnh đẹp nhất, cả show tối đa 80 ảnh (một bài Facebook), hoặc theo «Giới hạn số ảnh chọn»"],
+  ["cover_everyone", "Mỗi người xuất hiện rõ từ 2 ảnh trở lên có ít nhất 1 ảnh được chọn (khách mời, đại biểu không bị sót)"],
+  ["show_relative", "Tính mờ, tối theo chính show đó: hội trường tối thì chỉ loại ảnh tệ hơn hẳn các ảnh khác"],
   ["per_subject", "Khi không chọn để đăng: người phát biểu 3–5 tấm, mỗi nhóm và mỗi nhân vật quan trọng khoảng 3 tấm đẹp nhất"],
   ["use_learned", "Dùng điều AI đã học từ lựa chọn của bạn"],
   ["self_tune", "AI tự kiểm tra trên các show bạn đã dạy và tự chỉnh cài đặt cho khớp bạn nhất"],
