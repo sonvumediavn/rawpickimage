@@ -212,8 +212,61 @@ fn r1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 
+/// Below these a photo counts as blurred or as too dark to save. Fixed by default; with
+/// [`crate::options::Options::show_relative`] a show where most frames measure soft or dark (a
+/// dark hall, a stage at night) lowers them, so only the frames clearly worse than the rest of
+/// that show go out (Pelli Instant judges against the shoot the same way).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShowNorm {
+    pub sharp: f32,
+    pub dark: f32,
+}
+
+impl Default for ShowNorm {
+    fn default() -> Self {
+        Self { sharp: BLUR_FLOOR, dark: DARK_FLOOR }
+    }
+}
+
+/// Fixed floors (0–10 scores) for blur and for under-exposure.
+pub const BLUR_FLOOR: f32 = 2.5;
+pub const DARK_FLOOR: f32 = 2.5;
+/// Lowest the show can bring them.
+const SHOW_FLOOR_MIN: f32 = 1.2;
+/// A frame this far under the show's median is clearly worse than the rest.
+const SHOW_GAP: f32 = 3.0;
+/// Shows smaller than this keep the fixed floors (too few frames to know what is normal).
+const SHOW_MIN_FRAMES: usize = 20;
+
+impl ShowNorm {
+    pub fn of(items: &[Option<&Analysis>]) -> Self {
+        let med = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let ok: Vec<&Analysis> = items.iter().flatten().copied().collect();
+        if ok.len() < SHOW_MIN_FRAMES {
+            return Self::default();
+        }
+        let floor = |m: f32, fixed: f32| (m - SHOW_GAP).clamp(SHOW_FLOOR_MIN, fixed);
+        let sharp = med(&mut ok.iter().map(|a| a.scores.sharp).collect());
+        // Only frames that are dark (not blown) say how dark the room is.
+        let dark = med(&mut ok.iter().map(|a| if a.exposure.mean > 118.0 { 10.0 } else { a.scores.exposure }).collect());
+        Self { sharp: floor(sharp, BLUR_FLOOR), dark: floor(dark, DARK_FLOOR) }
+    }
+
+    fn relaxed(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
 /// Weighted average of the available criteria plus caps for faults no average should hide.
 pub fn rule_score(a: &Analysis, w: &[f32; 6], fix_tilt: bool) -> (f32, Vec<String>) {
+    rule_score_in(a, w, fix_tilt, &ShowNorm::default())
+}
+
+/// [`rule_score`] with the show's own floors for blur and darkness.
+pub fn rule_score_in(a: &Analysis, w: &[f32; 6], fix_tilt: bool, norm: &ShowNorm) -> (f32, Vec<String>) {
     let mut scores = a.scores;
     if fix_tilt && a.comp.horizon_found {
         // Straightening is a one-click fix, so judge the frame as if it were level.
@@ -231,7 +284,12 @@ pub fn rule_score(a: &Analysis, w: &[f32; 6], fix_tilt: bool) -> (f32, Vec<Strin
     let mut s = if wsum > 0.0 { sum / wsum } else { 0.0 };
     // The picture as a whole (light, balance, the subject standing out), as people in general
     // see it: a light touch, Sơn's own taste weighs it properly once learned.
-    if let Some(b) = a.aesthetic {
+    // NIMA and, with CLIP, LAION's rating: two opinions averaged.
+    let beauty = match (a.aesthetic, crate::clip::aesthetic(&a.clip)) {
+        (Some(x), Some(y)) => Some((x + y) / 2.0),
+        (x, y) => x.or(y),
+    };
+    if let Some(b) = beauty {
         // Centred on an ordinary photo (5), so the threshold keeps its meaning.
         s = (s + (0.12 * (b - 5.0)).clamp(-0.3, 0.4)).clamp(0.0, 10.0);
     }
@@ -242,10 +300,11 @@ pub fn rule_score(a: &Analysis, w: &[f32; 6], fix_tilt: bool) -> (f32, Vec<Strin
             notes.push(format!("Điểm bị giới hạn {limit}: {why}"));
         }
     };
-    if a.scores.sharp < 3.0 {
+    if a.scores.sharp < norm.sharp + 0.5 {
         cap(4.5, "ảnh mờ", &mut s);
     }
-    if a.scores.exposure < 2.5 {
+    let bright = a.exposure.mean > 118.0 || a.exposure.clip_hi > 0.08;
+    if a.scores.exposure < if bright { DARK_FLOOR } else { norm.dark } {
         cap(5.0, "phơi sáng hỏng", &mut s);
     }
     if a.scores.noise < 2.5 {
@@ -277,7 +336,7 @@ impl Learned {
             .map(|a| match (a, profile) {
                 (Some(a), Some(p)) => {
                     let f = learn::features(a);
-                    (p.predict(&f, &a.embed), p.rank(&f))
+                    (p.predict_with(&f, &a.embed, &a.clip), p.rank(&f))
                 }
                 _ => (None, None),
             })
@@ -308,6 +367,7 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
     let starred = |a: &Analysis| a.stars >= min_stars || (a.protected && !all_locked);
     let stars_on = o.stars != StarMode::Off;
     let learned_all: Vec<Option<f32>> = learned.keep.iter().map(|&p| p.filter(|_| profile.is_some())).collect();
+    let norm = if o.show_relative { ShowNorm::of(items) } else { ShowNorm::default() };
     let mut out: Vec<Verdict> = items
         .iter()
         .enumerate()
@@ -331,7 +391,7 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
                     key_people: vec![],
                 };
             };
-            let (rule, mut notes) = rule_score(a, &s.weights, fix);
+            let (rule, mut notes) = rule_score_in(a, &s.weights, fix, &norm);
             let learned = learned_all[idx];
             // The more Sơn has taught (and the better the model fits him), the more his taste counts.
             let trust = profile.map(|p| p.trust(s.learned_weight)).unwrap_or(0.0);
@@ -340,7 +400,7 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
                 None => rule,
             };
             let mut fixes = vec![];
-            let mut decision = first_decision(a, score, s, &mut notes, &mut fixes);
+            let mut decision = first_decision(a, score, s, &norm, &mut notes, &mut fixes);
             if let Some(p) = learned {
                 decision = learned_override(decision, p, trust, score, s, &mut notes);
             }
@@ -397,11 +457,16 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
     if o.story {
         cover_story(items, &mut out, s);
     }
-    if o.per_subject {
+    if o.for_post {
+        post_plan(items, &mut out, &order, s, &rank, gain);
+    } else if o.per_subject {
         subject_quotas(items, &mut out, &order, s, &rank, gain);
     }
-    if let Some(n) = s.max_selected {
-        limit(&mut out, n);
+    if let Some(n) = s.max_selected.or(o.for_post.then_some(crate::options::POST_MAX)) {
+        limit(&mut out, n, o.for_post);
+    }
+    if o.cover_everyone {
+        cover_everyone(items, &mut out, s);
     }
     for v in &mut out {
         // Sơn's stars are his own choice: they win over anything the AI did afterwards.
@@ -454,27 +519,37 @@ fn learned_override(d: Decision, p: f32, trust: f32, score: f32, s: &Settings, n
     }
 }
 
-fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String>, fixes: &mut Vec<String>) -> Decision {
+fn first_decision(a: &Analysis, score: f32, s: &Settings, norm: &ShowNorm, notes: &mut Vec<String>, fixes: &mut Vec<String>) -> Decision {
     let fix = s.options.fix_instead_of_reject;
     let review_floor = s.threshold - s.review_margin;
+    // A photo with a fault the export can mend. Below the pick score it waits in review with the
+    // fix; at the pick score it is chosen, the fix noted (Sơn: if the AI likes it, it is ticked).
     let rescue = |fixes: &mut Vec<String>, what: String| {
         fixes.push(what);
-        Decision::Review
+        (score < s.threshold).then_some(Decision::Review)
     };
     if a.people.closed_eyes && s.options.reject_closed_eyes {
         return Decision::Rejected(Reason::ClosedEyes);
     }
-    if a.scores.exposure < 2.5 {
-        let bright = a.exposure.mean > 118.0 || a.exposure.clip_hi > 0.08;
+    let bright = a.exposure.mean > 118.0 || a.exposure.clip_hi > 0.08;
+    if !bright && norm.relaxed() && (norm.dark..DARK_FLOOR).contains(&a.scores.exposure) {
+        notes.push("Cả show tối nên ảnh này không bị loại vì thiếu sáng: kéo sáng từ file RAW".into());
+    }
+    if a.scores.exposure < if bright { DARK_FLOOR } else { norm.dark } {
         let salvageable = a.scores.exposure >= 1.2 && a.exposure.clip_hi < 0.12 && a.exposure.clip_lo < 0.25;
-        if fix && salvageable && score >= review_floor - 2.0 {
-            return rescue(fixes, if bright { "Giảm phơi sáng khoảng 1 stop từ file RAW".into() } else { "Tăng phơi sáng, kéo vùng tối từ file RAW".into() });
+        if !(fix && salvageable && score >= review_floor - 2.0) {
+            return Decision::Rejected(if bright { Reason::Overexposed } else { Reason::Underexposed });
         }
-        return Decision::Rejected(if bright { Reason::Overexposed } else { Reason::Underexposed });
+        if let Some(d) = rescue(fixes, if bright { "Giảm phơi sáng khoảng 1 stop từ file RAW".into() } else { "Tăng phơi sáng, kéo vùng tối từ file RAW".into() }) {
+            return d;
+        }
     }
     // After exposure: a very dark or blown frame also measures as soft.
-    if a.scores.sharp < 2.5 {
+    if a.scores.sharp < norm.sharp {
         return Decision::Rejected(Reason::Blurry);
+    }
+    if norm.relaxed() && a.scores.sharp < BLUR_FLOOR {
+        notes.push("Cả show chụp trong điều kiện khó nên ảnh hơi mềm này không bị loại: chỉ loại ảnh mờ hơn hẳn các ảnh khác".into());
     }
     let tilt = if a.comp.horizon_found { a.comp.tilt_deg.abs() } else { 0.0 };
     if tilt >= 2.0 {
@@ -485,29 +560,42 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
         }
     }
     if a.scores.comp < 3.0 {
-        if fix && a.comp.border_pen > 1.0 && score >= review_floor - 1.0 {
-            return rescue(fixes, "Chủ thể sát mép: thử crop lại cho thoáng".into());
+        if !(fix && a.comp.border_pen > 1.0 && score >= review_floor - 1.0) {
+            return Decision::Rejected(Reason::Composition);
         }
-        return Decision::Rejected(Reason::Composition);
+        if let Some(d) = rescue(fixes, "Chủ thể sát mép: thử crop lại cho thoáng".into()) {
+            return d;
+        }
     }
     if a.scores.noise < 2.0 {
-        if fix && score >= review_floor - 1.0 {
-            return rescue(fixes, "Khử nhiễu khi xuất ảnh".into());
+        if !(fix && score >= review_floor - 1.0) {
+            return Decision::Rejected(Reason::Noise);
         }
-        return Decision::Rejected(Reason::Noise);
+        if let Some(d) = rescue(fixes, "Khử nhiễu khi xuất ảnh".into()) {
+            return d;
+        }
     }
     if score >= s.threshold && s.options.review_open_mouth && lead_mouth_open(a) {
         notes.push("Nhân vật chính đang há miệng, khẩu hình chưa đẹp: để bạn xem lại".into());
         return Decision::Review;
     }
     if score >= s.threshold && s.options.speaker_head_up && speaker_head_down(a) {
-        notes.push("Người phát biểu đang cúi đầu: để bạn xem lại (ảnh có người khác cùng khung thì cúi đầu vẫn giữ)".into());
+        notes.push("Nhân vật chính đang cúi đầu hoặc nhìn xuống: để bạn xem lại (ảnh đông người thì cúi đầu vẫn giữ)".into());
         return Decision::Review;
+    }
+    if score >= s.threshold && s.options.mouth_mid_word && lead_mid_word(a) {
+        notes.push("Nhân vật chính đang nói dở hoặc miệng méo: để bạn xem lại".into());
+        return Decision::Review;
+    }
+    if score >= s.threshold && s.options.centre_facing {
+        if let Some(why) = centre_fault(a) {
+            notes.push(format!("Ảnh hàng người đứng: {why}, để bạn xem lại"));
+            return Decision::Review;
+        }
     }
     if score >= s.threshold {
         if !fixes.is_empty() {
-            notes.push("Đạt điểm chọn nhưng cần sửa nhẹ trước khi giao".into());
-            return Decision::Review;
+            notes.push("Đạt điểm chọn: đã chọn, nhớ sửa nhẹ trước khi giao".into());
         }
         Decision::Selected
     } else if score >= review_floor {
@@ -521,7 +609,19 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
 fn lead_mouth_open(a: &Analysis) -> bool {
     let mut main: Vec<_> = a.people.faces.iter().filter(|f| f.main && !f.small).collect();
     main.sort_by(|x, y| (y.bbox[2] * y.bbox[3]).total_cmp(&(x.bbox[2] * x.bbox[3])));
-    main.iter().take(2).any(|f| f.mouth_bad)
+    main.iter().take(2).any(|f| f.mouth_bad && !holds_mic(a, f))
+}
+
+/// Holding a microphone up to the mouth: a singer, an MC. Singing and talking is what the photo
+/// is about, so an open mouth is the moment, not a fault. Read from the wrists (body pose): a
+/// hand just under the chin, in line with the face. A speaker at a lectern has the microphone on
+/// a stand and the hands on the desk, far lower.
+fn holds_mic(a: &Analysis, f: &crate::faces::FaceInfo) -> bool {
+    let Some(b) = &f.body else { return false };
+    // Wrists are in fractions of the photo's width; the face box's y and h in fractions of its height.
+    let k = 1.0 / a.signature.aspect.max(0.1);
+    let (x, y, w, h) = (f.bbox[0], f.bbox[1] * k, f.bbox[2], f.bbox[3] * k);
+    b.hands.iter().any(|&(hx, hy)| hx > x - w * 0.5 && hx < x + w * 1.5 && hy > y + h * 0.7 && hy < y + h * 2.0)
 }
 
 /// Group consecutive near-identical photos; keep the best `keep_per_series`.
@@ -529,6 +629,12 @@ fn lead_mouth_open(a: &Analysis) -> bool {
 /// same picture (it is not fooled by a turned head, a small pan or zoom, or a flash that did not
 /// fire) with the same people in the same places. `gap` = seconds between them, when known.
 fn same_shot(a: &Analysis, b: &Analysis, gap: Option<f64>) -> bool {
+    // Under a second apart: the camera firing on continuous drive. Nobody is replaced in that
+    // time; faces found or fingerprinted differently (a hall of small faces, dancers turning)
+    // are the detector, not other people (HANU9627/9629 0.9 s, 9809/9810 0.7 s).
+    if gap.is_some_and(|g| g <= ONE_PRESS) && (crate::visual::similarity_content(&a.embed, &b.embed) >= SAME_SHOT_BURST || metrics::similar(&a.signature, &b.signature)) {
+        return true;
+    }
     // Someone at the same spot is another person (the next student shaking the same leader's
     // hand, the next group): never one shot, however alike the pictures are.
     if other_people(a, b) {
@@ -570,7 +676,8 @@ fn same_people_layout(a: &Analysis, b: &Analysis) -> bool {
     if hi <= 1 {
         return true;
     }
-    if lo == 0 || hi - lo >= 2 {
+    // A big group: the detector finds a few faces more or less from frame to frame.
+    if lo == 0 || hi - lo > (hi / 5).max(1) {
         return false;
     }
     let (small, big) = if ca.len() <= cb.len() { (&ca, &cb) } else { (&cb, &ca) };
@@ -613,6 +720,14 @@ fn same_group(a: &Analysis, b: &Analysis) -> bool {
     found as f32 >= 0.75 * lo as f32
 }
 
+/// The same people in the same places, the picture all but unchanged.
+fn same_still(a: &Analysis, b: &Analysis) -> bool {
+    (a.signature.aspect - b.signature.aspect).abs() <= 0.05
+        && same_people_layout(a, b)
+        && same_group(a, b)
+        && crate::visual::similarity_content(&a.embed, &b.embed) >= SAME_SHOT
+}
+
 fn known_faces(x: &Analysis) -> Vec<&crate::faces::FaceInfo> {
     x.people.faces.iter().filter(|f| f.main && !f.small && !f.id.is_empty()).collect()
 }
@@ -623,10 +738,15 @@ const SAME_SHOT: f32 = 0.86;
 const SAME_SHOT_UNTIMED: f32 = 0.94;
 /// Frames this close (seconds) are one press of the shutter, people moving or not.
 const BURST_GAP: f64 = 2.0;
+/// Frames this close (seconds) come from one press of the shutter.
+const ONE_PRESS: f64 = 1.0;
 const SAME_SHOT_BURST: f32 = 0.78;
 /// Within one press of the shutter, a frame where the detector found other faces still counts
 /// when the picture is practically the same.
 const SAME_PICTURE: f32 = 0.9;
+/// Frames of the same people sitting or standing still this far apart (seconds) are still one
+/// shot when the picture has not changed.
+const STILL_GAP: f64 = 30.0;
 /// A series longer than this (seconds) is a long speech or performance, not one shot: it starts
 /// a new series so it keeps a few photos.
 const SERIES_SPAN: f64 = 45.0;
@@ -638,11 +758,94 @@ const MEANT_GROUP: usize = 2;
 /// The rules want this photo looked at by Sơn rather than picked (mouth wide open, a speaker
 /// looking down).
 fn flagged(a: &Analysis, s: &Settings) -> bool {
-    (s.options.review_open_mouth && lead_mouth_open(a)) || (s.options.speaker_head_up && speaker_head_down(a))
+    (s.options.review_open_mouth && lead_mouth_open(a)) || (s.options.speaker_head_up && speaker_head_down(a)) || (s.options.centre_facing && centre_fault(a).is_some()) || (s.options.mouth_mid_word && lead_mid_word(a))
 }
 
+/// One of the two largest main faces caught mid-word or with a twisted mouth (face mesh), and
+/// Sơn did not say the mouth is fine.
+fn lead_mid_word(a: &Analysis) -> bool {
+    // One or two people: in a meeting or a crowd, someone talking is the moment itself.
+    if a.people.faces.iter().filter(|f| f.main && !f.small).count() > 2 {
+        return false;
+    }
+    a.people.faces.iter().filter(|f| f.main && !f.small && !f.hand_marks.contains(&crate::eyes::Mark::Mouth) && !holds_mic(a, f)).any(|f| f.talking() || f.lopsided())
+}
+
+/// The person the photo is about (alone, or one of two) bows the head or looks down: reading
+/// notes, a guest looking at the table. With three people or more it is a moment, and fine.
 fn speaker_head_down(a: &Analysis) -> bool {
-    a.people.solo().is_some_and(|f| f.down)
+    let main: Vec<_> = a.people.faces.iter().filter(|f| f.main && !f.small).collect();
+    (1..=2).contains(&main.len()) && main.iter().any(|f| f.down || f.eyes_down())
+}
+
+fn centre_of(f: &crate::faces::FaceInfo) -> (f32, f32) {
+    (f.bbox[0] + f.bbox[2] / 2.0, f.bbox[1] + f.bbox[3] / 2.0)
+}
+
+/// People standing side by side for the camera (a group called up on stage, a delegation, a
+/// family): three faces or more of about one size, level, close together, someone in it looking
+/// at the camera. It is what the photo is of when its faces are the main ones, or when it stands
+/// in the middle of the picture and the larger faces are the audience in front (lower down or at
+/// the sides).
+pub fn posed_row(a: &Analysis) -> Option<Vec<&crate::faces::FaceInfo>> {
+    let faces: Vec<&crate::faces::FaceInfo> = a.people.faces.iter().filter(|f| !f.small).collect();
+    if faces.len() < 3 {
+        return None;
+    }
+    let mut best: Vec<&crate::faces::FaceInfo> = vec![];
+    for seed in &faces {
+        let (sy, h) = (centre_of(seed).1, seed.bbox[3].max(1e-4));
+        let mut level: Vec<&crate::faces::FaceInfo> = faces.iter().copied().filter(|f| (0.67..=1.5).contains(&(f.bbox[3] / h)) && (centre_of(f).1 - sy).abs() < 0.7 * h).collect();
+        level.sort_by(|x, y| centre_of(x).0.total_cmp(&centre_of(y).0));
+        let w = level.iter().map(|f| f.bbox[2]).sum::<f32>() / level.len() as f32;
+        // Side by side: the run of neighbours, each within a few face widths, holding the seed.
+        let mut run: Vec<&crate::faces::FaceInfo> = vec![];
+        for f in level {
+            if run.last().is_some_and(|l| centre_of(f).0 - centre_of(l).0 > 4.0 * w) {
+                if run.iter().any(|g| std::ptr::eq(*g, *seed)) {
+                    break;
+                }
+                run.clear();
+            }
+            run.push(f);
+        }
+        if run.len() > best.len() && run.iter().any(|g| std::ptr::eq(*g, *seed)) {
+            best = run;
+        }
+    }
+    if best.len() < 3 || best.iter().all(|f| f.turned) {
+        return None;
+    }
+    if best.iter().filter(|f| f.main).count() * 2 >= best.len() {
+        return Some(best);
+    }
+    let n = best.len() as f32;
+    let rx = best.iter().map(|f| centre_of(f).0).sum::<f32>() / n;
+    let ry = best.iter().map(|f| centre_of(f).1).sum::<f32>() / n;
+    let rh = best.iter().map(|f| f.bbox[3]).sum::<f32>() / n;
+    let front = a.people.faces.iter().filter(|f| f.main && !best.iter().any(|g| std::ptr::eq(*g, *f))).all(|f| {
+        let (x, y) = centre_of(f);
+        y > ry + rh || (x - 0.5).abs() > 0.25
+    });
+    ((rx - 0.5).abs() < 0.2 && front).then_some(best)
+}
+
+/// What is wrong with a posed row: the person in the middle (the one the photo is about) has
+/// the face turned away or the eyes closed, or many in the row are not looking at the camera.
+fn centre_fault(a: &Analysis) -> Option<&'static str> {
+    let row = posed_row(a)?;
+    let rx = row.iter().map(|f| centre_of(f).0).sum::<f32>() / row.len() as f32;
+    let mid = row.iter().min_by(|x, y| (centre_of(x).0 - rx).abs().total_cmp(&(centre_of(y).0 - rx).abs()))?;
+    let away = row.iter().filter(|f| f.turned).count();
+    if mid.closed {
+        Some("người đứng giữa đang nhắm mắt")
+    } else if mid.turned {
+        Some("người đứng giữa đang quay mặt đi")
+    } else if away * 5 >= row.len() * 2 {
+        Some("nhiều người trong hàng không nhìn máy")
+    } else {
+        None
+    }
 }
 
 /// Best frame first: a frame the rules would pick, then the score, then (with several people)
@@ -654,7 +857,7 @@ fn frame_rank(a: Option<&Analysis>, v: &Verdict, s: &Settings, learned: Option<f
     }
     if let Some(a) = a {
         if a.people.faces.iter().filter(|f| f.main).count() >= 2 {
-            k += 2.0 * (a.people.open_share() - 1.0) + 0.6 * (a.people.up_share() - 1.0);
+            k += 2.0 * (a.people.open_share() - 1.0) + 0.6 * (a.people.up_share() - 1.0) + 3.0 * (a.people.facing_share() - 1.0);
         }
         if flagged(a, s) {
             k -= 1.5;
@@ -679,7 +882,7 @@ pub fn series(items: &[Option<&Analysis>], times: &[Option<f64>], order: &[usize
         let joined = series.last_mut().filter(|g| {
             let (&first, &last) = (g.first().unwrap(), g.last().unwrap());
             if let (Some(t), Some(l)) = (ti, times[last]) {
-                if (t - l).abs() > dedupe_seconds {
+                if (t - l).abs() > dedupe_seconds.max(STILL_GAP) {
                     return false;
                 }
             }
@@ -696,7 +899,12 @@ pub fn series(items: &[Option<&Analysis>], times: &[Option<f64>], order: &[usize
                     (Some(t), Some(u)) => Some((t - u).abs()),
                     _ => None,
                 };
-                gap.is_none_or(|g| g <= dedupe_seconds) && items[k].is_some_and(|b| same_shot(a, b, gap))
+                items[k].is_some_and(|b| match gap {
+                    // Longer apart: only the same people sitting or standing still, same picture
+                    // (a couple on a sofa shot every few seconds through an interview).
+                    Some(d) if d > dedupe_seconds => d <= STILL_GAP && same_still(a, b),
+                    _ => same_shot(a, b, gap),
+                })
             })
         });
         match joined {
@@ -716,7 +924,7 @@ fn dedupe(items: &[Option<&Analysis>], out: &mut [Verdict], order: &[usize], s: 
         ranked.sort_by(|&x, &y| key[&y].total_cmp(&key[&x]).then(x.cmp(&y)));
         let best = ranked[0];
         // The rules picked another frame of this shot, but Sơn's way of choosing prefers this one.
-        if rank[best].is_some() && out[best].decision == Decision::Review && g.iter().any(|&i| out[i].decision == Decision::Selected) {
+        if rank[best].is_some() && out[best].decision == Decision::Review && !items[best].is_some_and(|a| flagged(a, s)) && g.iter().any(|&i| out[i].decision == Decision::Selected) {
             out[best].decision = Decision::Selected;
             out[best].notes.push("AI đã học: trong một loạt ảnh, bạn hay chọn tấm như tấm này".into());
         }
@@ -772,7 +980,7 @@ fn cover_moments(items: &[Option<&Analysis>], out: &mut [Verdict], s: &Settings)
             .iter()
             .filter(|v| v.moment == m && v.score >= floor)
             .filter(|v| matches!(v.decision, Decision::Review | Decision::Rejected(Reason::LowScore) | Decision::Rejected(Reason::Composition)))
-            .filter(|v| items[v.idx].is_some_and(|a| !a.people.closed_eyes))
+            .filter(|v| items[v.idx].is_some_and(|a| !a.people.closed_eyes && !flagged(a, s)))
             .max_by(|a, b| a.score.total_cmp(&b.score))
             .map(|v| v.idx);
         if let Some(i) = best {
@@ -812,6 +1020,69 @@ fn cover_key_people(items: &[Option<&Analysis>], out: &mut [Verdict], s: &Settin
     }
 }
 
+/// A face big and clear enough to count someone as "in" a photo (about 9 % of the frame wide in a
+/// 3:2 landscape): a guest at a table, a delegate on stage, not a head in the crowd.
+const EVERYONE_MIN_AREA: f32 = 0.008;
+/// Appearances that make someone part of the event rather than a passer-by.
+const EVERYONE_MIN_PHOTOS: usize = 2;
+/// Fingerprints kept per person while grouping faces.
+const EVERYONE_REPS: usize = 6;
+
+/// Everyone who appears clearly in two photos or more keeps one photo: if none of theirs is
+/// picked, the best usable one is added (Cullr's "keeper of everyone"). People seen most often
+/// come first, and at most a tenth more photos (at least 3) are added, so a post stays a post.
+fn cover_everyone(items: &[Option<&Analysis>], out: &mut [Verdict], s: &Settings) {
+    use crate::faceid::{similarity, SAME_PERSON};
+    // Group the clear faces of the show into people by fingerprint.
+    let mut people: Vec<(Vec<&[i8]>, Vec<usize>)> = vec![];
+    for (i, a) in items.iter().enumerate() {
+        let Some(a) = a else { continue };
+        for f in a.people.faces.iter().filter(|f| f.main && !f.small && !f.id.is_empty() && f.bbox[2] * f.bbox[3] >= EVERYONE_MIN_AREA) {
+            let best = people
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.1.last() != Some(&i))
+                .filter_map(|(k, p)| p.0.iter().filter_map(|r| similarity(r, &f.id)).max_by(f32::total_cmp).map(|v| (k, v)))
+                .filter(|&(_, v)| v >= SAME_PERSON)
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            match best {
+                Some((k, _)) => {
+                    if people[k].0.len() < EVERYONE_REPS {
+                        people[k].0.push(&f.id);
+                    }
+                    people[k].1.push(i);
+                }
+                None => people.push((vec![&f.id], vec![i])),
+            }
+        }
+    }
+    people.retain(|p| p.1.len() >= EVERYONE_MIN_PHOTOS);
+    people.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    let picked = out.iter().filter(|v| v.decision == Decision::Selected).count();
+    let mut budget = (picked / 10).max(3);
+    let floor = s.threshold - 2.0 * s.review_margin.max(0.5);
+    for (_, photos) in people {
+        if budget == 0 {
+            break;
+        }
+        if photos.iter().any(|&i| out[i].decision == Decision::Selected) {
+            continue;
+        }
+        let usable = |v: &Verdict| {
+            v.score >= floor
+                && v.fixes.is_empty()
+                && matches!(v.decision, Decision::Review | Decision::Rejected(Reason::LowScore | Reason::Composition | Reason::Enough))
+                && items[v.idx].is_some_and(|a| !a.people.closed_eyes && !a.people.blurred_face && !flagged(a, s))
+        };
+        let best = photos.iter().map(|&i| &out[i]).filter(|v| usable(v)).max_by(|a, b| a.score.total_cmp(&b.score)).map(|v| v.idx);
+        if let Some(i) = best {
+            out[i].decision = Decision::Selected;
+            out[i].notes.push(format!("Người này có mặt trong {} ảnh mà chưa có ảnh nào được chọn: giữ tấm đẹp nhất", photos.len()));
+            budget -= 1;
+        }
+    }
+}
+
 /// The event told whole: each kind of photo it has keeps its best usable one.
 fn cover_story(items: &[Option<&Analysis>], out: &mut [Verdict], s: &Settings) {
     let floor = s.threshold - s.review_margin.max(0.5);
@@ -833,6 +1104,14 @@ const SUBJECT_GAP: f64 = 600.0;
 /// Frames of a speaker just before or after, too turned to be matched by face: same subject when
 /// this close (seconds) and the picture alike.
 const SUBJECT_NEXT: f64 = 30.0;
+/// The same people caught unposed (a couple talking in their seats, guests at a table): frames
+/// this close (seconds) to the last one are the same scene.
+const CANDID_GAP: f64 = 180.0;
+/// Photos kept of one such scene (someone speaking from the floor, a couple talking): Sơn keeps
+/// the best one.
+const CANDID_MAX: usize = 1;
+/// A scene of the same people this long (seconds) counts again: they are doing something else.
+const CANDID_SPAN: f64 = 120.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -841,11 +1120,17 @@ pub enum SubjectKind {
     Group,
     /// A person alone in the frame: a key person, or a portrait.
     Person,
+    /// The same two people or more, unposed (talking, listening, at a table).
+    Candid,
 }
 
 impl SubjectKind {
     fn max(self, s: &Settings) -> usize {
-        if self == SubjectKind::Speaker { s.speaker_max } else { s.subject_max }
+        match self {
+            SubjectKind::Speaker => s.speaker_max,
+            SubjectKind::Candid => s.subject_max.min(CANDID_MAX),
+            _ => s.subject_max,
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -853,6 +1138,7 @@ impl SubjectKind {
             SubjectKind::Speaker => "người phát biểu",
             SubjectKind::Group => "nhóm",
             SubjectKind::Person => "nhân vật",
+            SubjectKind::Candid => "cảnh",
         }
     }
 }
@@ -867,6 +1153,7 @@ fn subject_kind(a: &Analysis, v: &Verdict) -> Option<SubjectKind> {
         Scene::Speaker if solo.is_some() => Some(SubjectKind::Speaker),
         Scene::Group if known_faces(a).len() >= 2 => Some(SubjectKind::Group),
         Scene::Portrait | Scene::Moment | Scene::Activity if solo.is_some() && (v.scene == Scene::Portrait || !v.key_people.is_empty()) => Some(SubjectKind::Person),
+        Scene::Interaction | Scene::Moment | Scene::Activity | Scene::Portrait | Scene::Other if known_faces(a).len() >= 2 => Some(SubjectKind::Candid),
         _ => None,
     }
 }
@@ -874,7 +1161,7 @@ fn subject_kind(a: &Analysis, v: &Verdict) -> Option<SubjectKind> {
 /// Whether two photos of one kind show the same subject.
 fn same_subject(kind: SubjectKind, a: &Analysis, va: &Verdict, b: &Analysis, vb: &Verdict) -> bool {
     match kind {
-        SubjectKind::Group => same_group(a, b),
+        SubjectKind::Group | SubjectKind::Candid => same_group(a, b),
         _ => {
             if va.key_people.iter().any(|p| vb.key_people.contains(p)) {
                 return true;
@@ -902,19 +1189,23 @@ pub fn subjects(items: &[Option<&Analysis>], out: &[Verdict], order: &[usize]) -
             (Some(x), Some(y)) => (x - y).abs() <= gap,
             _ => true,
         };
+        let gap = if kind == SubjectKind::Candid { CANDID_GAP } else { SUBJECT_GAP };
+        let together = |k: SubjectKind| matches!(k, SubjectKind::Group | SubjectKind::Candid);
         let found = subjects.iter_mut().rev().find(|g| {
-            g.kind == kind
-                && g.members.last().is_some_and(|&l| near(l, SUBJECT_GAP))
+            (g.kind == kind || (together(g.kind) && together(kind)))
+                && g.members.last().is_some_and(|&l| near(l, gap))
+                && (kind != SubjectKind::Candid || g.members.first().is_some_and(|&f| near(f, CANDID_SPAN)))
                 && g.members.iter().rev().take(12).any(|&k| {
                     let Some(b) = items[k] else { return false };
                     if same_subject(kind, a, &out[i], b, &out[k]) {
                         return true;
                     }
-                    // The speaker turned away from the camera a moment: same lectern, same picture.
-                    kind == SubjectKind::Speaker
-                        && near(k, SUBJECT_NEXT)
+                    // The speaker turned away from the camera a moment, someone of the couple
+                    // turned to the other: same place, same picture.
+                    matches!(kind, SubjectKind::Speaker | SubjectKind::Candid)
+                        && near(k, if kind == SubjectKind::Candid { CANDID_GAP } else { SUBJECT_NEXT })
                         && !other_people(a, b)
-                        && crate::visual::similarity_content(&a.embed, &b.embed) >= SAME_SHOT_BURST
+                        && crate::visual::similarity_content(&a.embed, &b.embed) >= if kind == SubjectKind::Candid { SAME_SHOT } else { SAME_SHOT_BURST }
                 })
         });
         match found {
@@ -951,7 +1242,11 @@ fn subject_quotas(items: &[Option<&Analysis>], out: &mut [Verdict], order: &[usi
             out[i].notes.push(format!("Đã giữ {max} tấm đẹp nhất của {label} này"));
         }
         // Filling up: a speech, a group, a key person (not every portrait of a guest).
-        let fill = g.kind != SubjectKind::Person || g.members.iter().any(|&i| !out[i].key_people.is_empty());
+        let fill = match g.kind {
+            SubjectKind::Candid => false,
+            SubjectKind::Person => g.members.iter().any(|&i| !out[i].key_people.is_empty()),
+            _ => true,
+        };
         let want = s.subject_fill.min(max);
         let mut n = picked.len().min(max);
         if !fill || n >= want {
@@ -975,8 +1270,78 @@ fn subject_quotas(items: &[Option<&Analysis>], out: &mut [Verdict], order: &[usi
 /// Long side (pixels) under which a photo is fine for the web but not for large prints.
 const LOW_RES: u32 = 2000;
 
-/// Keep at most `n` selected photos; each moment's best goes in first.
-fn limit(out: &mut [Verdict], n: usize) {
+/// Scenes for a post: a speaker's speech, one group, the same people talking (see [`subjects`]),
+/// a burst, and in one moment the photos that show the same thing from about the same place
+/// (the stage during one song, the hall from the back, the welcome desk).
+fn scenes(items: &[Option<&Analysis>], out: &[Verdict], order: &[usize]) -> Vec<Vec<usize>> {
+    let mut of: Vec<Option<usize>> = vec![None; out.len()];
+    let mut scenes: Vec<Vec<usize>> = vec![];
+    for g in subjects(items, out, order) {
+        for &i in &g.members {
+            of[i] = Some(scenes.len());
+        }
+        scenes.push(g.members);
+    }
+    for &i in order {
+        let Some(a) = items[i] else { continue };
+        if of[i].is_some() {
+            continue;
+        }
+        // A frame of a burst goes with the burst's best frame.
+        let mut found = out[i].series.and_then(|b| of[b]);
+        if found.is_none() {
+            found = scenes.iter().enumerate().rev().take(30).find_map(|(k, g)| {
+                let alike = g.iter().rev().take(12).any(|&j| {
+                    out[j].moment == out[i].moment
+                        && out[j].scene == out[i].scene
+                        && items[j].is_some_and(|b| !other_people(a, b) && same_people_layout(a, b) && crate::visual::similarity_content(&a.embed, &b.embed) >= SAME_SCENE)
+                });
+                alike.then_some(k)
+            });
+        }
+        match found {
+            Some(k) => {
+                scenes[k].push(i);
+                of[i] = Some(k);
+            }
+            None => {
+                of[i] = Some(scenes.len());
+                scenes.push(vec![i]);
+            }
+        }
+    }
+    scenes
+}
+
+/// Two photos of one moment this alike (image model, content only) show the same scene.
+const SAME_SCENE: f32 = 0.8;
+
+/// Sơn posts the show (fanpage, website): one photo of each scene, the best usable one.
+fn post_plan(items: &[Option<&Analysis>], out: &mut [Verdict], order: &[usize], s: &Settings, rank: &[Option<f32>], gain: f32) {
+    let floor = s.threshold - s.review_margin.max(0.5);
+    for g in scenes(items, out, order) {
+        let key: HashMap<usize, f32> = g.iter().map(|&i| (i, frame_rank(items[i], &out[i], s, rank[i], gain))).collect();
+        let mut ranked = g.clone();
+        ranked.sort_by(|&x, &y| key[&y].total_cmp(&key[&x]).then(x.cmp(&y)));
+        let best = ranked.iter().copied().find(|&i| out[i].decision == Decision::Selected).or_else(|| ranked.iter().copied().find(|&i| fills_gap(&out[i], items[i], floor, s)));
+        let Some(best) = best else { continue };
+        if out[best].decision != Decision::Selected {
+            out[best].decision = Decision::Selected;
+            out[best].notes.push("Tấm đẹp nhất của cảnh này".into());
+        }
+        let name = items[best].map(|a| a.name.clone()).unwrap_or_default();
+        for &i in &g {
+            if i != best && out[i].decision == Decision::Selected {
+                out[i].decision = Decision::Rejected(Reason::Enough);
+                out[i].notes.push(format!("Mỗi cảnh một ảnh: đã chọn {name}"));
+            }
+        }
+    }
+}
+
+/// Keep at most `n` selected photos; each moment's best goes in first. For a post the ones left
+/// out are dropped (the post is full), otherwise they wait in review.
+fn limit(out: &mut [Verdict], n: usize, post: bool) {
     let mut sel: Vec<usize> = out.iter().filter(|v| v.decision == Decision::Selected).map(|v| v.idx).collect();
     if sel.len() <= n {
         return;
@@ -991,8 +1356,13 @@ fn limit(out: &mut [Verdict], n: usize) {
     }
     key.sort_by(|a, b| a.0.cmp(&b.0).then(out[b.1].score.total_cmp(&out[a.1].score)));
     for &(_, i) in &key[n..] {
-        out[i].decision = Decision::Review;
-        out[i].notes.push(format!("Vượt giới hạn {n} ảnh đã chọn"));
+        if post {
+            out[i].decision = Decision::Rejected(Reason::Enough);
+            out[i].notes.push(format!("Bài đăng đã đủ {n} ảnh"));
+        } else {
+            out[i].decision = Decision::Review;
+            out[i].notes.push(format!("Vượt giới hạn {n} ảnh đã chọn"));
+        }
     }
 }
 
@@ -1036,6 +1406,13 @@ pub fn summarize(v: &[Verdict]) -> Summary {
 
 #[cfg(test)]
 mod tests {
+    /// The rules before picking for a post (one photo per scene): what most tests check.
+    fn classic() -> Settings {
+        let mut s = Settings::default();
+        s.options.for_post = false;
+        s
+    }
+
     use super::*;
     use crate::metrics::Signature;
 
@@ -1062,7 +1439,7 @@ mod tests {
         eyes.scores.people = Some(3.0);
         let mid = photo("d", 300.0, [7.0, 7.0, 6.5, 7.0, 7.0], 4);
         let items = vec![Some(&good), Some(&blurry), Some(&eyes), Some(&mid), None];
-        let v = cull(&items, &Settings::default(), None);
+        let v = cull(&items, &classic(), None);
         assert_eq!(v[0].decision, Decision::Selected);
         assert_eq!(v[1].decision, Decision::Rejected(Reason::Blurry));
         assert!(v[1].score <= 4.5);
@@ -1078,7 +1455,7 @@ mod tests {
         let c = photo("c", 2.0, [8.5, 8.5, 8.5, 8.5, 8.5], 0xFE);
         let d = photo("d", 3.0, [9.0, 9.0, 9.0, 9.0, 9.0], !0xFF);
         let items = vec![Some(&a), Some(&b), Some(&c), Some(&d)];
-        let v = cull(&items, &Settings::default(), None);
+        let v = cull(&items, &classic(), None);
         assert_eq!(v[1].decision, Decision::Selected);
         assert_eq!(v[0].decision, Decision::Rejected(Reason::Duplicate));
         assert_eq!(v[2].decision, Decision::Rejected(Reason::Duplicate));
@@ -1092,7 +1469,7 @@ mod tests {
         let b = photo("b", 10.0, [8.0; 5], 0xF0F0);
         let c = photo("c", 1000.0, [6.0; 5], 3);
         let items = vec![Some(&a), Some(&b), Some(&c)];
-        let mut s = Settings::default();
+        let mut s = classic();
         let v = cull(&items, &s, None);
         assert_eq!((v[0].moment, v[2].moment), (0, 1));
         assert_ne!(v[2].decision, Decision::Selected);
@@ -1110,12 +1487,16 @@ mod tests {
         a.comp.horizon_found = true;
         a.comp.tilt_deg = 5.0;
         let items = vec![Some(&a)];
-        let mut s = Settings::default();
+        let mut s = classic();
         assert_eq!(cull(&items, &s, None)[0].decision, Decision::Rejected(Reason::Tilted));
         s.options.fix_instead_of_reject = true;
+        // A good photo that only needs straightening is chosen, the fix noted.
         let v = cull(&items, &s, None);
-        assert_eq!(v[0].decision, Decision::Review);
+        assert_eq!(v[0].decision, Decision::Selected, "{:?}", v[0].notes);
         assert!(v[0].fixes[0].starts_with("Xoay thẳng"));
+        // Below the pick score it waits in review with the fix.
+        s.threshold = v[0].score + 0.5;
+        assert_eq!(cull(&items, &s, None)[0].decision, Decision::Review);
     }
 
     #[test]
@@ -1124,7 +1505,7 @@ mod tests {
         items[1].stars = 3;
         items[4].protected = true;
         let refs: Vec<Option<&Analysis>> = items.iter().map(Some).collect();
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.stars = StarMode::Pick;
         let v = cull(&refs, &s, None);
         let picked: Vec<usize> = v.iter().filter(|x| x.decision.keep()).map(|x| x.idx).collect();
@@ -1178,7 +1559,7 @@ mod tests {
         let c = crate::visual::similarity_content(&burst[0].embed, &burst[1].embed);
         assert!(c > 0.78 && c < 0.86, "test frames should be in the burst-only band: {c}");
         let refs: Vec<_> = burst.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         assert_eq!(v.iter().filter(|x| x.decision == Decision::Selected).count(), 1, "{:?}", v.iter().map(|x| x.decision).collect::<Vec<_>>());
         assert_eq!(v[3].decision, Decision::Selected);
 
@@ -1191,9 +1572,84 @@ mod tests {
             }
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["g0-2", "g1-2", "g2-2"], "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series, x.score)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn frames_under_a_second_apart_are_one_shot_though_the_faces_differ() {
+        // Dancers on stage, 0.9 s apart: turning, their face fingerprints do not match.
+        let mut a = shot("HANU9627", 500.0, 9.3, 3, 0.97, 1, 3);
+        let mut b = shot("HANU9629", 500.9, 9.2, 3, 0.97, 2, 3);
+        for (k, f) in a.people.faces.iter_mut().enumerate() {
+            f.id = person(70 + k as u32);
+        }
+        for (k, f) in b.people.faces.iter_mut().enumerate() {
+            f.id = person(80 + k as u32);
+        }
+        assert!(other_people(&a, &b), "the test needs faces the fingerprints tell apart");
+        let v = cull(&[Some(&a), Some(&b)], &classic(), None);
+        assert_eq!(v.iter().filter(|x| x.decision == Decision::Selected).count(), 1, "{:?}", v.iter().map(|x| (x.decision, x.series)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn for_a_post_each_scene_gives_its_one_best_photo() {
+        let ids: Vec<Vec<i8>> = (90..100).map(person).collect();
+        let mut g = vec![];
+        // A speech: 12 good photos of one speaker over four minutes.
+        for k in 0..12u32 {
+            let mut a = shot(&format!("pb{k}"), 1000.0 + k as f64 * 20.0, 8.0 + (k % 5) as f32 * 0.2, 100 + k, 1.0, k, 1);
+            a.people.faces[0].id = ids[0].clone();
+            a.objects = vec![(650, 30)];
+            g.push(a);
+        }
+        // A song on stage from the back of the hall: 10 frames 20 s apart, the same view.
+        for k in 0..10u32 {
+            let mut a = shot(&format!("ca{k}"), 2000.0 + k as f64 * 20.0, 8.5 + (k % 3) as f32 * 0.2, 7, 0.97, 200 + k, 0);
+            a.signature.bits = (k as u64 + 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            g.push(a);
+        }
+        // Three award groups called up one after another, the same backdrop.
+        for (n, people) in [5usize, 3, 6].iter().enumerate() {
+            for k in 0..2 {
+                let mut a = shot(&format!("g{n}-{k}"), 3000.0 + n as f64 * 25.0 + k as f64 * 3.0, 8.2 + k as f32 * 0.1, 2, 0.97, (n * 10 + k) as u32 + 300, *people);
+                for (j, f) in a.people.faces.iter_mut().enumerate() {
+                    f.id = ids[1 + (n * 3 + j) % 9].clone();
+                }
+                g.push(a);
+            }
+        }
+        // The welcome desk, nothing quite at the pick score: its best frame still goes in.
+        for k in 0..3u32 {
+            g.push(shot(&format!("le{k}"), 4000.0 + k as f64 * 15.0, 6.8 + k as f32 * 0.1, 9, 0.97, 400 + k, 0));
+        }
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &Settings::default(), None);
+        let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
+        let count = |p: &str| picked.iter().filter(|n| n.starts_with(p)).count();
+        assert_eq!((count("pb"), count("ca"), count("g0"), count("g1"), count("g2"), count("le")), (1, 1, 1, 1, 1, 1), "{picked:?}");
+        assert!(picked.contains(&"le2"), "{picked:?}");
+        // The speaker's best pose is the one kept.
+        assert!(["pb4", "pb9"].iter().any(|n| picked.contains(n)), "{picked:?}");
+    }
+
+    #[test]
+    fn a_post_holds_eighty_photos_spread_over_the_moments() {
+        // 100 different good photos in 5 moments: 80 go in, 16 of each moment.
+        let g: Vec<Analysis> = (0..100u32).map(|k| photo(&format!("p{k}"), (k / 20) as f64 * 1000.0 + (k % 20) as f64 * 30.0, [8.0 + (k % 7) as f32 * 0.2; 5], (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &Settings::default(), None);
+        let sel: Vec<&Verdict> = v.iter().filter(|x| x.decision == Decision::Selected).collect();
+        assert_eq!(sel.len(), crate::options::POST_MAX);
+        for m in 0..5 {
+            assert_eq!(sel.iter().filter(|x| x.moment == m).count(), 16);
+        }
+        assert!(v.iter().filter(|x| x.decision != Decision::Selected).all(|x| x.decision == Decision::Rejected(Reason::Enough)));
+        // His own limit wins.
+        let mut s = Settings::default();
+        s.max_selected = Some(30);
+        assert_eq!(cull(&refs, &s, None).iter().filter(|x| x.decision == Decision::Selected).count(), 30);
     }
 
     fn person(k: u32) -> Vec<i8> {
@@ -1235,7 +1691,7 @@ mod tests {
             }
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["sv1-1", "sv2-1", "sv3-1", "sv4-1", "sv5-1"], "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series)).collect::<Vec<_>>());
 
@@ -1244,7 +1700,7 @@ mod tests {
             a.people.faces.iter_mut().for_each(|f| f.id.clear());
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        assert_eq!(cull(&refs, &Settings::default(), None).iter().filter(|x| x.decision == Decision::Selected).count(), 1);
+        assert_eq!(cull(&refs, &classic(), None).iter().filter(|x| x.decision == Decision::Selected).count(), 1);
     }
 
     #[test]
@@ -1267,7 +1723,7 @@ mod tests {
         let c = crate::visual::similarity_content(&g[0].embed, &g[1].embed);
         assert!(c > 0.78 && c < 0.86, "frames of one group should only match as one group: {c}");
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
         assert_eq!(picked, vec!["nhom0-4", "nhom1-4"], "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series)).collect::<Vec<_>>());
         // Without fingerprints the pictures alone are too different 3 s apart.
@@ -1275,7 +1731,7 @@ mod tests {
             a.people.faces.iter_mut().for_each(|f| f.id.clear());
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         assert!(v.iter().filter(|x| x.decision == Decision::Selected).count() > 2, "{:?}", v.iter().map(|x| (g[x.idx].name.clone(), x.decision, x.series, x.score)).collect::<Vec<_>>());
     }
 
@@ -1291,14 +1747,14 @@ mod tests {
         kp.key_faces = vec![(0, 7)];
         g.push(kp);
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let mut on = Settings::default();
+        let mut on = classic();
         on.options.key_people = true;
         let v = cull(&refs, &on, None);
         assert_eq!(v[10].scene, crate::scene::Scene::Detail);
         assert_eq!(v[10].decision, Decision::Selected, "{:?}", v[10].notes);
         assert_eq!(v[11].key_people, vec![7]);
         assert_eq!(v[11].decision, Decision::Selected, "{:?}", v[11].notes);
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.story = false;
         s.options.key_people = false;
         let v = cull(&refs, &s, None);
@@ -1319,11 +1775,11 @@ mod tests {
         g[0].scores.exposure = 7.3;
         g[0].people.faces[2].closed = true;
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let v = cull(&refs, &Settings::default(), None);
+        let v = cull(&refs, &classic(), None);
         let picked: Vec<usize> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| x.idx).collect();
         assert_eq!(picked.len(), 1, "{:?}", v.iter().map(|x| (x.decision, x.score)).collect::<Vec<_>>());
         assert_ne!(picked[0], 0, "the frame with someone blinking loses");
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.keep_each_shot = false;
         s.options.story = false;
         assert!(cull(&refs, &s, None).iter().all(|x| x.decision != Decision::Selected));
@@ -1335,11 +1791,25 @@ mod tests {
         a.people.faces[0].down = true;
         let mut b = shot("moment", 500.0, 9.0, 5, 1.0, 2, 3);
         b.people.faces[0].down = true;
-        let refs = vec![Some(&a), Some(&b)];
-        let v = cull(&refs, &Settings::default(), None);
+        // Head upright, eyelids lowered on the notes (the eye model half sure they are closed).
+        let mut c = shot("reading", 1000.0, 9.0, 6, 1.0, 3, 1);
+        c.people.faces[0].eye_p = Some(0.5);
+        c.people.faces[0].p_closed = 0.26;
+        let mut d = shot("eyes up", 1500.0, 9.0, 7, 1.0, 4, 1);
+        d.people.faces[0].eye_p = Some(1e-6);
+        d.people.faces[0].p_closed = 0.01;
+        // One of two people looking down at the table.
+        let mut e = shot("pair", 2000.0, 9.0, 8, 1.0, 5, 2);
+        e.people.faces[1].eye_p = Some(0.5);
+        e.people.faces[1].p_closed = 0.26;
+        let refs = vec![Some(&a), Some(&b), Some(&c), Some(&d), Some(&e)];
+        let v = cull(&refs, &classic(), None);
         assert_eq!(v[0].decision, Decision::Review);
         assert_eq!(v[1].decision, Decision::Selected, "looking down in a moment with others is fine");
-        let mut s = Settings::default();
+        assert_eq!(v[2].decision, Decision::Review, "{:?}", v[2].notes);
+        assert_eq!(v[3].decision, Decision::Selected);
+        assert_eq!(v[4].decision, Decision::Review, "{:?}", v[4].notes);
+        let mut s = classic();
         s.options.speaker_head_up = false;
         assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
     }
@@ -1373,7 +1843,7 @@ mod tests {
             g.push(a);
         }
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.story = false;
         let v = cull(&refs, &s, None);
         let names = |pre: &str| v.iter().filter(|x| x.decision == Decision::Selected && g[x.idx].name.starts_with(pre)).map(|x| g[x.idx].name.clone()).collect::<Vec<_>>();
@@ -1402,6 +1872,164 @@ mod tests {
         s.options.per_subject = false;
         let v = cull(&refs, &s, None);
         assert_eq!(v.iter().take(18).filter(|x| x.decision == Decision::Selected).count(), 18);
+    }
+
+    #[test]
+    fn a_couple_sitting_still_is_one_shot_however_long_apart() {
+        // Two people on a sofa, shot every 11 s for a minute and a half: the same picture.
+        let (her, him) = (person(40), person(41));
+        let mut g: Vec<Analysis> = (0..9)
+            .map(|k| {
+                let mut a = shot(&format!("sofa-{k}"), 100.0 + k as f64 * 11.0, 8.0 + (k % 4) as f32 * 0.1, 9, 0.97, k as u32, 2);
+                a.signature.bits = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                a.people.faces[0].id = her.clone();
+                a.people.faces[1].id = him.clone();
+                a
+            })
+            .collect();
+        // Then another couple on the same sofa.
+        for k in 0..2 {
+            let mut a = shot(&format!("other-{k}"), 220.0 + k as f64 * 11.0, 8.0, 9, 0.97, 50 + k, 2);
+            a.signature.bits = (k as u64 + 50).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            a.people.faces[0].id = person(42);
+            a.people.faces[1].id = person(43);
+            g.push(a);
+        }
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &classic(), None);
+        let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
+        let sofa = picked.iter().filter(|n| n.starts_with("sofa")).count();
+        assert!((1..=2).contains(&sofa), "{picked:?}");
+        assert_eq!(picked.iter().filter(|n| n.starts_with("other")).count(), 1, "{picked:?}");
+    }
+
+    #[test]
+    fn the_main_person_caught_mid_word_is_for_review_a_smile_is_not() {
+        let mut shape = vec![0u8; 52];
+        let mut a = shot("talk", 0.0, 9.0, 4, 1.0, 1, 1);
+        a.people.faces[0].shape = shape.clone();
+        a.people.faces[0].lips = 0.09;
+        let mut b = shot("smile", 500.0, 9.0, 5, 1.0, 2, 1);
+        shape[crate::mesh::MOUTH_SMILE[0]] = 230;
+        shape[crate::mesh::MOUTH_SMILE[1]] = 230;
+        b.people.faces[0].shape = shape;
+        b.people.faces[0].lips = 0.17;
+        // Talking with half a smile, as guests on the sofa do: kept.
+        let mut c = shot("half smile", 1000.0, 9.0, 6, 1.0, 3, 1);
+        let mut half = vec![0u8; 52];
+        half[crate::mesh::MOUTH_SMILE[0]] = 153;
+        half[crate::mesh::MOUTH_SMILE[1]] = 153;
+        c.people.faces[0].shape = half;
+        c.people.faces[0].lips = 0.126;
+        let refs = vec![Some(&a), Some(&b), Some(&c)];
+        let v = cull(&refs, &classic(), None);
+        assert_eq!(v[0].decision, Decision::Review, "{:?}", v[0].notes);
+        assert_eq!(v[1].decision, Decision::Selected);
+        assert_eq!(v[2].decision, Decision::Selected);
+        // Three people in a meeting, one of them talking: the moment.
+        let mut d = shot("meeting", 1500.0, 9.0, 7, 1.0, 4, 3);
+        d.people.faces[0].shape = vec![0u8; 52];
+        d.people.faces[0].lips = 0.12;
+        assert_eq!(cull(&[Some(&d)], &classic(), None)[0].decision, Decision::Selected);
+        let mut s = classic();
+        s.options.mouth_mid_word = false;
+        assert_eq!(cull(&refs, &s, None)[0].decision, Decision::Selected);
+        // A singer holding the microphone up to the mouth: singing is the moment (HANU0090).
+        // The same mouth with the hands down on a lectern is still for review.
+        let mut sing = shot("sing", 3000.0, 9.0, 8, 1.0, 5, 1);
+        sing.people.faces[0].shape = vec![0u8; 52];
+        sing.people.faces[0].lips = 0.2;
+        sing.people.faces[0].mouth_bad = true;
+        sing.people.faces[0].body = Some(crate::pose::Body { hands: vec![(0.13, 0.28)], ..Default::default() });
+        let mut lectern = sing.clone();
+        lectern.people.faces[0].body = Some(crate::pose::Body { hands: vec![(0.13, 0.45)], ..Default::default() });
+        let mut s = classic();
+        s.options.review_open_mouth = true;
+        assert_eq!(cull(&[Some(&sing)], &s, None)[0].decision, Decision::Selected);
+        assert_eq!(cull(&[Some(&lectern)], &s, None)[0].decision, Decision::Review);
+    }
+
+    #[test]
+    fn a_big_group_is_one_shot_though_the_faces_found_vary() {
+        // 20 people posing, 4 frames 4 s apart: the detector finds 17 to 20 of them.
+        let ids: Vec<Vec<i8>> = (60..66).map(person).collect();
+        let g: Vec<Analysis> = (0..4)
+            .map(|k| {
+                let mut a = shot(&format!("lop-{k}"), 100.0 + k as f64 * 4.0, 8.5 + k as f32 * 0.1, 11, 0.97, k as u32, 0);
+                a.signature.bits = (k as u64 + 7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let n = 20 - k as usize;
+                a.people.faces = (0..n).map(|j| crate::faces::FaceInfo { bbox: [0.05 + (j % 10) as f32 * 0.09, 0.3 + (j / 10) as f32 * 0.12, 0.03, 0.05], main: true, eye_seen: true, ..Default::default() }).collect();
+                for (f, id) in a.people.faces.iter_mut().zip(ids.iter()) {
+                    f.id = id.clone();
+                }
+                a
+            })
+            .collect();
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &classic(), None);
+        let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
+        assert_eq!(picked.len(), 1, "{picked:?}");
+    }
+
+    #[test]
+    fn in_a_group_the_frame_where_everyone_looks_at_the_camera_wins() {
+        let ids: Vec<Vec<i8>> = (70..74).map(person).collect();
+        let g: Vec<Analysis> = (0..3)
+            .map(|k| {
+                // The best-scored frame has someone looking away.
+                let mut a = shot(&format!("nhom-{k}"), 100.0 + k as f64, 8.0 + if k == 1 { 0.6 } else { 0.0 }, 12, 0.97, k as u32, 4);
+                for (f, id) in a.people.faces.iter_mut().zip(ids.iter()) {
+                    f.id = id.clone();
+                }
+                if k != 2 {
+                    a.people.faces[3].turned = true;
+                }
+                a
+            })
+            .collect();
+        let refs: Vec<_> = g.iter().map(Some).collect();
+        let v = cull(&refs, &classic(), None);
+        let picked: Vec<&str> = v.iter().filter(|x| x.decision == Decision::Selected).map(|x| g[x.idx].name.as_str()).collect();
+        assert_eq!(picked, vec!["nhom-2"]);
+    }
+
+    #[test]
+    fn a_row_on_stage_with_the_middle_person_turned_away_is_for_review() {
+        let mut a = photo("row", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 1);
+        let at = |x: f32, y: f32, w: f32, h: f32, main: bool| crate::faces::FaceInfo { bbox: [x - w / 2.0, y - h / 2.0, w, h], main, main_size: main, eye_seen: true, ..Default::default() };
+        // Five people standing on stage, the audience's heads large in front.
+        for x in [0.34, 0.41, 0.48, 0.55, 0.62] {
+            a.people.faces.push(at(x, 0.38, 0.03, 0.05, false));
+        }
+        for (x, y) in [(0.15, 0.8), (0.86, 0.7), (0.9, 0.78)] {
+            a.people.faces.push(at(x, y, 0.08, 0.13, true));
+        }
+        assert_eq!(posed_row(&a).map(|r| r.len()), Some(5));
+        let s = classic();
+        assert_eq!(cull(&[Some(&a)], &s, None)[0].decision, Decision::Selected);
+        a.people.faces[1].turned = true;
+        assert_eq!(cull(&[Some(&a)], &s, None)[0].decision, Decision::Selected, "someone at the side may turn");
+        a.people.faces[2].turned = true;
+        let v = cull(&[Some(&a)], &s, None);
+        assert_eq!(v[0].decision, Decision::Review);
+        assert!(v[0].notes.iter().any(|n| n.contains("quay mặt đi")), "{:?}", v[0].notes);
+        // The middle one looks at the camera again, two others in the row do not.
+        a.people.faces[2].turned = false;
+        a.people.faces[0].turned = true;
+        let v = cull(&[Some(&a)], &s, None);
+        assert_eq!(v[0].decision, Decision::Review);
+        assert!(v[0].notes.iter().any(|n| n.contains("không nhìn máy")), "{:?}", v[0].notes);
+        a.people.faces[0].turned = false;
+        a.people.faces[2].turned = true;
+        let mut off = s.clone();
+        off.options.centre_facing = false;
+        assert_eq!(cull(&[Some(&a)], &off, None)[0].decision, Decision::Selected);
+        // An audience row all looking at the stage is not a posed row.
+        for f in a.people.faces.iter_mut().take(5) {
+            f.turned = true;
+        }
+        assert!(posed_row(&a).is_none());
+        assert_eq!(cull(&[Some(&a)], &s, None)[0].decision, Decision::Selected);
     }
 
     #[test]
@@ -1441,7 +2069,7 @@ mod tests {
         bow(&mut g[1], 0.1);
         bow(&mut g[2], 0.25);
         let refs: Vec<_> = g.iter().map(Some).collect();
-        let mut s = Settings::default();
+        let mut s = classic();
         s.options.story = false;
         let pick = |v: Vec<Verdict>| v.iter().filter(|x| x.decision == Decision::Selected).map(|x| x.idx).collect::<Vec<usize>>();
         assert_ne!(pick(cull(&refs, &s, None)), vec![1], "the rules alone prefer a bowed frame");
@@ -1451,4 +2079,67 @@ mod tests {
         assert_eq!(pick(v.clone()), vec![1], "{:?}", v.iter().map(|x| (x.decision, x.score, x.notes.clone())).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn a_dark_hall_is_judged_against_itself() {
+        // 30 frames of a dark hall: everything measures soft and dark, one frame a bit more so.
+        let mut show: Vec<Analysis> = (0..30).map(|i| photo(&format!("h{i}"), i as f64 * 60.0, [3.2, 3.4, 8.0, 7.0, 7.0], i as u64 * 977)).collect();
+        show[7].scores.sharp = 2.0;
+        show[8].scores.exposure = 2.0;
+        show[9].scores.sharp = 0.8;
+        let items: Vec<Option<&Analysis>> = show.iter().map(Some).collect();
+        let mut s = classic();
+        s.options.show_relative = false;
+        let v = cull(&items, &s, None);
+        assert_eq!(v[7].decision, Decision::Rejected(Reason::Blurry));
+        assert_eq!(v[8].decision, Decision::Rejected(Reason::Underexposed));
+        s.options.show_relative = true;
+        let v = cull(&items, &s, None);
+        assert_ne!(v[7].decision, Decision::Rejected(Reason::Blurry), "{:?}", v[7].notes);
+        assert_ne!(v[8].decision, Decision::Rejected(Reason::Underexposed), "{:?}", v[8].notes);
+        assert!(v[7].notes.iter().any(|n| n.contains("Cả show")));
+        // Clearly worse than the rest still goes.
+        assert_eq!(v[9].decision, Decision::Rejected(Reason::Blurry));
+        // A normal show keeps the fixed floors.
+        let normal: Vec<Analysis> = (0..30).map(|i| photo(&format!("n{i}"), i as f64 * 60.0, [8.0, if i == 3 { 2.0 } else { 8.0 }, 8.0, 7.0, 7.0], i as u64 * 977)).collect();
+        let items: Vec<Option<&Analysis>> = normal.iter().map(Some).collect();
+        assert_eq!(cull(&items, &s, None)[3].decision, Decision::Rejected(Reason::Blurry));
+    }
+
+    #[test]
+    fn everyone_seen_twice_keeps_one_photo() {
+        fn id(k: u64) -> Vec<i8> {
+            let mut x = (k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let v: Vec<f32> = (0..crate::faceid::DIM)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect();
+            crate::faceid::quantise(&v).unwrap()
+        }
+        let face = |k: u64| crate::faces::FaceInfo { id: id(k), main: true, main_size: true, eye_seen: true, bbox: [0.4, 0.3, 0.12, 0.18], ..Default::default() };
+        // A guest (person 1) in two middling photos; the host (person 0) in good ones.
+        let mut v: Vec<Analysis> = (0..6).map(|i| photo(&format!("p{i}"), i as f64 * 300.0, [9.0; 5], i as u64 * 7919)).collect();
+        for (i, a) in v.iter_mut().enumerate() {
+            a.people.faces = vec![face(if i < 4 { 0 } else { 1 })];
+            if i >= 4 {
+                a.scores.comp = 4.0;
+                a.scores.color = 4.0;
+                a.scores.exposure = 6.0;
+            }
+        }
+        let items: Vec<Option<&Analysis>> = v.iter().map(Some).collect();
+        let mut s = classic();
+        s.options.cover_everyone = false;
+        let off = cull(&items, &s, None);
+        assert!(off[4..].iter().all(|x| x.decision != Decision::Selected), "{:?}", off.iter().map(|x| (x.decision, x.score)).collect::<Vec<_>>());
+        s.options.cover_everyone = true;
+        let on = cull(&items, &s, None);
+        assert_eq!(on[4..].iter().filter(|x| x.decision == Decision::Selected).count(), 1, "{:?}", on.iter().map(|x| (x.decision, x.score)).collect::<Vec<_>>());
+        // Seen once: a passer-by, not added.
+        let items: Vec<Option<&Analysis>> = v[..5].iter().map(Some).collect();
+        assert_ne!(cull(&items, &s, None)[4].decision, Decision::Selected);
+    }
 }

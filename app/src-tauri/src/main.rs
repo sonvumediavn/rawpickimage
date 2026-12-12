@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod web;
+mod retouch_ui;
 
 /// Long side of the preview shown at fit size.
 const BIG_LONG: u32 = 2560;
@@ -43,12 +44,16 @@ const PREFS_REV: u32 = 1;
 
 impl Prefs {
     fn upgrade(mut self) -> Self {
-        if self.rev < 1 {
-            self.export.copy_rejected = false;
-            self.export.copy_review = false;
-            self.export.report = false;
-        }
         self.rev = PREFS_REV;
+        self.only_picks()
+    }
+
+    /// Sơn's rule (2026-11-03, again 2026-11-27): an export holds the chosen photos only, no
+    /// «Can-xem-lai» / «Bi-loai» folders and no report files.
+    fn only_picks(mut self) -> Self {
+        self.export.copy_rejected = false;
+        self.export.copy_review = false;
+        self.export.report = false;
         self
     }
 }
@@ -76,6 +81,24 @@ struct Global {
     sync_dir: Option<PathBuf>,
     /// Random id of this computer, for the shared learning files.
     machine_id: String,
+    /// «Đăng nhanh»: where the photos to post go, and whether new picks go there by themselves.
+    post: PostPrefs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct PostPrefs {
+    /// Folder (on Google Drive) for the photos to post; the Drive export folder when unset.
+    dir: Option<PathBuf>,
+    /// In live mode, send each new pick as soon as it is picked.
+    auto: bool,
+    opts: rawpick_core::post::PostOptions,
+}
+
+impl Default for PostPrefs {
+    fn default() -> Self {
+        Self { dir: None, auto: true, opts: Default::default() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +115,11 @@ enum Phase {
 struct Session {
     id: u32,
     name: String,
+    /// The session's home folder: exports, the archive, copies and retouched photos go there,
+    /// live mode watches it. The first folder of `sources`, else the folder of the first photo.
     source: Option<PathBuf>,
+    /// Everything opened in this session: whole folders and photos picked one by one.
+    sources: Vec<PathBuf>,
     prefs: Prefs,
     phase: Phase,
     error: Option<String>,
@@ -106,6 +133,17 @@ struct Session {
     applied: Vec<String>,
     last_export: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
+    /// «Chế độ sự kiện trực tiếp»: new photos in the folder are analysed as they arrive.
+    live: bool,
+    /// The folder as last analysed, and as seen on the previous look.
+    live_sig: Option<rawpick_core::post::Signature>,
+    live_seen: Option<rawpick_core::post::Signature>,
+    /// What live mode last did, and when (seconds since 1970).
+    live_note: Option<String>,
+    live_at: Option<u64>,
+    /// Photos already sent by «Đăng nhanh», by path: never sent twice.
+    sent: std::collections::HashSet<String>,
+    posting: bool,
 }
 
 /// What survives a restart: the folder, its settings and Sơn's manual choices.
@@ -114,11 +152,18 @@ struct SavedSession {
     id: u32,
     name: String,
     source: Option<PathBuf>,
+    /// Older versions saved one folder per session, in `source` only.
+    #[serde(default)]
+    sources: Vec<PathBuf>,
     prefs: Prefs,
     overrides: HashMap<String, Decision>,
     #[serde(default)]
     crops: HashMap<String, [f32; 4]>,
     last_export: Option<PathBuf>,
+    #[serde(default)]
+    live: bool,
+    #[serde(default)]
+    sent: std::collections::HashSet<String>,
 }
 
 impl Session {
@@ -127,6 +172,7 @@ impl Session {
             id,
             name: format!("Phiên {id}"),
             source: None,
+            sources: vec![],
             prefs,
             phase: Phase::Empty,
             error: None,
@@ -139,6 +185,13 @@ impl Session {
             applied: vec![],
             last_export: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            live: false,
+            live_sig: None,
+            live_seen: None,
+            live_note: None,
+            live_at: None,
+            sent: Default::default(),
+            posting: false,
         }
     }
 }
@@ -224,10 +277,13 @@ impl App {
                 id: s.id,
                 name: s.name.clone(),
                 source: s.source.clone(),
+                sources: s.sources.clone(),
                 prefs: s.prefs.clone(),
                 overrides: s.overrides.clone(),
                 crops: s.crops.clone(),
                 last_export: s.last_export.clone(),
+                live: s.live,
+                sent: s.sent.clone(),
             })
             .collect();
         let _ = std::fs::write(self.data_dir.join("sessions.json"), serde_json::to_vec_pretty(&saved).unwrap_or_default());
@@ -253,6 +309,8 @@ impl App {
             trust: p.trust(weight),
             seen: p.seen_count(),
             shared,
+            locked: p.locked,
+            locked_by: p.locked_by.clone(),
         }
     }
 
@@ -313,6 +371,9 @@ struct ProfileView {
     seen: usize,
     /// Learning shared with other computers through Google Drive.
     shared: bool,
+    /// This computer locked the taste; or the computer that did (then it is not taught here).
+    locked: bool,
+    locked_by: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -377,17 +438,35 @@ struct VerdictsView {
     profile: Option<ProfileView>,
 }
 
+/// One thing opened in a session, for the page.
+#[derive(Serialize)]
+struct SourceView {
+    path: String,
+    /// One photo rather than a whole folder.
+    photo: bool,
+    /// Not found any more (a drive unplugged, a folder moved).
+    missing: bool,
+}
+
 /// Small description of a session for the tab bar.
 #[derive(Serialize)]
 struct SessionMeta {
     id: u32,
     name: String,
     source: Option<String>,
+    sources: Vec<SourceView>,
     phase: Phase,
     error: Option<String>,
     summary: Option<Summary>,
     prefs: Prefs,
     last_export: Option<String>,
+    live: bool,
+    live_note: Option<String>,
+    live_at: Option<u64>,
+    /// Photos sent by «Đăng nhanh», and picks not sent yet.
+    sent: usize,
+    unsent: usize,
+    posting: bool,
 }
 
 #[derive(Serialize)]
@@ -407,12 +486,30 @@ fn meta(s: &Session) -> SessionMeta {
         id: s.id,
         name: s.name.clone(),
         source: s.source.as_ref().map(|p| p.display().to_string()),
+        sources: s.sources.iter().map(|p| SourceView { path: p.display().to_string(), photo: pipeline::is_single_photo(p), missing: !p.exists() }).collect(),
         phase: s.phase,
         error: s.error.clone(),
-        summary: (s.phase == Phase::Ready || s.phase == Phase::Exporting).then(|| cull::summarize(&s.verdicts)),
+        summary: (s.phase == Phase::Ready || s.phase == Phase::Exporting || (s.live && !s.verdicts.is_empty())).then(|| cull::summarize(&s.verdicts)),
         prefs: s.prefs.clone(),
         last_export: s.last_export.as_ref().map(|p| p.display().to_string()),
+        live: s.live,
+        live_note: s.live_note.clone(),
+        live_at: s.live_at,
+        sent: s.sent.len(),
+        unsent: unsent(s).len(),
+        posting: s.posting,
     }
+}
+
+/// Picks «Đăng nhanh» has not sent yet (places in `items`).
+fn unsent(s: &Session) -> Vec<usize> {
+    s.verdicts
+        .iter()
+        .filter(|v| v.decision == Decision::Selected)
+        .filter_map(|v| s.items.get(v.idx).map(|it| (v.idx, it)))
+        .filter(|(_, it)| it.analysis.is_some() && !s.sent.contains(&it.path.display().to_string()))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 fn photo_view(idx: usize, it: &Item) -> PhotoView {
@@ -587,6 +684,32 @@ fn folder_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
+/// A session's home folder (see [`Session::source`]): its first folder, else the folder of its
+/// first photo.
+fn home_of(sources: &[PathBuf]) -> Option<PathBuf> {
+    sources
+        .iter()
+        .find(|p| !pipeline::is_single_photo(p))
+        .cloned()
+        .or_else(|| sources.first().and_then(|p| p.parent()).map(Path::to_path_buf))
+}
+
+/// The tab's name: the home folder, and what else the session holds
+/// («Cam1 + 1 thư mục», «Le cuoi + 5 ảnh», «Anh goc (12 ảnh lẻ)»).
+fn session_name(sources: &[PathBuf]) -> String {
+    let Some(home) = home_of(sources) else { return String::new() };
+    let photos = sources.iter().filter(|p| pipeline::is_single_photo(p)).count();
+    let folders = sources.len() - photos;
+    let name = folder_name(&home);
+    match (folders, photos) {
+        (0, k) => format!("{name} ({k} ảnh lẻ)"),
+        (1, 0) => name,
+        (f, 0) => format!("{name} + {} thư mục", f - 1),
+        (1, k) => format!("{name} + {k} ảnh"),
+        (f, k) => format!("{name} + {} thư mục, {k} ảnh", f - 1),
+    }
+}
+
 #[derive(Serialize)]
 struct AppInfo {
     version: String,
@@ -604,6 +727,7 @@ struct AppInfo {
     drive_roots: Vec<String>,
     machine: String,
     sessions: Vec<SessionMeta>,
+    post: PostPrefs,
 }
 
 fn op_app_info(app: &Arc<App>) -> AppInfo {
@@ -634,6 +758,7 @@ fn op_app_info(app: &Arc<App>) -> AppInfo {
         drive_roots: drive_roots().into_iter().map(|p| p.display().to_string()).collect(),
         machine: machine_label(),
         sessions,
+        post: g.post,
     }
 }
 
@@ -673,6 +798,7 @@ fn op_get_session(app: &Arc<App>, id: u32) -> Result<SessionView, String> {
 /// Save a session's settings (they also become the defaults for new sessions)
 /// and re-decide instantly; no re-analysis needed.
 fn op_save_prefs(app: &Arc<App>, id: Option<u32>, prefs: Prefs) -> Option<VerdictsView> {
+    let prefs = prefs.only_picks();
     app.global.lock().unwrap().prefs = prefs.clone();
     app.save_global();
     let mut map = app.sessions.lock().unwrap();
@@ -688,40 +814,80 @@ fn op_save_prefs(app: &Arc<App>, id: Option<u32>, prefs: Prefs) -> Option<Verdic
     out
 }
 
+/// Lock (or unlock) this computer's taste: the computers sharing it use it but do not teach it.
+fn op_lock_profile(app: &Arc<App>, name: String, on: bool) -> ProfileView {
+    let store = app.store();
+    let mut p = store.load(&name);
+    if p.locked_by.is_none() {
+        p.locked = on;
+        let _ = store.save(&p);
+    }
+    app.profile_view(&name)
+}
+
 fn op_profile_info(app: &Arc<App>, name: String) -> ProfileView {
     app.profile_view(&name)
 }
 
-/// Analyse a folder in a session. With `source` = None the session's saved folder is reopened
-/// (instant thanks to the cache). Several calls queue up and run one after another.
-fn op_analyze(app: &Arc<App>, id: u32, source: Option<String>) -> Result<SessionView, String> {
+/// What can be opened in a session: a folder, or one picture file.
+fn openable(p: &Path) -> bool {
+    p.is_dir() || (p.is_file() && rawpick_core::preview::is_supported(p))
+}
+
+/// Analyse a session's folders and photos. `sources` (or the older single `source`) replaces
+/// what the session holds, or with `add` joins it; with neither, the session's saved sources
+/// are reopened (instant thanks to the cache). Several calls queue up and run one after another.
+fn op_analyze(app: &Arc<App>, id: u32, source: Option<String>, sources: Option<Vec<String>>, add: bool) -> Result<SessionView, String> {
     let app = app.clone();
     (move || {
-        let (source, prefs, cancel) = {
+        let (sources, source, prefs, cancel) = {
             let mut map = app.sessions.lock().unwrap();
             let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
             if matches!(s.phase, Phase::Waiting | Phase::Analyzing | Phase::Exporting) {
                 return Err("Phiên này đang chạy, đợi xong hoặc bấm Dừng".to_string());
             }
-            let src = match source {
-                Some(p) => PathBuf::from(p),
-                None => s.source.clone().ok_or("Phiên chưa có thư mục")?,
+            let asked: Option<Vec<PathBuf>> = sources.map(|v| v.into_iter().map(PathBuf::from).collect()).or_else(|| source.map(|p| vec![PathBuf::from(p)]));
+            let list: Vec<PathBuf> = match asked {
+                Some(new) => {
+                    // Only folders and pictures; a single missing folder keeps its own message.
+                    let missing_one = (new.len() == 1 && !new[0].exists()).then(|| new[0].clone());
+                    let new: Vec<PathBuf> = new.into_iter().filter(|p| openable(p)).collect();
+                    if new.is_empty() {
+                        return Err(match missing_one {
+                            Some(p) => format!("Không tìm thấy thư mục {}", p.display()),
+                            None => "Không có thư mục hay ảnh nào mở được (ảnh RAW, JPEG, HEIC, PNG…)".into(),
+                        });
+                    }
+                    let mut list = if add { s.sources.clone() } else { vec![] };
+                    for p in new {
+                        if !list.contains(&p) {
+                            list.push(p);
+                        }
+                    }
+                    list
+                }
+                None if s.sources.is_empty() => s.source.iter().cloned().collect(),
+                None => s.sources.clone(),
             };
-            if !src.is_dir() {
+            let home = home_of(&list).ok_or("Phiên chưa có thư mục")?;
+            let found: Vec<PathBuf> = list.iter().filter(|p| openable(p)).cloned().collect();
+            if found.is_empty() {
                 s.phase = if s.items.is_empty() { Phase::Failed } else { Phase::Ready };
-                s.error = Some(format!("Không tìm thấy thư mục {}", src.display()));
+                s.error = Some(if list.len() == 1 { format!("Không tìm thấy thư mục {}", list[0].display()) } else { "Không tìm thấy thư mục hay ảnh nào của phiên này".into() });
                 return Err(s.error.clone().unwrap());
             }
-            if s.source.as_ref() != Some(&src) {
+            // Hand-made choices stay while the session grows; another set of photos starts afresh.
+            if !add && list != s.sources {
                 s.overrides.clear();
                 s.crops.clear();
             }
-            s.name = folder_name(&src);
-            s.source = Some(src.clone());
+            s.name = session_name(&list);
+            s.source = Some(home.clone());
+            s.sources = list;
             s.phase = Phase::Waiting;
             s.error = None;
             s.cancel.store(false, Ordering::SeqCst);
-            let out = (src, s.prefs.clone(), s.cancel.clone());
+            let out = (found, home, s.prefs.clone(), s.cancel.clone());
             app.save_sessions(&map);
             out
         };
@@ -729,10 +895,7 @@ fn op_analyze(app: &Arc<App>, id: u32, source: Option<String>) -> Result<Session
         let on_step = emitter(&app, Some(id));
         on_step(0, 0, "Đang chờ phiên khác phân tích xong");
 
-        let work = pipeline::work_dir(&app.data_dir, &source);
         let result = (|| {
-            let thumbs = work.join("thumbs");
-            std::fs::create_dir_all(&thumbs).map_err(|e| e.to_string())?;
             let mut an = app.analyzer.lock().unwrap();
             if cancel.load(Ordering::SeqCst) {
                 return Err("Đã dừng".to_string());
@@ -741,9 +904,8 @@ fn op_analyze(app: &Arc<App>, id: u32, source: Option<String>) -> Result<Session
                 s.phase = Phase::Analyzing;
             }
             sessions_changed(&app);
-            an.thumbs_dir = Some(thumbs);
             let p = Progress { on_step: &on_step, cancel: &cancel };
-            pipeline::analyze_all(&source, prefs.recursive, &an, Some(&work), &p).map_err(|e| format!("{e:#}"))
+            pipeline::analyze_sources(&sources, prefs.recursive, &mut an, &app.data_dir, &p).map_err(|e| format!("{e:#}"))
         })();
 
         let mut map = app.sessions.lock().unwrap();
@@ -767,7 +929,7 @@ fn op_analyze(app: &Arc<App>, id: u32, source: Option<String>) -> Result<Session
         };
         if items.is_empty() {
             s.phase = Phase::Failed;
-            s.error = Some("Thư mục không có ảnh RAW hoặc JPEG nào".into());
+            s.error = Some(if sources.len() == 1 && sources[0].is_dir() { "Thư mục không có ảnh RAW hoặc JPEG nào".into() } else { "Không có ảnh RAW hoặc JPEG nào trong các thư mục và ảnh đã chọn".into() });
             let e = s.error.clone().unwrap();
             drop(map);
             sessions_changed(&app);
@@ -1214,6 +1376,15 @@ fn op_set_folder(app: &Arc<App>, which: &str, path: Option<String>) -> Result<Ap
     app.save_global();
     if which != "drive" {
         app.load_eyes();
+        // Put what this computer already learned into the shared folder right away, so the
+        // other computers get it without waiting for the next click here.
+        let store = app.store();
+        for name in store.list() {
+            let p = store.load(&name);
+            let _ = store.save(&p);
+        }
+        let book = app.eyes.lock().unwrap().clone();
+        app.save_eyes(&book);
     }
     Ok(op_app_info(app))
 }
@@ -1265,6 +1436,304 @@ fn self_tune(app: &App, profile: &str) -> Option<Tuned> {
         app.save_sessions(&map);
     }
     Some(t)
+}
+
+#[derive(Serialize)]
+struct PublishedResult {
+    /// Published photos read now.
+    photos: usize,
+    /// What the website walk found (None: photos from a folder).
+    crawl: Option<rawpick_core::webref::Crawl>,
+    /// People often in those photos, taken as key people: new ones, and ones already listed.
+    people_new: usize,
+    people_known: usize,
+    profile: ProfileView,
+    tuned: Option<Tuned>,
+}
+
+/// Learn from photos the client published, saved in `dir`: how they look (the standard that
+/// gets published) and who is in many of them (the people who matter at their events).
+fn learn_published_dir(app: &App, dir: &Path, profile: &str, crawl: Option<rawpick_core::webref::Crawl>) -> Result<PublishedResult, String> {
+    let on_step = emitter(app, None);
+    let groups = rawpick_core::analyze::collect(dir, true).map_err(|e| e.to_string())?;
+    if groups.is_empty() {
+        return Err(match &crawl {
+            Some(c) => format!(
+                "Không lấy được ảnh nào từ {} (đã đọc {} trang, {} trang cũ hơn mốc, bỏ {} hình nhỏ hoặc lặp, {} lỗi tải). Trang này có thể chặn máy tự đọc; anh tải ảnh về một thư mục rồi dùng «Chọn thư mục ảnh đã đăng».",
+                c.site, c.pages, c.old_pages, c.skipped, c.errors
+            ),
+            None => "Không thấy ảnh nào trong thư mục này".into(),
+        });
+    }
+    let work = pipeline::work_dir(&app.data_dir, dir);
+    let items = {
+        let mut an = app.analyzer.lock().unwrap();
+        an.thumbs_dir = None;
+        let p = Progress { on_step: &on_step, cancel: &app.card_cancel };
+        pipeline::analyze_groups(groups, &an, Some(&work), &p, "AI đang xem ảnh đã đăng").map_err(|e| format!("{e:#}"))?.0
+    };
+    if app.card_cancel.load(Ordering::SeqCst) {
+        return Err("Đã dừng".into());
+    }
+    let ok: Vec<(String, &rawpick_core::analyze::Analysis)> = items.iter().filter_map(|it| it.analysis.as_ref().map(|a| (it.path.display().to_string(), a))).collect();
+    let samples: Vec<learn::Sample> = ok.iter().map(|(p, a)| learn::Sample::published(p.clone(), a)).collect();
+    on_step(ok.len(), ok.len(), "Đang học phong cách ảnh đã đăng");
+    let store = app.store();
+    let mut p = store.load(profile);
+    p.add(samples);
+    p.train();
+    store.save(&p).map_err(|e| e.to_string())?;
+    // Someone in many published photos matters at these events.
+    let min = (ok.len() / 40).max(4);
+    let people = rawpick_core::keypeople::frequent(&ok, min);
+    let (people_new, people_known) = {
+        let mut keys = app.keys.lock().unwrap();
+        let r = keys.learn_frequent(&people);
+        app.save_keys(&keys);
+        r
+    };
+    let tuned = self_tune(app, profile);
+    {
+        let mut map = app.sessions.lock().unwrap();
+        for s in map.values_mut().filter(|s| s.phase == Phase::Ready) {
+            app.recull(s);
+        }
+        app.save_sessions(&map);
+    }
+    sessions_changed(app);
+    Ok(PublishedResult { photos: ok.len(), crawl, people_new, people_known, profile: app.profile_view(profile), tuned })
+}
+
+/// «Học từ ảnh đã đăng» from a website: walk it, save the photos of the last `years` years, learn.
+fn op_learn_web(app: &Arc<App>, url: String, years: u32, profile: String) -> Result<PublishedResult, String> {
+    let on_step = emitter(app, None);
+    app.card_cancel.store(false, Ordering::SeqCst);
+    let dir = app.data_dir.join("anh-da-dang").join(rawpick_core::webref::site_folder(&url));
+    let lim = rawpick_core::webref::Limits::default();
+    let crawl = rawpick_core::webref::crawl(&url, rawpick_core::webref::years_ago(years.clamp(1, 10)), &dir, &lim, &|d, n, w| on_step(d, n, w), &app.card_cancel).map_err(|e| format!("{e:#}"))?;
+    learn_published_dir(app, &dir, &profile, Some(crawl))
+}
+
+/// «Học từ ảnh đã đăng» from a folder (Facebook albums saved by Sơn).
+fn op_learn_published(app: &Arc<App>, path: String, profile: String) -> Result<PublishedResult, String> {
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(format!("Không tìm thấy thư mục {path}"));
+    }
+    app.card_cancel.store(false, Ordering::SeqCst);
+    learn_published_dir(app, &dir, &profile, None)
+}
+
+/// «Chuyển định dạng thư mục»: every picture of a folder into «<folder>_JPG» (or PNG…).
+/// How often live mode looks at the folders, and how long a folder must stay unchanged (a
+/// card copy or Wi-Fi transfer finished) before its new photos are analysed.
+const LIVE_LOOK_SECS: u64 = 4;
+const LIVE_QUIET_SECS: u64 = 3;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Turn live mode on or off; `path` also sets the folder to watch (it may still be empty).
+fn op_set_live(app: &Arc<App>, id: u32, on: bool, path: Option<String>) -> Result<SessionMeta, String> {
+    let mut map = app.sessions.lock().unwrap();
+    let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
+    if let Some(p) = path {
+        let p = PathBuf::from(p);
+        if !p.is_dir() {
+            return Err(format!("Không tìm thấy thư mục {}", p.display()));
+        }
+        if s.sources != [p.clone()] {
+            if matches!(s.phase, Phase::Waiting | Phase::Analyzing | Phase::Exporting) {
+                return Err("Phiên này đang chạy, đợi xong hoặc bấm Dừng".into());
+            }
+            s.overrides.clear();
+            s.crops.clear();
+            s.sent.clear();
+            s.items.clear();
+            s.verdicts.clear();
+            s.phase = Phase::Empty;
+            s.error = None;
+            s.live_sig = None;
+            s.name = folder_name(&p);
+            s.source = Some(p.clone());
+            s.sources = vec![p];
+        }
+    }
+    if on && s.source.is_none() {
+        return Err("Chọn thư mục ảnh của sự kiện trước".into());
+    }
+    if on && s.sources.iter().all(|p| pipeline::is_single_photo(p)) {
+        return Err("Chế độ trực tiếp theo dõi một thư mục, mà phiên này chỉ có ảnh lẻ. Bấm «● Theo dõi thư mục trực tiếp…» ở một phiên mới.".into());
+    }
+    s.live = on;
+    s.live_seen = None;
+    s.live_note = on.then(|| "Đang chờ ảnh mới vào thư mục".to_string());
+    s.live_at = on.then(now_secs);
+    let m = meta(s);
+    app.save_sessions(&map);
+    drop(map);
+    sessions_changed(app);
+    Ok(m)
+}
+
+fn op_set_post(app: &Arc<App>, path: Option<String>, auto: Option<bool>, long_side: Option<u32>) -> AppInfo {
+    {
+        let mut g = app.global.lock().unwrap();
+        if let Some(p) = path {
+            g.post.dir = (!p.is_empty()).then(|| PathBuf::from(p));
+        }
+        if let Some(a) = auto {
+            g.post.auto = a;
+        }
+        if let Some(l) = long_side {
+            g.post.opts.long_side = l;
+        }
+    }
+    app.save_global();
+    op_app_info(app)
+}
+
+#[derive(Serialize)]
+struct PostResult {
+    report: rawpick_core::post::PostReport,
+    /// Shareable link when the Drive app tells us the folder's id.
+    link: Option<String>,
+}
+
+/// «Đăng nhanh»: every pick not sent yet, as a light JPEG ready to post, into
+/// `<posting folder>/<show> - dang ngay`.
+fn op_post_new(app: &Arc<App>, id: u32) -> Result<PostResult, String> {
+    let (dir, opts) = {
+        let g = app.global.lock().unwrap();
+        (g.post.dir.clone().or(g.drive_dir.clone()), g.post.opts)
+    };
+    let dir = dir.ok_or("Chọn thư mục để gửi ảnh đăng (thư mục Google Drive) trước")?;
+    if !dir.is_dir() {
+        return Err(format!("Không thấy thư mục {}. App Google Drive đã mở và đăng nhập chưa?", dir.display()));
+    }
+    let (out, idxs, shots, cancel) = {
+        let mut map = app.sessions.lock().unwrap();
+        let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
+        if s.posting {
+            return Err("Đang gửi ảnh, đợi chút".into());
+        }
+        let src = s.source.clone().ok_or("Phiên chưa có thư mục")?;
+        let idxs = unsent(s);
+        let shots: Vec<rawpick_core::post::Shot> = idxs
+            .iter()
+            .map(|&i| {
+                let it = &s.items[i];
+                let a = it.analysis.as_ref();
+                rawpick_core::post::Shot { files: it.files.clone(), time: a.and_then(|a| a.time), crop: a.and_then(|a| a.crop).and_then(rawpick_core::crop::clean) }
+            })
+            .collect();
+        s.posting = !shots.is_empty();
+        let out = dir.join(format!("{}{}", folder_name(&src), rawpick_core::post::POST_SUFFIX));
+        (out, idxs, shots, Arc::new(AtomicBool::new(false)))
+    };
+    if shots.is_empty() {
+        return Ok(PostResult { report: rawpick_core::post::PostReport { dir: out.clone(), ..Default::default() }, link: drive_link(&out) });
+    }
+    sessions_changed(app);
+    let on_step = emitter(app, Some(id));
+    let step = |n: usize, t: usize| on_step(n, t, "Đang gửi ảnh đăng nhanh");
+    let res = rawpick_core::post::post(&shots, &out, &opts, &step, &cancel).map_err(|e| format!("{e:#}"));
+    {
+        let mut map = app.sessions.lock().unwrap();
+        if let Some(s) = map.get_mut(&id) {
+            s.posting = false;
+            if let Ok(r) = &res {
+                for &k in &r.done {
+                    if let Some(it) = s.items.get(idxs[k]) {
+                        s.sent.insert(it.path.display().to_string());
+                    }
+                }
+            }
+        }
+        app.save_sessions(&map);
+    }
+    sessions_changed(app);
+    let report = res?;
+    Ok(PostResult { link: drive_link(&out), report })
+}
+
+/// What a session's folders hold, as one signature (single photos don't grow).
+fn live_signature(sources: &[PathBuf], recursive: bool) -> Option<rawpick_core::post::Signature> {
+    let mut all: Option<rawpick_core::post::Signature> = None;
+    for d in sources.iter().filter(|p| p.is_dir()) {
+        let s = rawpick_core::post::signature(d, recursive)?;
+        let a = all.get_or_insert_with(Default::default);
+        a.files += s.files;
+        a.bytes += s.bytes;
+        a.newest = a.newest.max(s.newest);
+    }
+    all
+}
+
+/// One look of live mode: analyse sessions whose folder got new photos (and has settled), then
+/// send the new picks when «Tự gửi» is on.
+fn live_tick(app: &Arc<App>) {
+    let todo: Vec<(u32, Vec<PathBuf>, bool, Option<rawpick_core::post::Signature>, Option<rawpick_core::post::Signature>)> = {
+        let map = app.sessions.lock().unwrap();
+        map.values()
+            .filter(|s| s.live && !s.posting && matches!(s.phase, Phase::Ready | Phase::Empty | Phase::Failed))
+            .map(|s| (s.id, s.sources.clone(), s.prefs.recursive, s.live_sig, s.live_seen))
+            .collect()
+    };
+    for (id, sources, recursive, analysed, seen) in todo {
+        let Some(now) = live_signature(&sources, recursive) else { continue };
+        let go = rawpick_core::post::ready_to_analyse(now, analysed, seen, LIVE_QUIET_SECS);
+        let before = {
+            let mut map = app.sessions.lock().unwrap();
+            let Some(s) = map.get_mut(&id) else { continue };
+            s.live_seen = Some(now);
+            s.items.len()
+        };
+        if !go {
+            continue;
+        }
+        let res = op_analyze(app, id, None, None, false);
+        let picked_new = {
+            let mut map = app.sessions.lock().unwrap();
+            let Some(s) = map.get_mut(&id) else { continue };
+            s.live_sig = Some(now);
+            s.live_at = Some(now_secs());
+            let fresh = unsent(s).len();
+            s.live_note = Some(match &res {
+                Ok(_) => format!("{} ảnh mới đã lọc · {} ảnh chọn chưa gửi", s.items.len().saturating_sub(before), fresh),
+                Err(e) => e.clone(),
+            });
+            fresh
+        };
+        let auto = app.global.lock().unwrap().post.auto;
+        if res.is_ok() && auto && picked_new > 0 {
+            let r = op_post_new(app, id);
+            let mut map = app.sessions.lock().unwrap();
+            if let Some(s) = map.get_mut(&id) {
+                s.live_at = Some(now_secs());
+                s.live_note = Some(match r {
+                    Ok(r) if r.report.errors.is_empty() => format!("Đã tự gửi {} ảnh mới lên thư mục đăng", r.report.done.len()),
+                    Ok(r) => format!("Đã gửi {} ảnh, {} ảnh lỗi: {}", r.report.done.len(), r.report.errors.len(), r.report.errors[0]),
+                    Err(e) => format!("Chưa gửi được: {e}"),
+                });
+            }
+        }
+        app.emit("session-updated", id);
+        sessions_changed(app);
+    }
+}
+
+fn op_convert_folder(app: &Arc<App>, path: String, format: rawpick_core::convert::Format, quality: u8) -> Result<rawpick_core::convert::ConvertReport, String> {
+    let src = PathBuf::from(&path);
+    if !src.is_dir() {
+        return Err(format!("Không tìm thấy thư mục {path}"));
+    }
+    let out = rawpick_core::convert::default_out(&src, format);
+    let on_step = emitter(app, None);
+    let what = format!("Đang chuyển ảnh sang {}", format.ext().to_uppercase());
+    app.card_cancel.store(false, Ordering::SeqCst);
+    rawpick_core::convert::convert_folder(&src, &out, format, quality, &|d, n| on_step(d, n, &what), &app.card_cancel).map_err(|e| format!("{e:#}"))
 }
 
 #[derive(Serialize)]
@@ -1860,13 +2329,27 @@ fn op_copy_card(app: &Arc<App>, card: String, dest: String, backup: Option<Strin
 }
 
 /// Copy the photos starred on the camera straight from a folder or the memory card, without
-/// waiting for the AI.
-fn op_copy_starred(app: &Arc<App>, source: String, dest: String, min_stars: u8) -> Result<ingest::StarCopy, String> {
+/// waiting for the AI. With `id`, the photos of that session (all its folders and single photos).
+fn op_copy_starred(app: &Arc<App>, id: Option<u32>, source: Option<String>, dest: String, min_stars: u8) -> Result<ingest::StarCopy, String> {
     let app = app.clone();
     (move || {
-        let (src, dst) = (PathBuf::from(&source), PathBuf::from(&dest));
-        if !src.is_dir() {
-            return Err(format!("Không tìm thấy thư mục {source}"));
+        let shots: Option<(PathBuf, Vec<(PathBuf, Vec<PathBuf>)>)> = match id {
+            Some(id) => {
+                let map = app.sessions.lock().unwrap();
+                let s = map.get(&id).ok_or("Phiên đã đóng")?;
+                let home = s.source.clone().ok_or("Phiên chưa có thư mục")?;
+                Some((home, s.items.iter().map(|it| (it.path.clone(), it.files.clone())).collect()))
+            }
+            None => None,
+        };
+        let src = match (&shots, &source) {
+            (Some((home, _)), _) => home.clone(),
+            (None, Some(p)) => PathBuf::from(p),
+            (None, None) => return Err("Thiếu thư mục ảnh".into()),
+        };
+        let dst = PathBuf::from(&dest);
+        if shots.is_none() && !src.is_dir() {
+            return Err(format!("Không tìm thấy thư mục {}", src.display()));
         }
         if !dst.is_dir() {
             return Err(format!("Không tìm thấy thư mục {dest}"));
@@ -1877,7 +2360,12 @@ fn op_copy_starred(app: &Arc<App>, source: String, dest: String, min_stars: u8) 
         app.card_cancel.store(false, Ordering::SeqCst);
         let on_step = emitter(&app, None);
         on_step(0, 0, "Đang đọc số sao trên ảnh");
-        let r = ingest::copy_starred(&src, &dst, min_stars, &|n, t| on_step(n, t, "Đang chép ảnh gắn sao"), &app.card_cancel).map_err(|e| format!("{e:#}"));
+        let step = |n: usize, t: usize| on_step(n, t, "Đang chép ảnh gắn sao");
+        let r = match &shots {
+            Some((_, groups)) => ingest::copy_starred_shots(groups, &src, &dst, min_stars, &step, &app.card_cancel),
+            None => ingest::copy_starred(&src, &dst, min_stars, &step, &app.card_cancel),
+        }
+        .map_err(|e| format!("{e:#}"));
         app.card_busy.store(false, Ordering::SeqCst);
         r
     })()
@@ -2018,7 +2506,23 @@ struct Args {
     min_stars: Option<u8>,
     person: Option<u32>,
     idxs: Option<Vec<usize>>,
+    /// Folders and single photos to open in a session.
+    sources: Option<Vec<String>>,
+    /// With `sources`: add them to what the session holds instead of replacing it.
+    add: bool,
     other: Option<u32>,
+    url: Option<String>,
+    years: Option<u32>,
+    format: Option<rawpick_core::convert::Format>,
+    quality: Option<u8>,
+    yes_live: Option<bool>,
+    auto: Option<bool>,
+    long_side: Option<u32>,
+    settings: Option<rawpick_core::retouch::Settings>,
+    presets: Option<serde_json::Value>,
+    draft: bool,
+    /// «Chỉnh ảnh» zoomed in: the untouched photo instead of the edit.
+    before: bool,
 }
 
 fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
@@ -2040,7 +2544,7 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "get_session" => json(op_get_session(app, need(a.id, "id")?)?),
         "save_prefs" => json(op_save_prefs(app, a.id, need(a.prefs, "prefs")?)),
         "profile_info" => json(op_profile_info(app, need(a.name, "name")?)),
-        "analyze" => json(op_analyze(app, need(a.id, "id")?, a.source)?),
+        "analyze" => json(op_analyze(app, need(a.id, "id")?, a.source, a.sources, a.add)?),
         "set_decision" => json(op_set_decision(app, need(a.id, "id")?, need(a.idx, "idx")?, a.decision)?),
         "set_decisions" => json(op_set_decisions(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, a.decision)?),
         "train" => json(op_train(app, need(a.id, "id")?)?),
@@ -2050,6 +2554,13 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "set_drive_dir" => json(op_set_folder(app, "drive", a.path)?),
         "set_sync_dir" => json(op_set_folder(app, "sync", a.path)?),
         "learn_show" => json(op_learn_show(app, need(a.path, "path")?, need(a.name, "name")?)?),
+        "learn_web" => json(op_learn_web(app, need(a.url, "url")?, a.years.unwrap_or(2), need(a.name, "name")?)?),
+        "learn_published" => json(op_learn_published(app, need(a.path, "path")?, need(a.name, "name")?)?),
+        "set_live" => json(op_set_live(app, need(a.id, "id")?, need(a.yes_live, "yes_live")?, a.path)?),
+        "post_new" => json(op_post_new(app, need(a.id, "id")?)?),
+        "set_post" => json(op_set_post(app, a.path, a.auto, a.long_side)),
+        "convert_folder" => json(op_convert_folder(app, need(a.path, "path")?, need(a.format, "format")?, a.quality.unwrap_or(rawpick_core::convert::DEFAULT_QUALITY))?),
+        "lock_profile" => json(op_lock_profile(app, need(a.name, "name")?, need(a.yes, "yes")?)),
         "self_tune" => json(op_self_tune(app, need(a.name, "name")?)?),
         "learn_pair" => json(op_learn_pair(app, need(a.id, "id")?, need(a.other, "other")?, need(a.name, "name")?)?),
         "gather_selected" => json(op_gather_selected(app, need(a.id, "id")?, need(a.sub, "sub")?)?),
@@ -2058,7 +2569,7 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "copy_card" => json(op_copy_card(app, need(a.card, "card")?, need(a.dest, "dest")?, a.backup)?),
         "cancel" => json(op_cancel(app, a.id)),
         "set_crop" => json(op_set_crop(app, need(a.id, "id")?, need(a.idx, "idx")?, a.crop)?),
-        "copy_starred" => json(op_copy_starred(app, need(a.source, "source")?, need(a.dest, "dest")?, a.min_stars.unwrap_or(1))?),
+        "copy_starred" => json(op_copy_starred(app, a.id, a.source, need(a.dest, "dest")?, a.min_stars.unwrap_or(1))?),
         "learn_stars" => json(op_learn_stars(app, need(a.id, "id")?, a.min_stars.unwrap_or(1))?),
         "key_people" => json(op_key_people(app)),
         "add_key_person" => json(op_add_key_person(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, a.name.as_deref().unwrap_or(""), a.person)?),
@@ -2067,6 +2578,21 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "set_mark" => json(op_set_mark(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, &need(a.mark, "mark")?, a.yes)?),
         "set_eyes" => json(op_set_eyes(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, a.open)?),
         "big_preview" => json(op_big_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.full)?),
+        "retouch_info" => json(retouch_ui::op_info(app)),
+        "retouch_preview" => json(retouch_ui::op_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), a.draft)?),
+        "retouch_detail" => json(retouch_ui::op_detail(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), need(a.crop, "crop")?, a.long_side.unwrap_or(2000), a.before)?),
+        "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
+        "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95))?),
+        "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
+        "retouch_learn_look" => json(retouch_ui::op_learn_look(app, &need(a.source, "source")?, &need(a.dest, "dest")?, &need(a.name, "name")?)?),
+        "retouch_import_look" => json(retouch_ui::op_import_look(app, &need(a.path, "path")?)?),
+        "retouch_learn_style" => json(retouch_ui::op_learn_style(app, &need(a.path, "path")?, &need(a.name, "name")?)?),
+        "retouch_learn_style_from" => json(retouch_ui::op_learn_style_from(app, need(a.id, "id")?, need(a.idx, "idx")?, &need(a.name, "name")?)?),
+        "retouch_prefetch" => json(retouch_ui::op_prefetch(app, need(a.id, "id")?, need(a.idxs, "idxs")?)?),
+        "retouch_auto" => json(retouch_ui::op_auto(app, need(a.id, "id")?, need(a.idx, "idx")?)?),
+        "retouch_style_sliders" => json(retouch_ui::op_style_sliders(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default())?),
+        "retouch_export_preset" => json(retouch_ui::op_export_preset(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), &need(a.path, "path")?, &need(a.name, "name")?)?),
+        "retouch_delete_look" => json(retouch_ui::op_delete_look(app, &need(a.name, "name")?)?),
         "list_dir" => json(web::list_dir(a.path.as_deref())?),
         "open_path" => {
             let p = need(a.path, "path")?;
@@ -2123,10 +2649,13 @@ fn main() {
             for s in saved {
                 let mut x = Session::new(s.id, s.prefs.upgrade());
                 x.name = s.name;
+                x.sources = if s.sources.is_empty() { s.source.iter().cloned().collect() } else { s.sources };
                 x.source = s.source;
                 x.overrides = s.overrides;
                 x.crops = s.crops;
                 x.last_export = s.last_export;
+                x.live = s.live;
+                x.sent = s.sent;
                 sessions.insert(x.id, x);
             }
             let next = sessions.keys().max().map(|m| m + 1).unwrap_or(1);
@@ -2148,12 +2677,35 @@ fn main() {
                 share_due: Mutex::new(Default::default()),
             });
             app_state.load_eyes();
+            {
+                // CLIP (176 MB) is not in the installer: fetched once into the data folder, then
+                // used for every analysis from then on (older shows get it from their thumbnails).
+                let a = app_state.clone();
+                std::thread::spawn(move || {
+                    let dir = a.data_dir.join("models");
+                    match rawpick_core::clip::fetch(&dir, &|_, _| {}) {
+                        Ok(p) => {
+                            if let Err(e) = a.analyzer.lock().unwrap().load_clip(&p) {
+                                eprintln!("CLIP: {e:#}");
+                            }
+                        }
+                        Err(e) => eprintln!("CLIP: {e:#}"),
+                    }
+                });
+            }
             *app_state.keys.lock().unwrap() = rawpick_core::keypeople::KeyBook::load(&app_state.data_dir.join(KEYS_FILE));
             {
                 let a = app_state.clone();
                 std::thread::spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_secs(150));
                     a.flush_shared();
+                });
+            }
+            {
+                let a = app_state.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(LIVE_LOOK_SECS));
+                    live_tick(&a);
                 });
             }
             let _ = app_state.handle.set(app.handle().clone());
@@ -2231,6 +2783,119 @@ mod tests {
         let a = app.clone();
         let r = within(10, move || dispatch(&a, "self_tune", serde_json::json!({ "name": "Sự kiện chung" }))).unwrap();
         assert!(r["tuned"].is_null(), "{r}");
+        // Published photos from a folder (Facebook albums saved by Sơn): learned as looks only.
+        let a = app.clone();
+        let path = picks.display().to_string();
+        let r = within(60, move || dispatch(&a, "learn_published", serde_json::json!({ "path": path, "name": "Sự kiện chung" }))).unwrap();
+        assert!(r["photos"].as_u64().unwrap() >= 1, "{r}");
+        // A folder changed to PNG next to itself; the originals stay.
+        let a = app.clone();
+        let path = show.display().to_string();
+        let r = within(60, move || dispatch(&a, "convert_folder", serde_json::json!({ "path": path, "format": "png" }))).unwrap();
+        assert!(r["converted"].as_u64().unwrap() >= 6, "{r}");
+        assert!(d.join("show_PNG").join("IMG_0.png").exists() && show.join("IMG_0.JPG").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn live_mode_analyses_new_photos_and_sends_each_pick_once() {
+        let d = std::env::temp_dir().join(format!("rawpick-app-test-{}", rand_u32()));
+        let show = d.join("Le tot nghiep");
+        let drive = d.join("drive");
+        std::fs::create_dir_all(&show).unwrap();
+        std::fs::create_dir_all(&drive).unwrap();
+        let app = test_app(&d.join("data"));
+        let id = dispatch(&app, "new_session", serde_json::json!({})).unwrap()["id"].as_u64().unwrap();
+        dispatch(&app, "set_post", serde_json::json!({ "path": drive.display().to_string(), "auto": false })).unwrap();
+        let m = dispatch(&app, "set_live", serde_json::json!({ "id": id, "yesLive": true, "path": show.display().to_string() })).unwrap();
+        assert!(m["live"].as_bool().unwrap(), "{m}");
+        // Photos copied in a while ago (a finished card copy).
+        let put = |i: u32| {
+            let img = image::RgbImage::from_fn(640, 480, |x, y| image::Rgb([((x * (i + 2)) % 256) as u8, ((y * 3 + i * 50) % 256) as u8, 120]));
+            let p = show.join(format!("IMG_{i}.JPG"));
+            std::fs::write(&p, metrics::encode_jpeg(&img, 90).unwrap()).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30)).unwrap();
+        };
+        let photos = |app: &Arc<App>| dispatch(app, "get_session", serde_json::json!({ "id": id })).map(|v| v["photos"].as_array().unwrap().len()).unwrap_or(0);
+        live_tick(&app);
+        assert_eq!(photos(&app), 0, "empty folder: nothing to do");
+        for i in 0..3 {
+            put(i);
+        }
+        live_tick(&app);
+        assert_eq!(photos(&app), 0, "first look: wait until the folder settles");
+        let a = app.clone();
+        within(60, move || {
+            live_tick(&a);
+            Ok::<_, String>(())
+        })
+        .unwrap();
+        assert_eq!(photos(&app), 3);
+        dispatch(&app, "set_decisions", serde_json::json!({ "id": id, "idxs": [0, 1, 2], "decision": { "kind": "rejected", "reason": "low-score" } })).unwrap();
+        dispatch(&app, "set_decisions", serde_json::json!({ "id": id, "idxs": [0, 2], "decision": { "kind": "selected" } })).unwrap();
+        let r = dispatch(&app, "post_new", serde_json::json!({ "id": id })).unwrap();
+        assert_eq!(r["report"]["done"].as_array().unwrap().len(), 2, "{r}");
+        let out = drive.join("Le tot nghiep - dang ngay");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+        let r = dispatch(&app, "post_new", serde_json::json!({ "id": id })).unwrap();
+        assert_eq!(r["report"]["done"].as_array().unwrap().len(), 0, "never sent twice");
+        // One more photo arrives: analysed on the next looks, the earlier choices stay.
+        put(3);
+        live_tick(&app);
+        let a = app.clone();
+        within(60, move || {
+            live_tick(&a);
+            Ok::<_, String>(())
+        })
+        .unwrap();
+        assert_eq!(photos(&app), 4);
+        let m = dispatch(&app, "list_sessions", serde_json::json!({})).unwrap();
+        assert_eq!(m[0]["sent"].as_u64(), Some(2), "{m}");
+        assert!(show.join("IMG_0.JPG").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_session_holds_folders_and_single_photos() {
+        let d = std::env::temp_dir().join(format!("rawpick-app-test-{}", rand_u32()));
+        let (cam1, cam2, le) = (d.join("Le cuoi/Cam1"), d.join("Le cuoi/Cam2"), d.join("Anh le"));
+        for (i, dir) in [&cam1, &cam1, &cam2, &le, &le, &le].into_iter().enumerate() {
+            std::fs::create_dir_all(dir).unwrap();
+            let img = image::RgbImage::from_fn(320, 240, |x, y| image::Rgb([((x * (i as u32 + 1)) % 256) as u8, ((y + i as u32 * 30) % 256) as u8, 90]));
+            std::fs::write(dir.join(format!("IMG_{i}.JPG")), metrics::encode_jpeg(&img, 90).unwrap()).unwrap();
+        }
+        std::fs::write(le.join("ghi chu.txt"), b"x").unwrap();
+        let app = test_app(&d.join("data"));
+        let a = app.clone();
+        let (c1, c2, l) = (cam1.display().to_string(), cam2.display().to_string(), le.clone());
+        within(120, move || {
+            let id = dispatch(&a, "new_session", serde_json::Value::Null).unwrap()["id"].clone();
+            // Two folders dropped together: one session.
+            let v = dispatch(&a, "analyze", serde_json::json!({ "id": id, "sources": [c1, c2] })).unwrap();
+            assert_eq!(v["photos"].as_array().unwrap().len(), 3);
+            assert_eq!(v["meta"]["name"], "Cam1 + 1 thư mục");
+            assert_eq!(v["meta"]["source"].as_str(), Some(c1.as_str()), "exports go next to the first folder");
+            dispatch(&a, "set_decisions", serde_json::json!({ "id": id, "idxs": [0], "decision": { "kind": "selected" } })).unwrap();
+            // Two single photos (and a file that is no photo) added: the choice made stays.
+            let pick = |n: &str| l.join(n).display().to_string();
+            let v = dispatch(&a, "analyze", serde_json::json!({ "id": id, "sources": [pick("IMG_3.JPG"), pick("IMG_5.JPG"), pick("ghi chu.txt")], "add": true })).unwrap();
+            assert_eq!(v["photos"].as_array().unwrap().len(), 5, "{}", v["meta"]);
+            assert_eq!(v["meta"]["name"], "Cam1 + 1 thư mục, 2 ảnh");
+            assert_eq!(v["meta"]["sources"].as_array().unwrap().iter().filter(|s| s["photo"] == true).count(), 2);
+            assert!(v["verdicts"].as_array().unwrap().iter().any(|x| x["overridden"] == true), "hand-made choice kept");
+            // Reopened after a restart: the same five, from the cache.
+            let v = dispatch(&a, "analyze", serde_json::json!({ "id": id })).unwrap();
+            assert_eq!((v["photos"].as_array().unwrap().len(), v["timing"]["from_cache"].as_u64()), (5, Some(5)));
+            // Only single photos: named after their folder, exported next to it.
+            let id2 = dispatch(&a, "new_session", serde_json::Value::Null).unwrap()["id"].clone();
+            let v = dispatch(&a, "analyze", serde_json::json!({ "id": id2, "sources": [pick("IMG_4.JPG")] })).unwrap();
+            assert_eq!(v["meta"]["name"], "Anh le (1 ảnh lẻ)");
+            assert_eq!(v["meta"]["source"].as_str(), Some(l.display().to_string().as_str()));
+            let e = dispatch(&a, "set_live", serde_json::json!({ "id": id2, "yesLive": true })).unwrap_err();
+            assert!(e.contains("chỉ có ảnh lẻ"), "live mode needs a folder: {e}");
+            assert!(dispatch(&a, "analyze", serde_json::json!({ "id": id2, "sources": [pick("ghi chu.txt")] })).is_err());
+        });
         let _ = std::fs::remove_dir_all(&d);
     }
 

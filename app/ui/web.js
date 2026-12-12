@@ -131,6 +131,8 @@
 
   // ------------------------------------------------------------- the Tauri API the page uses
   window.__TAURI__ = {
+    // In a browser only folders can be picked (no single photos).
+    web: true,
     core: {
       invoke: (cmd, args) => (cmd === "call" ? api(args.cmd, args.args) : api(cmd, args)),
       convertFileSrc: (p) => (demo ? p : "/file?p=" + encodeURIComponent(p)),
@@ -155,7 +157,11 @@
   const drop = document.getElementById("drop");
   if (drop) {
     drop.querySelector("strong").textContent = "Bấm để chọn thư mục ảnh";
-    drop.querySelector("small").textContent = "thư mục trên máy tính chạy SonVu Raw Pick · mỗi thư mục một phiên · RAW và JPEG";
+    drop.querySelector("small").textContent = "thư mục trên máy tính chạy SonVu Raw Pick · thêm thư mục khác vào phiên bằng «+ Thư mục…» · RAW và JPEG";
+  }
+  for (const id of ["btnPickPhotos", "btnPickMainPhotos"]) {
+    const b = document.getElementById(id);
+    if (b) b.hidden = true;
   }
   const big = document.querySelector("#empty .big");
   if (big) big.textContent = "Chọn thư mục ảnh sự kiện trên máy tính.";

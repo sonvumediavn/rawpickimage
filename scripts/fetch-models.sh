@@ -102,3 +102,7 @@ fi
 # Mô hình thẩm mỹ NIMA MobileNet (Apache-2.0, idealo/image-quality-assessment, chuyển sang ONNX),
 # 13 MB, nằm sẵn trong git: chấm "đẹp tổng thể" của cả bức ảnh.
 test -s models/nima_mobilenet_aesthetic.onnx || { echo "thiếu models/nima_mobilenet_aesthetic.onnx" >&2; exit 1; }
+# Lưới 478 điểm mặt + 52 số đo nét mặt của MediaPipe (Apache-2.0), đổi từ face_landmarker.task, có sẵn trong git.
+for f in models/face_mesh_mediapipe.onnx models/face_blendshapes_mediapipe.onnx; do
+  test -s "$f" || { echo "thiếu $f" >&2; exit 1; }
+done

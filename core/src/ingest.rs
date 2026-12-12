@@ -94,6 +94,12 @@ pub struct StarCopy {
 /// quick when photos are needed at once. Originals are never touched.
 pub fn copy_starred(source: &Path, dest: &Path, min_stars: u8, progress: &(dyn Fn(usize, usize) + Sync), cancel: &AtomicBool) -> Result<StarCopy> {
     let groups = crate::analyze::collect_with(source, true, true)?;
+    copy_starred_shots(&groups, source, dest, min_stars, progress, cancel)
+}
+
+/// Like [`copy_starred`], for shots already found (a session that holds several folders or
+/// single photos); `source` names the copy folder.
+pub fn copy_starred_shots(groups: &[(PathBuf, Vec<PathBuf>)], source: &Path, dest: &Path, min_stars: u8, progress: &(dyn Fn(usize, usize) + Sync), cancel: &AtomicBool) -> Result<StarCopy> {
     let name = source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Anh".into());
     let out = dest.join(format!("{name}{STAR_SUFFIX}"));
     let mut r = StarCopy { out_dir: out.clone(), photos: groups.len(), ..Default::default() };

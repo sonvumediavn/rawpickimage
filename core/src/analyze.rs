@@ -76,6 +76,11 @@ pub struct Analysis {
     /// Sơn's crop for export (set by the app from the session, never cached).
     #[serde(skip)]
     pub crop: Option<crate::crop::Rect>,
+    /// How the photo looks to CLIP ([`crate::clip`]): taste learning, LAION beauty, kind of
+    /// scene. Empty without the CLIP model (it is downloaded once) or for older analyses until
+    /// they are topped up from the thumbnail.
+    #[serde(default, with = "crate::visual::hex", skip_serializing_if = "Vec::is_empty")]
+    pub clip: Vec<i8>,
     /// What the image model sees: likeliest ImageNet classes as (class, percent).
     #[serde(default)]
     pub objects: Vec<(u16, u8)>,
@@ -98,10 +103,44 @@ pub struct Analyzer {
     pub pose: Option<crate::pose::PoseModel>,
     #[cfg(feature = "faces")]
     pub beauty: Option<crate::aesthetic::AestheticModel>,
+    #[cfg(feature = "faces")]
+    pub mesh: Option<crate::mesh::MeshModel>,
+    #[cfg(feature = "faces")]
+    pub clip: Option<crate::clip::ClipModel>,
     pub thumbs_dir: Option<PathBuf>,
 }
 
 impl Analyzer {
+    /// Take the CLIP model (downloaded into the app's data folder) into use.
+    #[cfg(feature = "faces")]
+    pub fn load_clip(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.clip = Some(crate::clip::ClipModel::load(path)?);
+        Ok(())
+    }
+
+    /// CLIP is loaded.
+    pub fn has_clip(&self) -> bool {
+        #[cfg(feature = "faces")]
+        return self.clip.is_some();
+        #[cfg(not(feature = "faces"))]
+        false
+    }
+
+    /// An analysis from before CLIP (or before the model arrived): add the CLIP vector from its
+    /// thumbnail (480 px, plenty for CLIP's 224) instead of analysing the photo again.
+    pub fn top_up_clip(&self, a: &mut Analysis) -> bool {
+        #[cfg(feature = "faces")]
+        if let (Some(m), true) = (&self.clip, a.clip.is_empty()) {
+            let img = a.thumb.as_ref().and_then(|t| image::open(t).ok()).map(|i| i.to_rgb8());
+            if let Some(e) = img.and_then(|i| m.embed(&i).ok()) {
+                a.clip = e;
+                return true;
+            }
+        }
+        let _ = a;
+        false
+    }
+
     /// `face_model` is the YuNet file; the image model ([`crate::visual::MODEL`]) is looked
     /// for in the same folder.
     pub fn new(face_model: Option<&Path>, thumbs_dir: Option<PathBuf>) -> (Self, Option<String>) {
@@ -139,7 +178,8 @@ impl Analyzer {
                 .map(|d| d.join(crate::aesthetic::MODEL))
                 .filter(|p| p.exists())
                 .and_then(|p| crate::aesthetic::AestheticModel::load(&p).ok());
-            (Self { faces: det, visual, eyes, ids, pose, beauty, thumbs_dir }, warn)
+            let mesh = face_model.and_then(|p| p.parent()).filter(|d| d.join(crate::mesh::MODEL).exists()).and_then(|d| crate::mesh::MeshModel::load(d).ok());
+            (Self { faces: det, visual, eyes, ids, pose, beauty, mesh, clip: None, thumbs_dir }, warn)
         }
         #[cfg(not(feature = "faces"))]
         {
@@ -180,8 +220,20 @@ impl Analyzer {
                 // also measured again on the full picture: eyes, sharpness and expression read on
                 // 40 pixels are guesses, on 120 they are facts.
                 people = match far_faces(path, &hi, &raw, det) {
-                    Some((big, raw2)) => faces::assess_with(&big, &Gray::from_rgb(&big), &raw2, self.eyes.as_ref(), self.ids.as_ref()),
-                    None => faces::assess_with(&hi, &ghi, &raw, self.eyes.as_ref(), self.ids.as_ref()),
+                    Some((big, raw2)) => {
+                        let mut p = faces::assess_with(&big, &Gray::from_rgb(&big), &raw2, self.eyes.as_ref(), self.ids.as_ref());
+                        if let Some(mm) = &self.mesh {
+                            read_mesh(mm, &big, &mut p);
+                        }
+                        p
+                    }
+                    None => {
+                        let mut p = faces::assess_with(&hi, &ghi, &raw, self.eyes.as_ref(), self.ids.as_ref());
+                        if let Some(mm) = &self.mesh {
+                            read_mesh(mm, &hi, &mut p);
+                        }
+                        p
+                    }
                 };
                 if let Some(pm) = &self.pose {
                     read_bodies(pm, &hi, &mut people);
@@ -243,6 +295,10 @@ impl Analyzer {
         let aesthetic = self.beauty.as_ref().and_then(|m| m.mean(&a640)).map(|m| (crate::aesthetic::to_score(m) * 10.0).round() / 10.0);
         #[cfg(not(feature = "faces"))]
         let aesthetic = None;
+        #[cfg(feature = "faces")]
+        let clip = self.clip.as_ref().and_then(|m| m.embed(&a640).ok()).unwrap_or_default();
+        #[cfg(not(feature = "faces"))]
+        let clip: Vec<i8> = vec![];
         let thumb = self.thumbs_dir.as_ref().and_then(|d| {
             let t = metrics::resize_long(&hi, 480);
             // Named after the file, not its position, so cached thumbnails stay right
@@ -286,6 +342,7 @@ impl Analyzer {
             stars: 0,
             protected: false,
             aesthetic,
+            clip,
             crop: None,
             key_faces: vec![],
         })
@@ -349,18 +406,41 @@ pub fn collect_with(dir: &Path, recursive: bool, skip_ours: bool) -> std::io::Re
             }
         }
     }
+    let mut out = group_shots(all, dir);
+    // The same photo copied into a subfolder (a set of picks Sơn copied out earlier): count it
+    // once, where it sits highest in the folder tree. Same file name and same size is a copy;
+    // an edited copy differs in size and stays.
+    out.sort_by_key(|(p, _)| (p.components().count(), p.clone()));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|(p, _)| {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        size == 0 || seen.insert((name, size))
+    });
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn stem_key(p: &Path) -> String {
+    p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Files of one shot (same folder + stem) together, with the file used for scoring first in
+/// each pair; files that are neither pictures nor XMP sidecars are left out.
+fn group_shots(all: Vec<PathBuf>, dir: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
     let mut groups: std::collections::BTreeMap<(PathBuf, String), Vec<PathBuf>> = Default::default();
     for p in all {
         let ext = preview::ext_of(&p);
         if !(preview::is_supported(&p) || ext == "xmp") {
             continue;
         }
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let stem = stem_key(&p);
         groups.entry((p.parent().unwrap_or(dir).to_path_buf(), stem)).or_default().push(p);
     }
     let mut out = vec![];
     for (_, mut files) in groups {
         files.sort();
+        files.dedup();
         // Prefer a JPEG twin for scoring (full-size, no container to parse), else the RAW.
         let jpeg = files.iter().find(|p| matches!(preview::ext_of(p).as_str(), "jpg" | "jpeg"));
         let raw = files.iter().find(|p| preview::is_raw(p));
@@ -369,8 +449,43 @@ pub fn collect_with(dir: &Path, recursive: bool, skip_ours: bool) -> std::io::Re
             out.push((main.clone(), files.clone()));
         }
     }
+    out
+}
+
+/// Shots of photos picked one by one (not a whole folder): each comes with its twins of the same
+/// name in its folder (RAW + JPEG, XMP), as a folder scan groups them, so an export still takes
+/// the RAW along. Files that are not pictures are left out. Sorted by path.
+pub fn collect_files(files: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    // Folder -> the stems picked there, and the picked files themselves.
+    let mut wanted: std::collections::BTreeMap<PathBuf, (std::collections::BTreeSet<String>, Vec<PathBuf>)> = Default::default();
+    for f in files.iter().filter(|f| f.is_file() && preview::is_supported(f)) {
+        let dir = f.parent().map(Path::to_path_buf).unwrap_or_default();
+        let e = wanted.entry(dir).or_default();
+        e.0.insert(stem_key(f));
+        e.1.push(f.clone());
+    }
+    let mut all = vec![];
+    for (dir, (stems, picked)) in wanted {
+        let before = all.len();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let p = e.path();
+                if !name.starts_with('.') && stems.contains(&stem_key(&p)) && p.is_file() {
+                    all.push(p);
+                }
+            }
+        }
+        // The picked files always count, even when the folder can't be listed.
+        for f in picked {
+            if !all[before..].contains(&f) {
+                all.push(f);
+            }
+        }
+    }
+    let mut out = group_shots(all, Path::new(""));
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    out
 }
 
 /// Re-decide the eyes in an analysed photo with Sơn's corrections (no pixels needed).
@@ -392,6 +507,31 @@ const CLOSE_FACE: f32 = 110.0;
 
 /// Body pose of the largest main faces ([`crate::pose`]), on the analysis image `img` (the
 /// faces' boxes are fractions, so any size of the same picture works).
+/// The face mesh on the largest main faces (mouth mid-word or twisted, eyes looking down), then
+/// the faces judged again with it.
+#[cfg(feature = "faces")]
+fn read_mesh(mm: &crate::mesh::MeshModel, img: &image::RgbImage, people: &mut People) {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let mut order: Vec<usize> = (0..people.faces.len()).filter(|&i| people.faces[i].main && !people.faces[i].small && people.faces[i].bbox[2] * w >= crate::mesh::MIN_FACE).collect();
+    if order.is_empty() {
+        return;
+    }
+    order.sort_by(|&a, &b| {
+        let ar = |i: usize| people.faces[i].bbox[2] * people.faces[i].bbox[3];
+        ar(b).total_cmp(&ar(a))
+    });
+    order.truncate(crate::mesh::MAX_FACES);
+    for i in order {
+        let f = &people.faces[i];
+        if let Some(s) = mm.measure(img, [f.bbox[0] * w, f.bbox[1] * h, f.bbox[2] * w, f.bbox[3] * h]) {
+            people.faces[i].shape = s.blend;
+            people.faces[i].lips = s.lips;
+        }
+    }
+    let faces = std::mem::take(&mut people.faces);
+    *people = faces::judge(faces, &crate::eyes::EyeBook::default(), None);
+}
+
 #[cfg(feature = "faces")]
 fn read_bodies(pm: &crate::pose::PoseModel, img: &image::RgbImage, people: &mut People) {
     let (w, h) = (img.width() as f32, img.height() as f32);
@@ -414,6 +554,10 @@ fn read_bodies(pm: &crate::pose::PoseModel, img: &image::RgbImage, people: &mut 
 /// Faces looked at again at most (the largest ones).
 #[cfg(feature = "faces")]
 const FAR_MAX: usize = 10;
+/// Side of one window in the mosaic the far faces are re-detected on (two by two make the
+/// detector's input).
+#[cfg(feature = "faces")]
+const MOSAIC_CELL: u32 = 320;
 
 /// Second look for wide shots where every face is small: find more far faces by detecting on
 /// nine overlapping windows of the picture, then decode the photo at about three times the size and re-detect
@@ -440,9 +584,11 @@ fn far_faces(path: &Path, hi: &image::RgbImage, raw: &[faces::RawFace], det: &fa
     }
     // More far faces (the speaker when only people in the audience were found).
     let mut found: Vec<faces::RawFace> = raw.to_vec();
+    // With FAR_MAX faces already found, only the largest FAR_MAX are looked at again anyway:
+    // the faces the windows would add are smaller still, so they would be dropped.
+    let spots: &[f32] = if raw.len() >= FAR_MAX { &[] } else { &[0.0, 0.3, 0.6] };
     // 3 × 3 overlapping windows, each 2/5 of the picture: the detector sees it ~2.5× closer.
     let (tw, th) = (w * 2 / 5, h * 2 / 5);
-    let spots = [0.0f32, 0.3, 0.6];
     for (x0, y0) in spots.iter().flat_map(|&a| spots.iter().map(move |&b| (((w as f32) * a) as u32, ((h as f32) * b) as u32))) {
         let (x0, y0) = (x0.min(w - tw), y0.min(h - th));
         let tile = image::imageops::crop_imm(hi, x0, y0, tw, th).to_image();
@@ -467,28 +613,82 @@ fn far_faces(path: &Path, hi: &image::RgbImage, raw: &[faces::RawFace], det: &fa
     found.truncate(FAR_MAX);
     let k = big.width() as f32 / w as f32;
     let (bw, bh) = (big.width() as f32, big.height() as f32);
-    let out = found
+    // A window twice the face around each face. Four windows share one detector run (a 2 × 2
+    // mosaic), so the face is as large there (half a window: ~160 px) as it was when each
+    // window had a run of its own: same landmarks, a quarter of the runs.
+    struct Win {
+        scaled: faces::RawFace,
+        x0: f32,
+        y0: f32,
+        scale: f32,
+    }
+    let wins: Vec<(Win, image::RgbImage)> = found
         .iter()
         .map(|f| {
             let scaled = faces::RawFace { x: f.x * k, y: f.y * k, w: f.w * k, h: f.h * k, score: f.score, lm: f.lm.map(|(a, b)| (a * k, b * k)) };
-            // Window around the face; the detector enlarges it, so the face fills it well.
-            let side = (scaled.w.max(scaled.h) * 4.0).max(160.0);
+            let side = (scaled.w.max(scaled.h) * 2.0).max(160.0);
             let (cx, cy) = (scaled.x + scaled.w / 2.0, scaled.y + scaled.h / 2.0);
-            let x0 = (cx - side / 2.0).clamp(0.0, (bw - side).max(0.0));
-            let y0 = (cy - side / 2.0).clamp(0.0, (bh - side).max(0.0));
-            let (cw, ch) = (side.min(bw - x0) as u32, side.min(bh - y0) as u32);
-            let crop = image::imageops::crop_imm(&big, x0 as u32, y0 as u32, cw.max(1), ch.max(1)).to_image();
-            det.detect(&crop, 0.5)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|g| faces::RawFace { x: g.x + x0, y: g.y + y0, w: g.w, h: g.h, score: g.score, lm: g.lm.map(|(a, b)| (a + x0, b + y0)) })
+            let x0 = (cx - side / 2.0).clamp(0.0, (bw - side).max(0.0)).floor();
+            let y0 = (cy - side / 2.0).clamp(0.0, (bh - side).max(0.0)).floor();
+            let (cw, ch) = ((side.min(bw - x0) as u32).max(1), (side.min(bh - y0) as u32).max(1));
+            let scale = MOSAIC_CELL as f32 / cw.max(ch) as f32;
+            let crop = image::imageops::crop_imm(&big, x0 as u32, y0 as u32, cw, ch).to_image();
+            let (nw, nh) = (((cw as f32 * scale).round() as u32).clamp(1, MOSAIC_CELL), ((ch as f32 * scale).round() as u32).clamp(1, MOSAIC_CELL));
+            let cell = metrics::resize(&crop, nw, nh);
+            (Win { scaled, x0, y0, scale }, cell)
+        })
+        .collect();
+    let mut out: Vec<faces::RawFace> = wins.iter().map(|(w, _)| w.scaled).collect();
+    for (n, chunk) in wins.chunks(4).enumerate() {
+        let mut mosaic = image::RgbImage::new(MOSAIC_CELL * 2, MOSAIC_CELL * 2);
+        for (j, (_, cell)) in chunk.iter().enumerate() {
+            image::imageops::replace(&mut mosaic, cell, ((j % 2) as u32 * MOSAIC_CELL) as i64, ((j / 2) as u32 * MOSAIC_CELL) as i64);
+        }
+        let seen = det.detect(&mosaic, 0.5).unwrap_or_default();
+        for (j, (win, _)) in chunk.iter().enumerate() {
+            let (ox, oy) = ((j % 2) as f32 * MOSAIC_CELL as f32, (j / 2) as f32 * MOSAIC_CELL as f32);
+            let back = |x: f32, y: f32| (win.x0 + (x - ox) / win.scale, win.y0 + (y - oy) / win.scale);
+            let s = &win.scaled;
+            let (cx, cy) = (s.x + s.w / 2.0, s.y + s.h / 2.0);
+            let cell = MOSAIC_CELL as f32;
+            let best = seen
+                .iter()
+                .filter(|g| {
+                    let (gx, gy) = (g.x + g.w / 2.0, g.y + g.h / 2.0);
+                    gx >= ox && gx < ox + cell && gy >= oy && gy < oy + cell
+                })
+                .map(|g| {
+                    let (x, y) = back(g.x, g.y);
+                    faces::RawFace { x, y, w: g.w / win.scale, h: g.h / win.scale, score: g.score, lm: g.lm.map(|(a, b)| back(a, b)) }
+                })
                 .min_by(|a, b| {
                     let d = |g: &faces::RawFace| (g.x + g.w / 2.0 - cx).powi(2) + (g.y + g.h / 2.0 - cy).powi(2);
                     d(a).total_cmp(&d(b))
                 })
-                .filter(|g| (g.x + g.w / 2.0 - cx).abs() < scaled.w.max(8.0) && (g.y + g.h / 2.0 - cy).abs() < scaled.h.max(8.0))
-                .unwrap_or(scaled)
-        })
-        .collect();
+                .filter(|g| (g.x + g.w / 2.0 - cx).abs() < s.w.max(8.0) && (g.y + g.h / 2.0 - cy).abs() < s.h.max(8.0));
+            if let Some(g) = best {
+                out[n * 4 + j] = g;
+            }
+        }
+    }
     Some((big, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_in_a_subfolder_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("261202_Le trao hoc bong Thai lan");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("HANU9600.JPG"), vec![1u8; 300]).unwrap();
+        std::fs::write(dir.path().join("HANU9601.JPG"), vec![1u8; 300]).unwrap();
+        std::fs::write(sub.join("HANU9600.JPG"), vec![1u8; 300]).unwrap();
+        // Edited after the copy: another photo.
+        std::fs::write(sub.join("HANU9601.JPG"), vec![1u8; 280]).unwrap();
+        let got: Vec<_> = collect(dir.path(), true).unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(got, vec![sub.join("HANU9601.JPG"), dir.path().join("HANU9600.JPG"), dir.path().join("HANU9601.JPG")]);
+    }
 }

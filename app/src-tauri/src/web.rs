@@ -19,6 +19,7 @@ const INDEX: &str = include_str!("../../ui/index.html");
 const STYLE: &str = include_str!("../../ui/style.css");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const WEB_JS: &str = include_str!("../../ui/web.js");
+const RETOUCH_JS: &str = include_str!("../../ui/retouch.js");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -637,6 +638,7 @@ fn handle(app: &Arc<App>, mut req: Request) {
             "/" | "/index.html" => Some((INDEX.replace("<script src=\"app.js\"></script>", "<script src=\"web.js\"></script>\n<script src=\"app.js\"></script>"), "text/html; charset=utf-8")),
             "/style.css" => Some((STYLE.to_string(), "text/css; charset=utf-8")),
             "/app.js" => Some((APP_JS.to_string(), "text/javascript; charset=utf-8")),
+            "/retouch.js" => Some((RETOUCH_JS.to_string(), "text/javascript; charset=utf-8")),
             "/web.js" => Some((WEB_JS.to_string(), "text/javascript; charset=utf-8")),
             _ => None,
         };
