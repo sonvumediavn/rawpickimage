@@ -54,6 +54,13 @@ pub struct Options {
     /// Picks made for posting (fanpage, website): one best photo of each scene, and no more than
     /// a post holds (`Settings::max_selected`, else [`POST_MAX`]). Replaces `per_subject`.
     pub for_post: bool,
+    /// Everyone who appears clearly in two photos or more keeps at least one photo (the best of
+    /// them), even past the one-per-scene rule; at most a tenth more photos (Cullr's "keeper of
+    /// everyone").
+    pub cover_everyone: bool,
+    /// Judge blur and darkness against the show itself: in a dark hall where every frame
+    /// measures soft and dark, only the frames clearly worse than the rest are rejected.
+    pub show_relative: bool,
     /// After each lesson the AI checks itself on the shows taught and puts the settings matching
     /// Sơn best into use (pick score, photos per subject…).
     pub self_tune: bool,
@@ -109,6 +116,8 @@ impl Default for Options {
             story: true,
             per_subject: true,
             for_post: true,
+            cover_everyone: true,
+            show_relative: true,
             self_tune: true,
             use_learned: true,
             ai_pick: true,

@@ -219,12 +219,24 @@ pub struct FaceInfo {
     /// Gap between the inner lips over the mouth width, from the face mesh (0 when not measured).
     #[serde(default)]
     pub lips: f32,
+    /// Sharpness on the sharper eye, same 0–10 scale as [`FaceInfo::sharp`]; 0 when the eyes are
+    /// too small to measure (or the photo was analysed before this existed). Lightroom and
+    /// Narrative check focus here: a face can look crisp (hair, ears, glasses frame) while the
+    /// lens focused behind or in front of the eyes.
+    #[serde(default)]
+    pub eye_sharp: f32,
 }
 
 impl FaceInfo {
     /// One of the face mesh's expression measures, 0–1 (`i` = [`crate::mesh`] index).
     pub fn blend(&self, i: usize) -> Option<f32> {
         self.shape.get(i).map(|&v| v as f32 / 255.0)
+    }
+
+    /// The face is crisp but the eyes are not: focus fell on the hair, ears, microphone or the
+    /// person behind. Only judged when the eyes were big enough to measure.
+    pub fn soft_eyes(&self) -> bool {
+        self.eye_sharp > 0.0 && self.sharp >= 5.0 && self.eye_sharp < EYE_SOFT && self.eye_sharp + EYE_GAP < self.sharp
     }
 
     fn blend2(&self, i: [usize; 2]) -> Option<f32> {
@@ -412,6 +424,32 @@ fn mouth_open_ratio(g: &Gray, mc: (f32, f32), mw: f32, skin: f32) -> Option<f32>
     runs.get(runs.len() / 2).copied()
 }
 
+/// Eyes below this sharpness (0–10) are soft, when the face itself is crisp.
+pub const EYE_SOFT: f32 = 4.5;
+/// ...and this much softer than the face as a whole.
+pub const EYE_GAP: f32 = 2.0;
+/// Eyes closer together than this (pixels on the analysed image) are not measured.
+pub const EYE_MIN_IOD: f32 = 24.0;
+
+/// Sharpness of the sharper eye: a square of 0.7 × the eye distance around each eye, scored like
+/// the whole face so the two compare. 0 when the eyes are too small.
+fn eye_sharpness(g: &Gray, eyes: [(f32, f32); 2], iod: f32, face_w: f32) -> f32 {
+    if iod < EYE_MIN_IOD {
+        return 0.0;
+    }
+    let r = iod * 0.35;
+    eyes.iter()
+        .map(|&(ex, ey)| {
+            let (x0, y0) = ((ex - r).max(0.0) as usize, (ey - r).max(0.0) as usize);
+            let (x1, y1) = (((ex + r) as usize).min(g.w.saturating_sub(1)), ((ey + r) as usize).min(g.h.saturating_sub(1)));
+            if x1 <= x0 + 4 || y1 <= y0 + 4 {
+                return 0.0;
+            }
+            face_sharpness(g, x0, y0, x1, y1, face_w).0
+        })
+        .fold(0.0, f32::max)
+}
+
 fn face_sharpness(g: &Gray, x0: usize, y0: usize, x1: usize, y1: usize, face_w: f32) -> (f32, f32) {
     let (mut ls, mut lq, mut lm, mut n) = (0f64, 0f64, 0f64, 0f64);
     for y in y0.max(1)..y1.min(g.h - 1) {
@@ -500,6 +538,7 @@ pub fn assess_with(img: &RgbImage, g: &Gray, raw: &[RawFace], net: Option<&EyeNe
             let (x0, y0) = (f.x.max(0.0) as usize, f.y.max(0.0) as usize);
             let (x1, y1) = ((f.x + f.w).min(w - 1.0) as usize, (f.y + f.h).min(h - 1.0) as usize);
             let (sharp, lum) = face_sharpness(g, x0, y0, x1, y1, f.w);
+            let eye_sharp = if small { 0.0 } else { eye_sharpness(g, [re, le], iod, f.w) };
             let mid = ((re.0 + le.0) / 2.0, (re.1 + le.1) / 2.0);
             let yaw = (nose.0 - mid.0) / iod;
             let pitch = head_pitch(re, le, nose, f.lm[3], f.lm[4]);
@@ -512,6 +551,10 @@ pub fn assess_with(img: &RgbImage, g: &Gray, raw: &[RawFace], net: Option<&EyeNe
             } else if sharp < 6.5 {
                 s -= 1.5;
                 issues.push("mặt hơi mềm".into());
+            }
+            if sharp >= 5.0 && eye_sharp > 0.0 && eye_sharp < EYE_SOFT && eye_sharp + EYE_GAP < sharp {
+                s -= 2.0;
+                issues.push("mắt không nét (nét rơi vào tóc, tai hoặc phía sau)".into());
             }
             if lum < 65.0 {
                 s -= 2.0;
@@ -562,6 +605,7 @@ pub fn assess_with(img: &RgbImage, g: &Gray, raw: &[RawFace], net: Option<&EyeNe
                 body: None,
                 shape: vec![],
                 lips: 0.0,
+                eye_sharp,
             }
         })
         .collect();
@@ -756,7 +800,7 @@ pub fn judge(mut faces: Vec<FaceInfo>, book: &crate::eyes::EyeBook, photo: Optio
         hands_meet,
         score: Some(score.clamp(0.0, 10.0)),
         closed_eyes: lead.iter().any(|f| f.closed),
-        blurred_face: lead.iter().any(|f| f.sharp < 4.0),
+        blurred_face: lead.iter().any(|f| f.sharp < 4.0 || f.soft_eyes()),
         notes,
         eye_center: Some(ec),
         faces,
@@ -896,6 +940,20 @@ mod tests {
             }
         }
         img
+    }
+
+    #[test]
+    fn soft_eyes_in_a_crisp_face_are_caught() {
+        let mut f = FaceInfo { sharp: 7.6, eye_sharp: 0.7, ..Default::default() };
+        assert!(f.soft_eyes());
+        f.eye_sharp = 9.2;
+        assert!(!f.soft_eyes());
+        // Not measured (small face, older analysis), or the whole face soft: no opinion here.
+        f.eye_sharp = 0.0;
+        assert!(!f.soft_eyes());
+        f.sharp = 3.1;
+        f.eye_sharp = 2.0;
+        assert!(!f.soft_eyes());
     }
 
     #[test]

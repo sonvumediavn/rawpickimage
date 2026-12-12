@@ -212,8 +212,61 @@ fn r1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 
+/// Below these a photo counts as blurred or as too dark to save. Fixed by default; with
+/// [`crate::options::Options::show_relative`] a show where most frames measure soft or dark (a
+/// dark hall, a stage at night) lowers them, so only the frames clearly worse than the rest of
+/// that show go out (Pelli Instant judges against the shoot the same way).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShowNorm {
+    pub sharp: f32,
+    pub dark: f32,
+}
+
+impl Default for ShowNorm {
+    fn default() -> Self {
+        Self { sharp: BLUR_FLOOR, dark: DARK_FLOOR }
+    }
+}
+
+/// Fixed floors (0–10 scores) for blur and for under-exposure.
+pub const BLUR_FLOOR: f32 = 2.5;
+pub const DARK_FLOOR: f32 = 2.5;
+/// Lowest the show can bring them.
+const SHOW_FLOOR_MIN: f32 = 1.2;
+/// A frame this far under the show's median is clearly worse than the rest.
+const SHOW_GAP: f32 = 3.0;
+/// Shows smaller than this keep the fixed floors (too few frames to know what is normal).
+const SHOW_MIN_FRAMES: usize = 20;
+
+impl ShowNorm {
+    pub fn of(items: &[Option<&Analysis>]) -> Self {
+        let med = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let ok: Vec<&Analysis> = items.iter().flatten().copied().collect();
+        if ok.len() < SHOW_MIN_FRAMES {
+            return Self::default();
+        }
+        let floor = |m: f32, fixed: f32| (m - SHOW_GAP).clamp(SHOW_FLOOR_MIN, fixed);
+        let sharp = med(&mut ok.iter().map(|a| a.scores.sharp).collect());
+        // Only frames that are dark (not blown) say how dark the room is.
+        let dark = med(&mut ok.iter().map(|a| if a.exposure.mean > 118.0 { 10.0 } else { a.scores.exposure }).collect());
+        Self { sharp: floor(sharp, BLUR_FLOOR), dark: floor(dark, DARK_FLOOR) }
+    }
+
+    fn relaxed(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
 /// Weighted average of the available criteria plus caps for faults no average should hide.
 pub fn rule_score(a: &Analysis, w: &[f32; 6], fix_tilt: bool) -> (f32, Vec<String>) {
+    rule_score_in(a, w, fix_tilt, &ShowNorm::default())
+}
+
+/// [`rule_score`] with the show's own floors for blur and darkness.
+pub fn rule_score_in(a: &Analysis, w: &[f32; 6], fix_tilt: bool, norm: &ShowNorm) -> (f32, Vec<String>) {
     let mut scores = a.scores;
     if fix_tilt && a.comp.horizon_found {
         // Straightening is a one-click fix, so judge the frame as if it were level.
@@ -242,10 +295,11 @@ pub fn rule_score(a: &Analysis, w: &[f32; 6], fix_tilt: bool) -> (f32, Vec<Strin
             notes.push(format!("Điểm bị giới hạn {limit}: {why}"));
         }
     };
-    if a.scores.sharp < 3.0 {
+    if a.scores.sharp < norm.sharp + 0.5 {
         cap(4.5, "ảnh mờ", &mut s);
     }
-    if a.scores.exposure < 2.5 {
+    let bright = a.exposure.mean > 118.0 || a.exposure.clip_hi > 0.08;
+    if a.scores.exposure < if bright { DARK_FLOOR } else { norm.dark } {
         cap(5.0, "phơi sáng hỏng", &mut s);
     }
     if a.scores.noise < 2.5 {
@@ -308,6 +362,7 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
     let starred = |a: &Analysis| a.stars >= min_stars || (a.protected && !all_locked);
     let stars_on = o.stars != StarMode::Off;
     let learned_all: Vec<Option<f32>> = learned.keep.iter().map(|&p| p.filter(|_| profile.is_some())).collect();
+    let norm = if o.show_relative { ShowNorm::of(items) } else { ShowNorm::default() };
     let mut out: Vec<Verdict> = items
         .iter()
         .enumerate()
@@ -331,7 +386,7 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
                     key_people: vec![],
                 };
             };
-            let (rule, mut notes) = rule_score(a, &s.weights, fix);
+            let (rule, mut notes) = rule_score_in(a, &s.weights, fix, &norm);
             let learned = learned_all[idx];
             // The more Sơn has taught (and the better the model fits him), the more his taste counts.
             let trust = profile.map(|p| p.trust(s.learned_weight)).unwrap_or(0.0);
@@ -340,7 +395,7 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
                 None => rule,
             };
             let mut fixes = vec![];
-            let mut decision = first_decision(a, score, s, &mut notes, &mut fixes);
+            let mut decision = first_decision(a, score, s, &norm, &mut notes, &mut fixes);
             if let Some(p) = learned {
                 decision = learned_override(decision, p, trust, score, s, &mut notes);
             }
@@ -405,6 +460,9 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
     if let Some(n) = s.max_selected.or(o.for_post.then_some(crate::options::POST_MAX)) {
         limit(&mut out, n, o.for_post);
     }
+    if o.cover_everyone {
+        cover_everyone(items, &mut out, s);
+    }
     for v in &mut out {
         // Sơn's stars are his own choice: they win over anything the AI did afterwards.
         let mine = match (stars_on, items[v.idx]) {
@@ -456,7 +514,7 @@ fn learned_override(d: Decision, p: f32, trust: f32, score: f32, s: &Settings, n
     }
 }
 
-fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String>, fixes: &mut Vec<String>) -> Decision {
+fn first_decision(a: &Analysis, score: f32, s: &Settings, norm: &ShowNorm, notes: &mut Vec<String>, fixes: &mut Vec<String>) -> Decision {
     let fix = s.options.fix_instead_of_reject;
     let review_floor = s.threshold - s.review_margin;
     // A photo with a fault the export can mend. Below the pick score it waits in review with the
@@ -468,8 +526,11 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
     if a.people.closed_eyes && s.options.reject_closed_eyes {
         return Decision::Rejected(Reason::ClosedEyes);
     }
-    if a.scores.exposure < 2.5 {
-        let bright = a.exposure.mean > 118.0 || a.exposure.clip_hi > 0.08;
+    let bright = a.exposure.mean > 118.0 || a.exposure.clip_hi > 0.08;
+    if !bright && norm.relaxed() && (norm.dark..DARK_FLOOR).contains(&a.scores.exposure) {
+        notes.push("Cả show tối nên ảnh này không bị loại vì thiếu sáng: kéo sáng từ file RAW".into());
+    }
+    if a.scores.exposure < if bright { DARK_FLOOR } else { norm.dark } {
         let salvageable = a.scores.exposure >= 1.2 && a.exposure.clip_hi < 0.12 && a.exposure.clip_lo < 0.25;
         if !(fix && salvageable && score >= review_floor - 2.0) {
             return Decision::Rejected(if bright { Reason::Overexposed } else { Reason::Underexposed });
@@ -479,8 +540,11 @@ fn first_decision(a: &Analysis, score: f32, s: &Settings, notes: &mut Vec<String
         }
     }
     // After exposure: a very dark or blown frame also measures as soft.
-    if a.scores.sharp < 2.5 {
+    if a.scores.sharp < norm.sharp {
         return Decision::Rejected(Reason::Blurry);
+    }
+    if norm.relaxed() && a.scores.sharp < BLUR_FLOOR {
+        notes.push("Cả show chụp trong điều kiện khó nên ảnh hơi mềm này không bị loại: chỉ loại ảnh mờ hơn hẳn các ảnh khác".into());
     }
     let tilt = if a.comp.horizon_found { a.comp.tilt_deg.abs() } else { 0.0 };
     if tilt >= 2.0 {
@@ -947,6 +1011,69 @@ fn cover_key_people(items: &[Option<&Analysis>], out: &mut [Verdict], s: &Settin
         if let Some(i) = best {
             out[i].decision = Decision::Selected;
             out[i].notes.push("Ảnh đẹp nhất của nhân vật quan trọng trong khoảnh khắc này".into());
+        }
+    }
+}
+
+/// A face big and clear enough to count someone as "in" a photo (about 9 % of the frame wide in a
+/// 3:2 landscape): a guest at a table, a delegate on stage, not a head in the crowd.
+const EVERYONE_MIN_AREA: f32 = 0.008;
+/// Appearances that make someone part of the event rather than a passer-by.
+const EVERYONE_MIN_PHOTOS: usize = 2;
+/// Fingerprints kept per person while grouping faces.
+const EVERYONE_REPS: usize = 6;
+
+/// Everyone who appears clearly in two photos or more keeps one photo: if none of theirs is
+/// picked, the best usable one is added (Cullr's "keeper of everyone"). People seen most often
+/// come first, and at most a tenth more photos (at least 3) are added, so a post stays a post.
+fn cover_everyone(items: &[Option<&Analysis>], out: &mut [Verdict], s: &Settings) {
+    use crate::faceid::{similarity, SAME_PERSON};
+    // Group the clear faces of the show into people by fingerprint.
+    let mut people: Vec<(Vec<&[i8]>, Vec<usize>)> = vec![];
+    for (i, a) in items.iter().enumerate() {
+        let Some(a) = a else { continue };
+        for f in a.people.faces.iter().filter(|f| f.main && !f.small && !f.id.is_empty() && f.bbox[2] * f.bbox[3] >= EVERYONE_MIN_AREA) {
+            let best = people
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.1.last() != Some(&i))
+                .filter_map(|(k, p)| p.0.iter().filter_map(|r| similarity(r, &f.id)).max_by(f32::total_cmp).map(|v| (k, v)))
+                .filter(|&(_, v)| v >= SAME_PERSON)
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            match best {
+                Some((k, _)) => {
+                    if people[k].0.len() < EVERYONE_REPS {
+                        people[k].0.push(&f.id);
+                    }
+                    people[k].1.push(i);
+                }
+                None => people.push((vec![&f.id], vec![i])),
+            }
+        }
+    }
+    people.retain(|p| p.1.len() >= EVERYONE_MIN_PHOTOS);
+    people.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    let picked = out.iter().filter(|v| v.decision == Decision::Selected).count();
+    let mut budget = (picked / 10).max(3);
+    let floor = s.threshold - 2.0 * s.review_margin.max(0.5);
+    for (_, photos) in people {
+        if budget == 0 {
+            break;
+        }
+        if photos.iter().any(|&i| out[i].decision == Decision::Selected) {
+            continue;
+        }
+        let usable = |v: &Verdict| {
+            v.score >= floor
+                && v.fixes.is_empty()
+                && matches!(v.decision, Decision::Review | Decision::Rejected(Reason::LowScore | Reason::Composition | Reason::Enough))
+                && items[v.idx].is_some_and(|a| !a.people.closed_eyes && !a.people.blurred_face && !flagged(a, s))
+        };
+        let best = photos.iter().map(|&i| &out[i]).filter(|v| usable(v)).max_by(|a, b| a.score.total_cmp(&b.score)).map(|v| v.idx);
+        if let Some(i) = best {
+            out[i].decision = Decision::Selected;
+            out[i].notes.push(format!("Người này có mặt trong {} ảnh mà chưa có ảnh nào được chọn: giữ tấm đẹp nhất", photos.len()));
+            budget -= 1;
         }
     }
 }
@@ -1947,4 +2074,67 @@ mod tests {
         assert_eq!(pick(v.clone()), vec![1], "{:?}", v.iter().map(|x| (x.decision, x.score, x.notes.clone())).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn a_dark_hall_is_judged_against_itself() {
+        // 30 frames of a dark hall: everything measures soft and dark, one frame a bit more so.
+        let mut show: Vec<Analysis> = (0..30).map(|i| photo(&format!("h{i}"), i as f64 * 60.0, [3.2, 3.4, 8.0, 7.0, 7.0], i as u64 * 977)).collect();
+        show[7].scores.sharp = 2.0;
+        show[8].scores.exposure = 2.0;
+        show[9].scores.sharp = 0.8;
+        let items: Vec<Option<&Analysis>> = show.iter().map(Some).collect();
+        let mut s = classic();
+        s.options.show_relative = false;
+        let v = cull(&items, &s, None);
+        assert_eq!(v[7].decision, Decision::Rejected(Reason::Blurry));
+        assert_eq!(v[8].decision, Decision::Rejected(Reason::Underexposed));
+        s.options.show_relative = true;
+        let v = cull(&items, &s, None);
+        assert_ne!(v[7].decision, Decision::Rejected(Reason::Blurry), "{:?}", v[7].notes);
+        assert_ne!(v[8].decision, Decision::Rejected(Reason::Underexposed), "{:?}", v[8].notes);
+        assert!(v[7].notes.iter().any(|n| n.contains("Cả show")));
+        // Clearly worse than the rest still goes.
+        assert_eq!(v[9].decision, Decision::Rejected(Reason::Blurry));
+        // A normal show keeps the fixed floors.
+        let normal: Vec<Analysis> = (0..30).map(|i| photo(&format!("n{i}"), i as f64 * 60.0, [8.0, if i == 3 { 2.0 } else { 8.0 }, 8.0, 7.0, 7.0], i as u64 * 977)).collect();
+        let items: Vec<Option<&Analysis>> = normal.iter().map(Some).collect();
+        assert_eq!(cull(&items, &s, None)[3].decision, Decision::Rejected(Reason::Blurry));
+    }
+
+    #[test]
+    fn everyone_seen_twice_keeps_one_photo() {
+        fn id(k: u64) -> Vec<i8> {
+            let mut x = (k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let v: Vec<f32> = (0..crate::faceid::DIM)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect();
+            crate::faceid::quantise(&v).unwrap()
+        }
+        let face = |k: u64| crate::faces::FaceInfo { id: id(k), main: true, main_size: true, eye_seen: true, bbox: [0.4, 0.3, 0.12, 0.18], ..Default::default() };
+        // A guest (person 1) in two middling photos; the host (person 0) in good ones.
+        let mut v: Vec<Analysis> = (0..6).map(|i| photo(&format!("p{i}"), i as f64 * 300.0, [9.0; 5], i as u64 * 7919)).collect();
+        for (i, a) in v.iter_mut().enumerate() {
+            a.people.faces = vec![face(if i < 4 { 0 } else { 1 })];
+            if i >= 4 {
+                a.scores.comp = 4.0;
+                a.scores.color = 4.0;
+                a.scores.exposure = 6.0;
+            }
+        }
+        let items: Vec<Option<&Analysis>> = v.iter().map(Some).collect();
+        let mut s = classic();
+        s.options.cover_everyone = false;
+        let off = cull(&items, &s, None);
+        assert!(off[4..].iter().all(|x| x.decision != Decision::Selected), "{:?}", off.iter().map(|x| (x.decision, x.score)).collect::<Vec<_>>());
+        s.options.cover_everyone = true;
+        let on = cull(&items, &s, None);
+        assert_eq!(on[4..].iter().filter(|x| x.decision == Decision::Selected).count(), 1, "{:?}", on.iter().map(|x| (x.decision, x.score)).collect::<Vec<_>>());
+        // Seen once: a passer-by, not added.
+        let items: Vec<Option<&Analysis>> = v[..5].iter().map(Some).collect();
+        assert_ne!(cull(&items, &s, None)[4].decision, Decision::Selected);
+    }
 }

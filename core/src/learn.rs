@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Measured features stored with each sample.
-pub const N_FEAT: usize = 35;
+pub const N_FEAT: usize = 36;
 /// Features from the pictures themselves: how close a photo looks to the ones Sơn kept, and
 /// to the ones he dropped (computed from the stored image vectors, not stored).
 pub const N_VIS: usize = 2;
@@ -82,6 +82,7 @@ pub const FEATURE_NAMES: [&str; N_ALL] = [
     "Mọi người cười (trung bình)", "Người có nét mặt khó chịu nhất", "Nhân vật chính cười",
     "Đẹp tổng thể (mô hình thẩm mỹ)", "Khung cắt ngang khớp tay chân", "Tay che mặt", "Tay đang diễn tả, cử chỉ sống động",
     "Khoanh tay", "Người chính xoay người khỏi máy", "Tay hai người chạm nhau (bắt tay, trao quà)", "Nhân vật chính ngạc nhiên, đang nói",
+    "Nét ở mắt nhân vật chính",
     "Nhìn giống ảnh bạn hay chọn", "Nhìn giống ảnh bạn hay bỏ",
 ];
 
@@ -89,7 +90,7 @@ pub const FEATURE_NAMES: [&str; N_ALL] = [
 /// Features added after 27 are unknown (NaN) for older samples: training counts them as average.
 const NEUTRAL: [f32; N_FEAT] = [
     5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.46, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-    f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+    f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN,
 ];
 
 pub fn features(a: &Analysis) -> [f32; N_FEAT] {
@@ -152,6 +153,8 @@ pub fn features(a: &Analysis) -> [f32; N_FEAT] {
         turned,
         a.people.hands_meet as u8 as f32,
         lead.and_then(|f| f.expression(crate::faceid::SURPRISED)).unwrap_or(0.0) * 10.0,
+        // Unknown (average) when the eyes were too small to measure.
+        lead.map(|f| f.eye_sharp).filter(|&v| v > 0.0).unwrap_or(f32::NAN),
     ]
 }
 
