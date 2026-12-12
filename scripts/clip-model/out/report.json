@@ -1,0 +1,114 @@
+{
+  "started": "2026-12-12 18:00:49",
+  "torch": "2.15.0+cu132",
+  "open_clip": "2.29.0",
+  "slim": {
+    "bytes": 175972148,
+    "cosine_vs_fp32": 1.0,
+    "ops": [
+      "Add",
+      "Cast",
+      "Concat",
+      "Conv",
+      "Div",
+      "Erf",
+      "Gather",
+      "Gemm",
+      "MatMul",
+      "Mul",
+      "Pow",
+      "ReduceMean",
+      "Reshape",
+      "Softmax",
+      "Sqrt",
+      "Squeeze",
+      "Sub",
+      "Transpose",
+      "Unsqueeze"
+    ]
+  },
+  "visual": {
+    "file": "clip_vit_b32_visual.onnx",
+    "bytes": 175972148,
+    "sha256": "d90e5db7ef9dcfef619bcf47edad9b93f3d406d6b8a68e9db45af239867591c9"
+  },
+  "laion": {
+    "url": "https://raw.githubusercontent.com/LAION-AI/aesthetic-predictor/main/sa_0_4_vit_b_32_linear.pth",
+    "bytes": 3047,
+    "sha256": "c7b14cead230694acc7b9447974d3cad78003c72da032e402a303b6c2429e85f",
+    "keys": {
+      "weight": [
+        1,
+        512
+      ],
+      "bias": [
+        1
+      ]
+    }
+  },
+  "samples": {
+    "chan-dung-nham-mat.jpg": {
+      "aesthetic": 6.551558971405029,
+      "scene_sims": {
+        "overview": 0.1571541069897954,
+        "speaker": 0.2059384343064762,
+        "portrait": 0.23462645184169237,
+        "interaction": 0.19967455043211776,
+        "group": 0.16322601531616043,
+        "activity": 0.17732956462297972,
+        "detail": 0.1970254832771865,
+        "moment": 0.18877358759100166
+      },
+      "embedding_head": [
+        0.03212,
+        0.03585,
+        -0.00746,
+        0.00485,
+        -0.02103,
+        -0.00588,
+        -0.02614,
+        -0.0305,
+        -0.03367,
+        0.0262,
+        -0.02776,
+        -0.03412,
+        0.03985,
+        -0.02122,
+        0.03721,
+        -0.03795
+      ]
+    },
+    "chan-dung.jpg": {
+      "aesthetic": 6.697587251663208,
+      "scene_sims": {
+        "overview": 0.15743352534971886,
+        "speaker": 0.2034738842302915,
+        "portrait": 0.23432815204789564,
+        "interaction": 0.19480317367882188,
+        "group": 0.16197205222894856,
+        "activity": 0.17449721008630004,
+        "detail": 0.19332450473642548,
+        "moment": 0.1815864344686729
+      },
+      "embedding_head": [
+        0.03714,
+        0.03186,
+        -0.01681,
+        0.01363,
+        -0.02233,
+        0.00487,
+        -0.02428,
+        -0.03401,
+        -0.04476,
+        0.0312,
+        -0.03081,
+        -0.03128,
+        0.03496,
+        -0.01849,
+        0.03679,
+        -0.03038
+      ]
+    }
+  },
+  "finished": "2026-12-12 18:01:04"
+}

@@ -2677,6 +2677,22 @@ fn main() {
                 share_due: Mutex::new(Default::default()),
             });
             app_state.load_eyes();
+            {
+                // CLIP (176 MB) is not in the installer: fetched once into the data folder, then
+                // used for every analysis from then on (older shows get it from their thumbnails).
+                let a = app_state.clone();
+                std::thread::spawn(move || {
+                    let dir = a.data_dir.join("models");
+                    match rawpick_core::clip::fetch(&dir, &|_, _| {}) {
+                        Ok(p) => {
+                            if let Err(e) = a.analyzer.lock().unwrap().load_clip(&p) {
+                                eprintln!("CLIP: {e:#}");
+                            }
+                        }
+                        Err(e) => eprintln!("CLIP: {e:#}"),
+                    }
+                });
+            }
             *app_state.keys.lock().unwrap() = rawpick_core::keypeople::KeyBook::load(&app_state.data_dir.join(KEYS_FILE));
             {
                 let a = app_state.clone();

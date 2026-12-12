@@ -11,6 +11,7 @@ pub mod aesthetic;
 pub mod scene;
 pub mod keypeople;
 pub mod visual;
+pub mod clip;
 pub mod analyze;
 pub mod cull;
 pub mod learn;
