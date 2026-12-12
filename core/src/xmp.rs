@@ -77,7 +77,7 @@ pub fn meta_for(v: &crate::cull::Verdict, a: Option<&crate::analyze::Analysis>, 
     }];
     if a.is_some() {
         keywords.push(format!("Cảnh|{}", v.scene.label()));
-        keywords.push(format!("Điểm AI|{}", v.score.floor().clamp(0.0, 10.0) as u8));
+        keywords.push(format!("Điểm AI|{} điểm", v.score.floor().clamp(0.0, 10.0) as u8));
     }
     if let Some(t) = part_start {
         keywords.push(format!("Đoạn sự kiện|Đoạn {:02} · {}", v.moment + 1, clock(t)));
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(m.rating, Some(4));
         assert_eq!(m.label.as_deref(), Some("Green"));
         assert!(m.keywords.contains(&"Đã chọn".to_string()));
-        assert!(m.keywords.contains(&"Điểm AI|8".to_string()));
+        assert!(m.keywords.contains(&"Điểm AI|8 điểm".to_string()));
         assert!(m.keywords.contains(&"Đoạn sự kiện|Đoạn 03 · 14:26".to_string()), "{:?}", m.keywords);
         v.decision = Decision::Rejected(Reason::ClosedEyes);
         let m = meta_for(&v, Some(&a), None, None);
