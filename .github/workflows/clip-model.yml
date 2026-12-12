@@ -1,0 +1,64 @@
+name: Mô hình CLIP
+
+# Đổi CLIP ViT-B/32 (OpenAI, MIT) sang ONNX, đưa file mô hình (~176 MB) lên GitHub Release
+# «clip-vit-b32-v1» để app tải về lần đầu, và lưu phần nhỏ (đầu chấm đẹp LAION, vector chữ các
+# cảnh) vào models/ trên chính nhánh này. Máy dev không tải được trọng số OpenAI nên chạy ở đây.
+on:
+  push:
+    branches: [claude/project-thread-ysnu2o]
+    paths:
+      - scripts/clip-model/convert.py
+      - .github/workflows/clip-model.yml
+
+concurrency:
+  group: clip-model-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Cài thư viện
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          pip install numpy==1.26.4 pillow==11.0.0 onnx==1.17.0 onnxruntime==1.20.1 open_clip_torch==2.29.0
+      - name: Đổi mô hình
+        run: python scripts/clip-model/convert.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: clip-model-report
+          path: scripts/clip-model/out
+      - name: Đưa mô hình lên Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=clip-vit-b32-v1
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "${GITHUB_SHA}" --title "Mô hình CLIP ViT-B/32 cho AI chọn ảnh" \
+              --notes "CLIP ViT-B/32 (OpenAI, giấy phép MIT) đổi sang ONNX, trọng số float16. App SonVu Raw Pick tự tải file này lần đầu dùng."
+          fi
+          gh release upload "$tag" /tmp/clip-out/clip_vit_b32_visual.onnx --clobber
+      - name: Lưu vào nhánh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A models/clip_vit_b32_extra.json scripts/clip-model/out
+          if git diff --cached --quiet; then echo "Không có gì mới để lưu"; exit 0; fi
+          git commit -q -F - <<'MSG'
+          Mô hình CLIP ViT-B/32: đầu chấm đẹp LAION, vector chữ các cảnh, báo cáo đổi mô hình
+
+          Tạo bởi job «Mô hình CLIP»; file mô hình ở GitHub Release clip-vit-b32-v1.
+
+          Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+          Claude-Session: https://claude.ai/code/session_0136G3oP2krYMXKDQbnkR5Ys
+          MSG
+          git pull -q --rebase origin "${GITHUB_REF_NAME}"
+          git push -q origin HEAD:"${GITHUB_REF_NAME}"
