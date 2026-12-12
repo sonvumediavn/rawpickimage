@@ -198,6 +198,7 @@ pub fn analyze_groups(groups: Vec<(PathBuf, Vec<PathBuf>)>, analyzer: &Analyzer,
                         hits.fetch_add(1, Ordering::Relaxed);
                         let mut a = a.clone();
                         a.files = files.clone();
+                        analyzer.top_up_clip(&mut a);
                         Ok(a)
                     }
                     None => analyzer.analyze(&path, files.clone(), i),

@@ -284,7 +284,12 @@ pub fn rule_score_in(a: &Analysis, w: &[f32; 6], fix_tilt: bool, norm: &ShowNorm
     let mut s = if wsum > 0.0 { sum / wsum } else { 0.0 };
     // The picture as a whole (light, balance, the subject standing out), as people in general
     // see it: a light touch, Sơn's own taste weighs it properly once learned.
-    if let Some(b) = a.aesthetic {
+    // NIMA and, with CLIP, LAION's rating: two opinions averaged.
+    let beauty = match (a.aesthetic, crate::clip::aesthetic(&a.clip)) {
+        (Some(x), Some(y)) => Some((x + y) / 2.0),
+        (x, y) => x.or(y),
+    };
+    if let Some(b) = beauty {
         // Centred on an ordinary photo (5), so the threshold keeps its meaning.
         s = (s + (0.12 * (b - 5.0)).clamp(-0.3, 0.4)).clamp(0.0, 10.0);
     }
@@ -331,7 +336,7 @@ impl Learned {
             .map(|a| match (a, profile) {
                 (Some(a), Some(p)) => {
                     let f = learn::features(a);
-                    (p.predict(&f, &a.embed), p.rank(&f))
+                    (p.predict_with(&f, &a.embed, &a.clip), p.rank(&f))
                 }
                 _ => (None, None),
             })

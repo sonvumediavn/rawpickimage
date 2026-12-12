@@ -43,3 +43,10 @@ job GitHub `skin-models.yml` (torch 2.5.1, opset 13, trọng số lưu float16 r
 sha256 và ảnh đối chiếu ở `scripts/skin-models/out/`). Thanh «AI làm đều da» dùng mạng thứ nhất trên ô vuông
 1,5 lần khung mặt thu về 512 × 512; «Khử khuyết điểm» dùng thêm mạng thứ hai (768 × 768) để thấy cả vết đỏ, mụn
 mờ; chỗ tìm được vẫn do MI-GAN vẽ lại. Mạng vẽ lại riêng của gói này (144 MB) không đưa vào app.
+`clip_vit_b32_visual.onnx` (CLIP ViT-B/32 của OpenAI, giấy phép MIT, 176 MB, trọng số float16) không nằm trong bản cài:
+app tự tải một lần từ GitHub Release `clip-vit-b32-v1` của dự án vào thư mục dữ liệu (kiểm tra sha256), rồi dùng cho
+mọi lần phân tích; show đã phân tích trước đó lấy vector CLIP từ ảnh thu nhỏ, không phải phân tích lại. Job
+`clip-model.yml` đổi mô hình (báo cáo ở `scripts/clip-model/out/`). `clip_vit_b32_extra.json` (trong git, đóng thẳng vào
+app) giữ đầu chấm đẹp LAION aesthetic predictor v1 cho ViT-B/32 (LAION-AI, MIT) và vector chữ của các câu mô tả cảnh
+sự kiện. CLIP giúp: AI học gu theo hình (giống ảnh anh hay chọn/bỏ), chấm đẹp tổng thể (trung bình với NIMA), nhận
+cảnh (phát biểu, trao giải, tập thể…) khi chắc từ 60 %.

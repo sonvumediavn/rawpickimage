@@ -73,7 +73,21 @@ fn share(a: &Analysis, classes: &[u16]) -> f32 {
     a.objects.iter().filter(|(c, _)| classes.contains(c)).map(|&(_, p)| p as f32 / 100.0).sum()
 }
 
+/// CLIP's reading wins over the face rules from this probability on.
+pub const CLIP_SURE: f32 = 0.6;
+
 pub fn classify(a: &Analysis) -> Scene {
+    // CLIP compares the picture with written descriptions of each kind of event photo: it sees
+    // a lectern, a handover, a banner, which the face rules can only guess at.
+    if let Some((s, p)) = crate::clip::scene(&a.clip) {
+        if p >= CLIP_SURE {
+            return s;
+        }
+    }
+    classify_by_rules(a)
+}
+
+fn classify_by_rules(a: &Analysis) -> Scene {
     let faces = &a.people.faces;
     let main: Vec<_> = faces.iter().filter(|f| f.main && !f.small).collect();
     let widest = faces.iter().map(|f| f.bbox[2]).fold(0f32, f32::max);
