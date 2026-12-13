@@ -292,7 +292,7 @@ pub fn export(
             match export_cropped(e, r, &folder, opts, &mut used, &mut rep) {
                 Ok(raw_dst) => {
                     rep.cropped += 1;
-                    write_meta(e, raw_dst.as_deref(), opts, &mut rep);
+                    write_meta(e, raw_dst.as_deref(), opts, &mut used, &mut rep);
                 }
                 Err(err) => rep.errors.push(format!("{err:#}")),
             }
@@ -349,7 +349,7 @@ pub fn export(
                 Err(err) => rep.errors.push(format!("{err:#}")),
             }
         }
-        write_meta(e, raw_dst.as_deref(), opts, &mut rep);
+        write_meta(e, raw_dst.as_deref(), opts, &mut used, &mut rep);
     }
     progress(total, total);
     if opts.report {
@@ -361,12 +361,15 @@ pub fn export(
 
 /// Stars, label and keywords into the sidecar beside an exported RAW (its copied sidecar is
 /// updated, Lightroom's edits in it kept). JPEGs carry no sidecar: Lightroom ignores one there.
-fn write_meta(e: &Entry, raw_dst: Option<&Path>, opts: &ExportOptions, rep: &mut ExportReport) {
+fn write_meta(e: &Entry, raw_dst: Option<&Path>, opts: &ExportOptions, used: &mut HashSet<PathBuf>, rep: &mut ExportReport) {
     let (Some(meta), Some(raw)) = (e.meta.as_ref(), raw_dst) else { return };
     if !opts.xmp || !raw.exists() {
         return;
     }
-    match crate::xmp::write_into(&crate::xmp::sidecar_for(raw), meta) {
+    let side = crate::xmp::sidecar_for(raw);
+    // Taken: another photo of the same name (a second camera) must not copy its sidecar here.
+    used.insert(side.clone());
+    match crate::xmp::write_into(&side, meta) {
         Ok(()) => rep.xmp += 1,
         Err(err) => rep.errors.push(format!("{err:#}")),
     }
@@ -764,7 +767,7 @@ mod tests {
                 files: &f1,
                 analysis: Some(&a1),
                 verdict: &v,
-                meta: Some(crate::xmp::Meta { rating: Some(5), label: Some("Green".into()), keywords: vec!["Đã chọn".into()] }),
+                meta: Some(crate::xmp::Meta { rating: Some(5), label: Some("Green".into()), keywords: vec!["Đã chọn".into()], ..Default::default() }),
             },
             Entry {
                 files: &f2,

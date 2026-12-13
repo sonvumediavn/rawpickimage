@@ -293,7 +293,14 @@ impl App {
                 sent: s.sent.clone(),
             })
             .collect();
-        let _ = std::fs::write(self.data_dir.join("sessions.json"), serde_json::to_vec_pretty(&saved).unwrap_or_default());
+        // Through a temporary file: a crash or power cut mid-write must not wipe every session
+        // (marks, crops, manual choices).
+        let Ok(body) = serde_json::to_vec_pretty(&saved) else { return };
+        let path = self.data_dir.join("sessions.json");
+        let tmp = self.data_dir.join("sessions.json.tmp");
+        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     fn profile_view(&self, name: &str) -> ProfileView {

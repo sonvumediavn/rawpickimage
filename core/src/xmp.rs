@@ -9,8 +9,10 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// Top of the keyword tree this app writes: «SonVu Raw Pick|Đã chọn», «SonVu Raw Pick|Cảnh|…».
-pub const ROOT: &str = "SonVu Raw Pick";
+/// Top of the keyword tree this app writes: «Son Vu Media|Đã chọn», «Son Vu Media|Cảnh|…».
+pub const ROOT: &str = "Son Vu Media";
+/// The app's name before 2026-12-12: keywords under it are ours too (swapped, never doubled).
+const OLD_ROOT: &str = "SonVu Raw Pick";
 
 const NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
@@ -27,6 +29,10 @@ pub struct Meta {
     pub label: Option<String>,
     /// Keyword paths under [`ROOT`], parts joined with `|` (e.g. `"Cảnh|Phát biểu"`).
     pub keywords: Vec<String>,
+    /// The app owns the stars and label of a sidecar it wrote before: there a `None` rating
+    /// becomes 0 and a `None` label is removed, so stars or a reject cleared in the app do not
+    /// stay behind. A sidecar the app never wrote keeps Lightroom's own stars and label.
+    pub replace_ours: bool,
 }
 
 /// What a sidecar (or the XMP packet inside a RAW/JPEG) says.
@@ -82,7 +88,7 @@ pub fn meta_for(v: &crate::cull::Verdict, a: Option<&crate::analyze::Analysis>, 
     if let Some(t) = part_start {
         keywords.push(format!("Đoạn sự kiện|Đoạn {:02} · {}", v.moment + 1, clock(t)));
     }
-    Meta { rating, label: mark.map(|m| m.label.clone().unwrap_or_default()), keywords }
+    Meta { rating, label: mark.map(|m| m.label.clone().unwrap_or_default()), keywords, replace_ours: true }
 }
 
 /// When each part of the event (`Verdict::moment`) starts.
@@ -124,7 +130,11 @@ pub fn merge(existing: Option<&str>, m: &Meta) -> String {
     let mut x = base;
     // Old keywords of ours (their leaves sit in dc:subject too).
     let old_h = bag_items(&x, "lr:hierarchicalSubject");
-    let ours_before: Vec<&String> = old_h.iter().filter(|k| k.starts_with(&format!("{ROOT}|")) || *k == ROOT).collect();
+    let ours = |k: &str| [ROOT, OLD_ROOT].iter().any(|r| k == *r || k.strip_prefix(r).is_some_and(|t| t.starts_with('|')));
+    let ours_before: Vec<&String> = old_h.iter().filter(|k| ours(k)).collect();
+    let own = m.replace_ours && !ours_before.is_empty();
+    let rating = m.rating.or(own.then_some(0));
+    let label = m.label.clone().or_else(|| own.then(String::new));
     let old_leaves: Vec<String> = ours_before.iter().filter_map(|k| k.rsplit('|').next().map(str::to_string)).collect();
     let mut hier: Vec<String> = old_h.iter().filter(|k| !ours_before.contains(k)).cloned().collect();
     let mut flat: Vec<String> = bag_items(&x, "dc:subject").into_iter().filter(|k| !old_leaves.contains(k)).collect();
@@ -140,11 +150,11 @@ pub fn merge(existing: Option<&str>, m: &Meta) -> String {
         }
     }
 
-    if let Some(r) = m.rating {
+    if let Some(r) = rating {
         x = remove_field(&x, "xmp:Rating");
         x = add_attr(&x, "xmp:Rating", &r.clamp(-1, 5).to_string());
     }
-    if let Some(l) = &m.label {
+    if let Some(l) = &label {
         x = remove_field(&x, "xmp:Label");
         if !l.is_empty() {
             x = add_attr(&x, "xmp:Label", l);
@@ -191,7 +201,7 @@ pub fn write_into(p: &Path, m: &Meta) -> Result<()> {
 }
 
 fn empty_packet() -> String {
-    "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"SonVu Raw Pick\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"/>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n".into()
+    "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Son Vu Media\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"/>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n".into()
 }
 
 fn escape(s: &str) -> String {
@@ -369,12 +379,12 @@ mod tests {
 
     #[test]
     fn new_sidecar_has_every_field() {
-        let m = Meta { rating: Some(4), label: Some("Green".into()), keywords: vec!["Đã chọn".into(), "Cảnh|Phát biểu".into()] };
+        let m = Meta { rating: Some(4), label: Some("Green".into()), keywords: vec!["Đã chọn".into(), "Cảnh|Phát biểu".into()], ..Default::default() };
         let x = merge(None, &m);
         let r = read(&x);
         assert_eq!(r.rating, Some(4));
         assert_eq!(r.label.as_deref(), Some("Green"));
-        assert_eq!(r.hierarchical, vec!["SonVu Raw Pick|Đã chọn", "SonVu Raw Pick|Cảnh|Phát biểu"]);
+        assert_eq!(r.hierarchical, vec!["Son Vu Media|Đã chọn", "Son Vu Media|Cảnh|Phát biểu"]);
         assert_eq!(bag_items(&x, "dc:subject"), vec!["Đã chọn", "Phát biểu"]);
         for ns in ["xmlns:xmp=", "xmlns:lr=", "xmlns:dc="] {
             assert!(x.contains(ns), "{ns}\n{x}");
@@ -384,13 +394,13 @@ mod tests {
 
     #[test]
     fn lightroom_edits_and_own_keywords_survive() {
-        let m = Meta { rating: Some(-1), label: Some(String::new()), keywords: vec!["Bị loại|Nhắm mắt".into()] };
+        let m = Meta { rating: Some(-1), label: Some(String::new()), keywords: vec!["Bị loại|Nhắm mắt".into()], ..Default::default() };
         let x = merge(Some(LR), &m);
         let r = read(&x);
         assert_eq!(r.rating, Some(-1));
         assert_eq!(r.label, None);
         assert!(x.contains(r#"crs:Exposure2012="+0.35""#) && x.contains(r#"crs:HasCrop="True""#));
-        assert_eq!(r.hierarchical, vec!["People|bride", "SonVu Raw Pick|Bị loại|Nhắm mắt"]);
+        assert_eq!(r.hierarchical, vec!["People|bride", "Son Vu Media|Bị loại|Nhắm mắt"]);
         assert_eq!(bag_items(&x, "dc:subject"), vec!["bride", "Nhắm mắt"]);
         assert_eq!(x.matches("xmlns:xmp=").count(), 1);
         // Writing again changes nothing.
@@ -404,6 +414,22 @@ mod tests {
         assert_eq!(r.rating, Some(2));
         assert_eq!(r.label.as_deref(), Some("Red"));
         assert_eq!(r.hierarchical, vec!["People|bride"]);
+    }
+
+    #[test]
+    fn rewriting_clears_what_the_app_gave_before() {
+        // Rejected first (−1, red), then chosen with no stars and no label in the app.
+        let first = Meta { rating: Some(-1), label: Some("Red".into()), keywords: vec!["Bị loại|Mờ".into()], replace_ours: true };
+        let x = merge(None, &first);
+        let again = Meta { rating: None, label: None, keywords: vec!["Đã chọn".into()], replace_ours: true };
+        let r = read(&merge(Some(&x), &again));
+        assert_eq!(r.rating, Some(0));
+        assert_eq!(r.label, None);
+        assert_eq!(r.hierarchical, vec!["Son Vu Media|Đã chọn"]);
+        // A Lightroom sidecar the app never wrote keeps its stars and label.
+        let lr = LR.replace("SonVu Raw Pick|Đã chọn", "Khách|VIP");
+        let r = read(&merge(Some(&lr), &again));
+        assert_eq!((r.rating, r.label.as_deref()), (Some(2), Some("Red")));
     }
 
     #[test]

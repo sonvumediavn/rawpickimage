@@ -2776,7 +2776,7 @@ async function safetyCheck() {
 async function doWriteXmp() {
   const m = meta();
   if (!m || m.phase !== "ready") return toast("Phiên này chưa phân tích xong.");
-  const ok = await ask("App sẽ ghi file .xmp ngay cạnh mỗi file RAW gốc của phiên này: số sao, nhãn màu, và từ khoá «SonVu Raw Pick» (Đã chọn / Cần xem lại / Bị loại, loại ảnh, điểm AI, đoạn sự kiện).\n\nFile RAW không bị đụng tới. File .xmp đã có (do Lightroom ghi) được giữ nguyên các thông số chỉnh màu, chỉ thay sao, nhãn và từ khoá của app.", { title: "Ghi XMP cạnh ảnh gốc", ok: "Ghi XMP" });
+  const ok = await ask("App sẽ ghi file .xmp ngay cạnh mỗi file RAW gốc của phiên này: số sao, nhãn màu, và từ khoá «Son Vu Media» (Đã chọn / Cần xem lại / Bị loại, loại ảnh, điểm AI, đoạn sự kiện).\n\nFile RAW không bị đụng tới. File .xmp đã có (do Lightroom ghi) được giữ nguyên các thông số chỉnh màu, chỉ thay sao, nhãn và từ khoá của app.", { title: "Ghi XMP cạnh ảnh gốc", ok: "Ghi XMP" });
   if (!ok) return;
   try {
     const r = await invoke("write_xmp", { id: st.sid });

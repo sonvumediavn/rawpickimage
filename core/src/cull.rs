@@ -488,24 +488,45 @@ pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Pro
     if mode == ShootMode::Event {
         return cull_rules(items, s, profile, learned);
     }
-    let adj = s.for_mode();
+    let mut adj = s.for_mode();
+    // The mode's rules judge the AI's own picks; «AI tự chọn» off is applied after them.
+    let ai_pick = adj.options.ai_pick;
+    adj.options.ai_pick = true;
     let owned: Vec<Option<Analysis>> = items.iter().map(|a| a.map(|a| mode_view(a, mode))).collect();
     let refs: Vec<Option<&Analysis>> = owned.iter().map(Option::as_ref).collect();
     let mut out = cull_rules(&refs, &adj, profile, learned);
+    // Sơn's camera stars decided these: the mode's rules leave them alone.
+    let mine = camera_decided(items, &adj.options);
+    let kept: Vec<Decision> = out.iter().map(|v| v.decision).collect();
     mode_after(items, &mut out, mode);
     for v in &mut out {
-        if !v.overridden {
-            v.ai_decision = v.decision;
+        if mine[v.idx] {
+            v.decision = kept[v.idx];
         }
-    }
-    if !adj.options.ai_pick {
-        for v in &mut out {
-            if v.decision != Decision::Rejected(Reason::Broken) {
-                v.decision = Decision::Review;
-            }
+        v.ai_decision = v.decision;
+        if !ai_pick && !mine[v.idx] && v.decision != Decision::Rejected(Reason::Broken) {
+            v.decision = Decision::Review;
         }
     }
     out
+}
+
+/// Whether the camera stars alone decide each photo (as in [`cull_rules`]): not starred while
+/// only starred photos count, or starred while stars pick.
+fn camera_decided(items: &[Option<&Analysis>], o: &Options) -> Vec<bool> {
+    let ok: Vec<&Analysis> = items.iter().flatten().copied().collect();
+    let all_locked = ok.len() >= 5 && ok.iter().all(|a| a.protected);
+    let min_stars = o.min_stars.max(1);
+    items
+        .iter()
+        .map(|a| match a {
+            Some(a) if o.stars != StarMode::Off => {
+                let starred = a.stars >= min_stars || (a.protected && !all_locked);
+                !starred || o.stars == StarMode::Pick
+            }
+            _ => false,
+        })
+        .collect()
 }
 
 fn cull_rules(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profile>, learned: &Learned) -> Vec<Verdict> {
@@ -1615,6 +1636,27 @@ mod tests {
         let v = cull(&[Some(&a), Some(&b)], &s, None);
         assert_eq!(v[0].series, v[1].series, "same angle");
         assert_eq!(v[1].decision, Decision::Rejected(Reason::Blurry), "{:?}", v[1].notes);
+    }
+
+    #[test]
+    fn shoot_modes_keep_camera_stars_and_ai_opinion() {
+        // A soft product shot Sơn starred on the camera, with stars picking: still chosen.
+        let mut soft = photo("p", 0.0, [9.0, 4.0, 8.0, 8.0, 9.0], 1);
+        soft.stars = 3;
+        let good = photo("q", 400.0, [9.0, 9.0, 8.0, 8.0, 9.0], 0xF0F0);
+        let mut s = classic();
+        s.options.mode = ShootMode::Product;
+        s.options.stars = StarMode::Pick;
+        let v = cull(&[Some(&soft), Some(&good)], &s, None);
+        assert_eq!(v[0].decision, Decision::Selected, "{:?}", v[0].notes);
+        // «AI tự chọn» off: everything waits for Sơn, but the AI's opinion is still shown.
+        s.options.stars = StarMode::Off;
+        s.options.ai_pick = false;
+        let v = cull(&[Some(&soft), Some(&good)], &s, None);
+        assert_eq!(v[0].decision, Decision::Review);
+        assert_eq!(v[0].ai_decision, Decision::Rejected(Reason::Blurry));
+        assert_eq!(v[1].decision, Decision::Review);
+        assert_eq!(v[1].ai_decision, Decision::Selected);
     }
 
     #[test]
