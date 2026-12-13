@@ -913,7 +913,8 @@ async function gpuSetBase(sid, idx, path, key, alive = () => true) {
     if (!latest() || !alive()) return false;
     const bytes = await T.core.invoke("bin", { cmd: "file_bytes", args: { path } });
     if (!latest() || GPU.photo !== P) return false;
-    const blob = new Blob([bytes], { type: path.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg" });
+    // An ArrayBuffer from the app (a plain list of numbers on an IPC that can't send bytes).
+    const blob = new Blob([bytes instanceof ArrayBuffer ? bytes : new Uint8Array(bytes)], { type: path.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg" });
     const bmp = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
     if (!latest() || GPU.photo !== P) { bmp.close(); return false; }
     if (bmp.width !== P.w || bmp.height !== P.h) { bmp.close(); GPU.baseKey = null; return false; }
