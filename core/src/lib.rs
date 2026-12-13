@@ -31,6 +31,8 @@ pub mod fabric;
 pub mod lut;
 pub mod develop;
 pub mod rawdev;
+pub mod rawcolor;
+pub mod recipe;
 pub mod post;
 pub mod mesh;
 pub mod chat;

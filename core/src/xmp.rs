@@ -200,6 +200,106 @@ pub fn write_into(p: &Path, m: &Meta) -> Result<()> {
     Ok(())
 }
 
+const NS_CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
+/// This app's own namespace: `svm:Develop` marks the crs: colour settings as written by the app.
+const NS_SVM: &str = "http://ns.sonvumedia.vn/1.0/";
+
+/// A photo's colour settings as Camera Raw / Lightroom fields (`crs:`): attributes, and the
+/// point curves (`crs:ToneCurvePV2012…`, points 0–255).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CrsDevelop {
+    pub attrs: Vec<(String, String)>,
+    pub curves: Vec<(String, Vec<[i32; 2]>)>,
+}
+
+/// Every crs: colour field the app may write (so a rewrite leaves none of its old ones). The
+/// crop fields are not here: [`crate::crop`] owns those.
+const CRS_OURS: &[&str] = &[
+    "Version", "ProcessVersion", "HasSettings", "WhiteBalance", "Temperature", "Tint", "IncrementalTemperature", "IncrementalTint", "Exposure2012", "Contrast2012", "Highlights2012",
+    "Shadows2012", "Whites2012", "Blacks2012", "Texture", "Clarity2012", "Dehaze", "Vibrance", "Saturation", "ColorGradeBlending", "SplitToningBalance", "Sharpness",
+    "PostCropVignetteAmount", "GrainAmount", "ToneCurveName2012",
+];
+const CRS_BANDS: [&str; 8] = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
+const CRS_CURVES: [&str; 4] = ["ToneCurvePV2012", "ToneCurvePV2012Red", "ToneCurvePV2012Green", "ToneCurvePV2012Blue"];
+
+fn crs_ours(name: &str) -> bool {
+    CRS_OURS.contains(&name)
+        || CRS_BANDS.iter().any(|b| [format!("HueAdjustment{b}"), format!("SaturationAdjustment{b}"), format!("LuminanceAdjustment{b}")].iter().any(|n| n == name))
+        || ["Shadow", "Midtone", "Highlight", "Global"].iter().any(|z| ["Hue", "Sat", "Lum"].iter().any(|k| name == format!("ColorGrade{z}{k}")))
+        || CRS_CURVES.contains(&name)
+}
+
+/// Whether the sidecar holds a colour edit made in Lightroom / Camera Raw (crs: colour fields
+/// without this app's mark): the app then leaves it alone.
+pub fn has_lightroom_edit(x: &str) -> bool {
+    let theirs = ["crs:ProcessVersion", "crs:Exposure2012", "crs:WhiteBalance", "crs:Temperature", "crs:Contrast2012", "crs:ToneCurvePV2012"].iter().any(|n| field(x, n).is_some() || x.contains(&format!("<{n}>")));
+    theirs && field(x, "svm:Develop").is_none()
+}
+
+/// `existing` with the colour settings `d` written in (a new packet when there is none); None
+/// when it holds Lightroom's own colour edit, which is never overwritten.
+pub fn merge_develop(existing: Option<&str>, d: &CrsDevelop) -> Option<String> {
+    let base = existing.filter(|x| x.contains("<rdf:Description")).map(str::to_string).unwrap_or_else(empty_packet);
+    if has_lightroom_edit(&base) {
+        return None;
+    }
+    let mut x = base;
+    let mut names: Vec<String> = CRS_OURS.iter().map(|n| n.to_string()).collect();
+    for b in CRS_BANDS {
+        names.extend([format!("HueAdjustment{b}"), format!("SaturationAdjustment{b}"), format!("LuminanceAdjustment{b}")]);
+    }
+    for z in ["Shadow", "Midtone", "Highlight", "Global"] {
+        for k in ["Hue", "Sat", "Lum"] {
+            names.push(format!("ColorGrade{z}{k}"));
+        }
+    }
+    for n in &names {
+        x = remove_field(&x, &format!("crs:{n}"));
+    }
+    for c in CRS_CURVES {
+        x = remove_element(&x, &format!("crs:{c}"));
+    }
+    x = remove_field(&x, "svm:Develop");
+    for (k, v) in &d.attrs {
+        if crs_ours(k) {
+            x = add_attr(&x, &format!("crs:{k}"), v);
+        }
+    }
+    x = add_attr(&x, "svm:Develop", "1");
+    let mut children = String::new();
+    for (name, pts) in &d.curves {
+        if !CRS_CURVES.contains(&name.as_str()) {
+            continue;
+        }
+        let lis: String = pts.iter().map(|p| format!("     <rdf:li>{}, {}</rdf:li>\n", p[0], p[1])).collect();
+        children.push_str(&format!("\n   <crs:{name}>\n    <rdf:Seq>\n{lis}    </rdf:Seq>\n   </crs:{name}>"));
+    }
+    if !children.is_empty() {
+        x = add_children(&x, &children);
+    }
+    for (p, ns) in [("crs", NS_CRS), ("svm", NS_SVM)] {
+        if !x.contains(&format!("xmlns:{p}=")) {
+            x = add_attr(&x, &format!("xmlns:{p}"), ns);
+        }
+    }
+    Some(x)
+}
+
+/// Write `d` into the sidecar of `photo` (created when missing), atomically. False when the
+/// sidecar holds Lightroom's own colour edit (left as it is).
+pub fn write_develop(photo: &Path, d: &CrsDevelop) -> Result<bool> {
+    let p = sidecar_for(photo);
+    let existing = std::fs::read(&p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let Some(body) = merge_develop(existing.as_deref(), d) else { return Ok(false) };
+    if existing.as_deref() == Some(body.as_str()) {
+        return Ok(true);
+    }
+    let tmp = p.with_extension("xmp.tmp");
+    std::fs::write(&tmp, body.as_bytes()).with_context(|| format!("ghi {}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).with_context(|| format!("ghi {}", p.display()))?;
+    Ok(true)
+}
+
 fn empty_packet() -> String {
     "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Son Vu Media\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"/>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n".into()
 }
@@ -376,6 +476,41 @@ mod tests {
   </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>"#;
+
+    fn sample_develop() -> CrsDevelop {
+        CrsDevelop {
+            attrs: vec![("WhiteBalance".into(), "Custom".into()), ("Temperature".into(), "4850".into()), ("Tint".into(), "+6".into()), ("Exposure2012".into(), "-0.70".into())],
+            curves: vec![("ToneCurvePV2012".into(), vec![[0, 0], [128, 140], [255, 255]])],
+        }
+    }
+
+    #[test]
+    fn develop_goes_into_our_sidecar_and_keeps_stars() {
+        let m = Meta { rating: Some(3), keywords: vec!["Đã chọn".into()], ..Default::default() };
+        let x = merge(None, &m);
+        let y = merge_develop(Some(&x), &sample_develop()).expect("ours");
+        assert!(y.contains(r#"crs:Temperature="4850""#) && y.contains(r#"crs:Exposure2012="-0.70""#), "{y}");
+        assert!(y.contains("<rdf:li>128, 140</rdf:li>") && y.contains("xmlns:crs=") && y.contains(r#"svm:Develop="1""#));
+        assert_eq!(read(&y).rating, Some(3));
+        // Again, with other numbers: no field twice, the old curve gone.
+        let mut d2 = sample_develop();
+        d2.attrs[3].1 = "+0.30".into();
+        d2.curves.clear();
+        let z = merge_develop(Some(&y), &d2).expect("still ours");
+        assert_eq!(z.matches("crs:Exposure2012=").count(), 1);
+        assert!(z.contains(r#"crs:Exposure2012="+0.30""#) && !z.contains("ToneCurvePV2012"), "{z}");
+        assert_eq!(z.matches("xmlns:crs=").count(), 1);
+    }
+
+    #[test]
+    fn lightroom_edit_is_never_overwritten() {
+        assert!(has_lightroom_edit(LR));
+        assert_eq!(merge_develop(Some(LR), &sample_develop()), None);
+        // A crop written by the culling view alone is not a Lightroom colour edit.
+        let crop_only = r#"<x:xmpmeta><rdf:RDF><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:HasCrop="True" crs:CropTop="0.1"/></rdf:RDF></x:xmpmeta>"#;
+        let y = merge_develop(Some(crop_only), &sample_develop()).expect("ours");
+        assert!(y.contains(r#"crs:HasCrop="True""#) && y.contains(r#"crs:Tint="+6""#), "{y}");
+    }
 
     #[test]
     fn new_sidecar_has_every_field() {

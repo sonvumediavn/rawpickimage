@@ -41,6 +41,24 @@
     return data;
   }
 
+  /** A command that answers with bytes (the GPU preview's pixels): an ArrayBuffer. */
+  async function apiBin(cmd, args) {
+    if (demo) throw "Không có trong bản xem thử";
+    await whenReady;
+    const r = await fetch("/api/bin/" + cmd, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-RP": "1" },
+      body: JSON.stringify(args || {}),
+    });
+    if (!r.ok) {
+      let msg = "Lỗi " + r.status;
+      try { msg = (await r.json()).error || msg; } catch { /* not JSON */ }
+      throw msg;
+    }
+    return await r.arrayBuffer();
+  }
+
   function connectEvents() {
     if (demo) return;
     const es = new EventSource("/api/events");
@@ -134,7 +152,7 @@
     // In a browser only folders can be picked (no single photos).
     web: true,
     core: {
-      invoke: (cmd, args) => (cmd === "call" ? api(args.cmd, args.args) : api(cmd, args)),
+      invoke: (cmd, args) => (cmd === "call" ? api(args.cmd, args.args) : cmd === "bin" ? apiBin(args.cmd, args.args) : api(cmd, args)),
       convertFileSrc: (p) => (demo ? p : "/file?p=" + encodeURIComponent(p)),
     },
     event: {

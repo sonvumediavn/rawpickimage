@@ -5,6 +5,7 @@
 
 use super::*;
 use rawpick_core::faces::{FaceDetector, RawFace};
+use rawpick_core::rawdev::{self, Linear};
 use rawpick_core::retouch::{self, Plane, Segmenter, Settings};
 use std::sync::OnceLock;
 
@@ -72,6 +73,64 @@ struct Cached {
     draft: Option<Draft>,
     /// The photo's own size, which «100%» refers to.
     full: (u32, u32),
+    /// RAW files: the sensor data, to develop again with another white balance or exposure.
+    /// `img` is the photo as shot (what faces are found and the AI parts made on).
+    raw: Option<Arc<Linear>>,
+    /// The photo developed with recent edits' white balance and exposure, newest first.
+    bases: Vec<(RawKey, Arc<image::RgbImage>)>,
+}
+
+/// What developing a RAW file depends on: the white balance and exposure sliders (as bits).
+#[derive(Clone, Copy, PartialEq)]
+struct RawKey {
+    temp: u32,
+    tint: u32,
+    ev: u32,
+}
+
+impl RawKey {
+    fn of(d: &rawpick_core::develop::Develop) -> RawKey {
+        RawKey { temp: d.temp.to_bits(), tint: d.tint.to_bits(), ev: d.exposure.to_bits() }
+    }
+
+    fn as_shot(&self) -> bool {
+        f32::from_bits(self.temp) == 0.0 && f32::from_bits(self.tint) == 0.0 && f32::from_bits(self.ev) == 0.0
+    }
+}
+
+/// `raw` developed with the white balance and exposure of `s`, or None when that is the photo
+/// as shot.
+fn developed(raw: &Linear, s: &Settings) -> Option<image::RgbImage> {
+    if RawKey::of(&s.dev).as_shot() {
+        return None;
+    }
+    Some(rawdev::render(raw, &raw.color.look(s.dev.temp, s.dev.tint, s.dev.exposure)))
+}
+
+/// For a RAW file the white balance and exposure are applied while developing it (on the
+/// sensor's linear data): the colour panels must not apply them a second time.
+fn without_raw_parts(s: &Settings) -> Settings {
+    let mut s = s.clone();
+    s.dev.temp = 0.0;
+    s.dev.tint = 0.0;
+    s.dev.exposure = 0.0;
+    s
+}
+
+/// The light a RAW file was shot under and the one the sliders give now (kelvin, tint), as
+/// Lightroom would show them.
+#[derive(Serialize, Clone, Copy)]
+pub struct RawWb {
+    shot: [f64; 2],
+    now: [f64; 2],
+}
+
+fn raw_wb(raw: Option<&Arc<Linear>>, s: &Settings) -> Option<RawWb> {
+    let c = &raw?.color;
+    let shot = c.as_shot_k?;
+    let now = c.kelvin(s.dev.temp, s.dev.tint)?;
+    let r = |v: (f64, f64)| [v.0.round(), (v.1 * 10.0).round() / 10.0];
+    Some(RawWb { shot: r(shot), now: r(now) })
 }
 
 /// What the AI blemish fill depends on (amounts as bits, so they compare exactly). The person
@@ -110,6 +169,8 @@ struct Draft {
     person: Option<Plane>,
     bodies: Option<Vec<rawpick_core::pose::Skeleton>>,
     staged: Option<(StageKey, image::RgbImage)>,
+    /// RAW: the photo developed for the newest edit, at this size.
+    base: Option<(RawKey, Arc<image::RgbImage>)>,
 }
 
 fn remember<K: PartialEq + Copy>(v: &mut Vec<(K, Arc<image::RgbImage>)>, k: K, img: Arc<image::RgbImage>) {
@@ -159,6 +220,22 @@ impl Cached {
         (key, staged)
     }
 
+    /// RAW files: the photo developed with the white balance and exposure of `s` (kept for the
+    /// next previews); None when that is the photo as shot, or not a RAW file.
+    fn base(&mut self, s: &Settings) -> Option<Arc<image::RgbImage>> {
+        let raw = self.raw.clone()?;
+        let k = RawKey::of(&s.dev);
+        if k.as_shot() {
+            return None;
+        }
+        if let Some(b) = recall(&self.bases, &k) {
+            return Some(b);
+        }
+        let b = Arc::new(developed(&raw, s)?);
+        remember(&mut self.bases, k, b.clone());
+        Some(b)
+    }
+
     /// The quick preview's copy of the photo, made once.
     fn draft(&mut self) -> &mut Draft {
         if self.draft.is_none() {
@@ -170,6 +247,7 @@ impl Cached {
                 person: None,
                 bodies: None,
                 staged: None,
+                base: None,
                 img,
             });
         }
@@ -608,6 +686,8 @@ pub struct PreviewOut {
     full: [u32; 2],
     /// With a colour match from a sample: how close this photo came, and what to nudge.
     closeness: Option<rawpick_core::develop::Closeness>,
+    /// RAW files: the light it was shot under and the one the sliders give (K, tint).
+    raw: Option<RawWb>,
 }
 
 /// `draft`: a quick, smaller preview while a slider is being dragged.
@@ -621,7 +701,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     let before = dir.join(format!("{key}-goc-r.jpg"));
     let mut cache = st().cache.lock().unwrap();
     if st().ticket.load(Ordering::SeqCst) != ticket {
-        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false, full: [0, 0], closeness: None });
+        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false, full: [0, 0], closeness: None, raw: None });
     }
     if cache.as_ref().map(|c| c.path != path).unwrap_or(true) {
         // Another photo: the big copy of the last one goes (never waiting for it: a zoomed
@@ -631,13 +711,13 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
                 *z = None;
             }
         }
-        let (img, full) = load_retouch(&path, PREVIEW_LONG)?;
+        let Loaded { img, full, raw } = load_retouch(&path, PREVIEW_LONG)?;
         let faces = faces_of(app, &img);
         let extras = extras_of(app, &img, &faces);
         if !before.exists() {
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
-        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full });
+        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] });
     }
     let c = cache.as_mut().unwrap();
     if wants_person(&s) && c.person.is_none() {
@@ -657,19 +737,37 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     let ai = inpainter(app);
     let (skey, staged) = c.staged(&s, use_person, ai.as_deref().map(|m| m as &dyn retouch::Inpainter), draft);
     let (faces, has_body) = (c.faces.len(), s.needs_body() && c.bodies.as_ref().is_some_and(|b| !b.is_empty()));
+    // RAW: developed again with this edit's white balance and exposure, the AI parts carried
+    // over; the colour panels then skip those two.
+    let s_run = if c.raw.is_some() { without_raw_parts(&s) } else { s.clone() };
+    let base = c.base(&s);
     let r = if draft && c.img.width().max(c.img.height()) > DRAFT_LONG {
         let d = c.draft();
         if d.staged.as_ref().map(|(k, _)| *k != skey).unwrap_or(true) {
             d.staged = Some((skey, metrics::resize(&staged, d.img.width(), d.img.height())));
         }
-        let small = d.staged.as_ref().unwrap().1.clone();
+        let mut small = d.staged.as_ref().unwrap().1.clone();
+        let small_base = base.as_ref().map(|b| {
+            let k = RawKey::of(&s.dev);
+            if d.base.as_ref().map(|(x, _)| *x != k).unwrap_or(true) {
+                d.base = Some((k, Arc::new(metrics::resize(b, d.img.width(), d.img.height()))));
+            }
+            d.base.as_ref().unwrap().1.clone()
+        });
+        if let Some(b) = &small_base {
+            small = rawdev::rebase(&small, &d.img, b);
+        }
         let person = if use_person { d.person.as_ref() } else { None };
         let bodies = if s.needs_body() { d.bodies.clone().unwrap_or_default() } else { vec![] };
-        retouch::render_staged(&d.img, small, &d.faces, &d.extras, &bodies, person, &s)
+        retouch::render_staged(small_base.as_deref().unwrap_or(&d.img), small, &d.faces, &d.extras, &bodies, person, &s_run)
     } else {
         let person = if use_person { c.person.as_ref() } else { None };
         let bodies = if s.needs_body() { c.bodies.clone().unwrap_or_default() } else { vec![] };
-        retouch::render_staged(&c.img, (*staged).clone(), &c.faces, &c.extras, &bodies, person, &s)
+        let staged = match &base {
+            Some(b) => rawdev::rebase(&staged, &c.img, b),
+            None => (*staged).clone(),
+        };
+        retouch::render_staged(base.as_deref().unwrap_or(&c.img), staged, &c.faces, &c.extras, &bodies, person, &s_run)
     };
     let (bytes, ext) = match r.to_rgba() {
         Some(rgba) => {
@@ -679,13 +777,19 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
         }
         None => (metrics::encode_jpeg(&r.rgb, if draft { 85 } else { 90 }).map_err(|e| format!("{e:#}"))?, "jpg"),
     };
-    // A new name each time (the page would show the cached old one), older ones cleared.
+    // A new name each time (the page would show the cached old one), older ones cleared but
+    // the last one: the page shows it until this one arrives, and its GPU preview may still be
+    // reading it.
     if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("xem-") {
-                let _ = std::fs::remove_file(e.path());
-            }
+        let mut old: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("xem-"))
+            .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), e.path()))
+            .collect();
+        old.sort();
+        old.pop();
+        for (_, p) in old {
+            let _ = std::fs::remove_file(p);
         }
     }
     let out = dir.join(format!("xem-{key}-{ticket}.{ext}"));
@@ -705,7 +809,8 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
         }
         _ => None,
     };
-    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body, full: [c.full.0, c.full.1], closeness })
+    let raw = raw_wb(c.raw.as_ref(), &s);
+    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body, full: [c.full.0, c.full.1], closeness, raw })
 }
 
 #[derive(Serialize)]
@@ -740,8 +845,8 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
     }
     if zoom.as_ref().map(|z| z.c.path != path).unwrap_or(true) {
         *zoom = None;
-        let (img, full) = load_retouch(&path, DETAIL_LONG)?;
-        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full };
+        let Loaded { img, full, raw } = load_retouch(&path, DETAIL_LONG)?;
+        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] };
         *zoom = Some(Zoom { c, synced: false, shown: None });
     }
     let z = zoom.as_mut().unwrap();
@@ -796,9 +901,19 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
                 // Each is the size of the photo: keep only the newest.
                 z.c.filled.truncate(1);
                 z.c.staged.truncate(1);
+                let s_run = if z.c.raw.is_some() { without_raw_parts(&s) } else { s.clone() };
+                if newer() {
+                    return none();
+                }
+                let base = z.c.base(&s);
+                z.c.bases.truncate(1);
+                let staged = match &base {
+                    Some(b) => rawdev::rebase(&staged, &z.c.img, b),
+                    None => (*staged).clone(),
+                };
                 let person = if use_person { z.c.person.as_ref() } else { None };
                 let bodies = if s.needs_body() { z.c.bodies.clone().unwrap_or_default() } else { vec![] };
-                let Some(r) = retouch::render_staged_or_stop(&z.c.img, (*staged).clone(), &z.c.faces, &z.c.extras, &bodies, person, &s, &newer) else {
+                let Some(r) = retouch::render_staged_or_stop(base.as_deref().unwrap_or(&z.c.img), staged, &z.c.faces, &z.c.extras, &bodies, person, &s_run, &newer) else {
                     return none();
                 };
                 let r = Arc::new(r);
@@ -884,6 +999,10 @@ pub struct SaveReport {
     out_dir: String,
     saved: usize,
     errors: Vec<String>,
+    /// RAW photos whose colour settings went into their .xmp for Lightroom.
+    xmp: usize,
+    /// RAW photos already edited in Lightroom: their .xmp was left as it was.
+    xmp_lightroom: usize,
 }
 
 /// «<folder> anh chinh» next to the show's folder.
@@ -892,14 +1011,20 @@ fn out_dir_for(source: &Path) -> PathBuf {
     source.parent().unwrap_or(source).join(format!("{name} anh chinh"))
 }
 
-pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: u8) -> Result<SaveReport, String> {
-    let s = with_look(app, s);
+/// Save photos `idxs` edited with `given` into «… anh chinh». `own`: a photo with an edit of its
+/// own is saved with that edit, the others with `given`. `xmp`: a RAW photo's colour settings
+/// also go into its .xmp, so Lightroom / Camera Raw opens it with the same colours (an edit
+/// made in Lightroom is never overwritten). Each saved photo keeps the edit it was saved with.
+pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, given: Settings, quality: u8, own: bool, xmp: bool) -> Result<SaveReport, String> {
     let (paths, source) = {
         let map = app.sessions.lock().unwrap();
         let sess = map.get(&id).ok_or("Phiên đã đóng")?;
         let paths: Vec<PathBuf> = idxs.iter().filter_map(|i| sess.items.get(*i).map(|x| x.path.clone())).collect();
         (paths, sess.source.clone().ok_or("Phiên chưa có thư mục")?)
     };
+    let work = pipeline::work_dir(&app.data_dir, Path::new(&source));
+    let book = own.then(|| recipe_book(&work));
+    let (mut kept, mut xmp_n, mut xmp_lr) = (vec![], 0usize, 0usize);
     if paths.is_empty() {
         return Err("Chưa có ảnh nào để chỉnh".into());
     }
@@ -915,8 +1040,17 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
             break;
         }
         on_step(k, n, "Đang chỉnh và lưu ảnh");
+        let mine: Settings = book.as_ref().and_then(|b| b.get(p)).and_then(|r| serde_json::from_value(r.settings.clone()).ok()).unwrap_or_else(|| given.clone());
+        let s = with_look(app, mine.clone());
         let mut one = || -> Result<(), String> {
-            let img = load_retouch(p, u32::MAX)?.0;
+            let Loaded { img, raw, .. } = load_retouch(p, u32::MAX)?;
+            // RAW: developed with this edit's white balance and exposure (the AI parts are
+            // made on the photo as shot, then carried over, as in the preview).
+            let base = raw.as_deref().and_then(|r| developed(r, &s));
+            let s_run = if raw.is_some() { without_raw_parts(&s) } else { s.clone() };
+            // Its white balance in Kelvin, for Lightroom (a RAW photo only).
+            let wb = raw.as_deref().and_then(|r| r.color.kelvin(s.dev.temp, s.dev.tint));
+            drop(raw);
             let faces = if s.needs_faces() || s.style.is_some() { faces_of(app, &img) } else { vec![] };
             let mut extras = extras_of(app, &img, &faces);
             if s.fabric > 0.0 {
@@ -925,7 +1059,20 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
             let person = if wants_person(&s) { person_mask(app, &img) } else { None };
             let bodies = if s.needs_body() { bodies_of(app, &img, &faces) } else { vec![] };
             let ai = inpainter(app);
-            let r = retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s, ai.as_deref().map(|m| m as &dyn retouch::Inpainter));
+            let r = match &base {
+                None => retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s_run, ai.as_deref().map(|m| m as &dyn retouch::Inpainter)),
+                Some(b) => {
+                    let staged = match ai.as_deref() {
+                        Some(ai) => {
+                            let filled = retouch::ai_fill_pass(&img, &faces, &extras, person.as_ref(), &s, ai);
+                            retouch::ai_skin_pass(&filled, &faces, &extras, &s, ai)
+                        }
+                        None => img.clone(),
+                    };
+                    let staged = rawdev::rebase(&staged, &img, b);
+                    retouch::render_staged(b, staged, &faces, &extras, &bodies, person.as_ref(), &s_run)
+                }
+            };
             drop(person);
             let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "anh".into());
             let (bytes, ext) = match r.to_rgba() {
@@ -945,15 +1092,117 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, s: Settings, quality: 
                 k += 1;
             }
             used.insert(dst.clone());
-            write_atomic(&dst, &bytes)
+            write_atomic(&dst, &bytes)?;
+            // Lightroom reads a DNG's settings from inside the file, never from a .xmp beside it.
+            let dng = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"));
+            if xmp && wb.is_some() && !dng {
+                match rawpick_core::xmp::write_develop(p, &rawpick_core::develop::to_crs(&s.dev, wb)) {
+                    Ok(true) => xmp_n += 1,
+                    Ok(false) => xmp_lr += 1,
+                    Err(e) => return Err(format!("đã lưu ảnh nhưng không ghi được .xmp: {e:#}")),
+                }
+            }
+            Ok(())
         };
         match one() {
-            Ok(()) => saved += 1,
+            Ok(()) => {
+                saved += 1;
+                kept.push((p.clone(), mine));
+            }
             Err(e) => errors.push(format!("{}: {e}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())),
         }
     }
     on_step(n, n, "Đang chỉnh và lưu ảnh");
-    Ok(SaveReport { out_dir: out_dir.display().to_string(), saved, errors })
+    if let Err(e) = keep_edits(&work, kept) {
+        errors.push(format!("Không ghi nhớ được chỉnh riêng của từng ảnh: {e}"));
+    }
+    Ok(SaveReport { out_dir: out_dir.display().to_string(), saved, errors, xmp: xmp_n, xmp_lightroom: xmp_lr })
+}
+
+// ------------------------------------------------------------------ each photo's own edit
+
+/// One change to the book at a time (the page and a batch save may both write it).
+static BOOK: Mutex<()> = Mutex::new(());
+
+fn recipe_book(work: &Path) -> rawpick_core::recipe::RecipeBook {
+    rawpick_core::recipe::RecipeBook::load(&work.join("retouch"))
+}
+
+/// Only what differs from the defaults (`{}` for an untouched photo): the book stays small
+/// even when a whole show has edits of its own.
+fn slim(v: &serde_json::Value, d: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    match (v, d) {
+        (Value::Object(a), Value::Object(b)) => {
+            let mut out = serde_json::Map::new();
+            for (k, x) in a {
+                match b.get(k) {
+                    Some(y) => {
+                        if let Some(z) = slim(x, y) {
+                            out.insert(k.clone(), z);
+                        }
+                    }
+                    None => {
+                        out.insert(k.clone(), x.clone());
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
+        _ => (v != d).then(|| v.clone()),
+    }
+}
+
+fn recipe_value(s: &Settings) -> serde_json::Value {
+    let d = serde_json::to_value(Settings::default()).unwrap_or_default();
+    serde_json::to_value(s).ok().and_then(|v| slim(&v, &d)).unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// These photos now have these edits of their own.
+fn keep_edits(work: &Path, edits: Vec<(PathBuf, Settings)>) -> Result<(), String> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let _g = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = recipe_book(work);
+    let mut changed = false;
+    for (p, s) in edits {
+        changed |= b.set(&p, Some(recipe_value(&s)));
+    }
+    if changed {
+        b.save().map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(())
+}
+
+/// The photo's own edit (every setting, defaults filled in), if it has one.
+pub fn op_recipe_get(app: &App, id: u32, idx: usize) -> Result<Option<Settings>, String> {
+    let (path, work) = photo_path(app, id, idx)?;
+    let b = recipe_book(&work);
+    Ok(b.get(&path).and_then(|r| serde_json::from_value(r.settings.clone()).ok()))
+}
+
+/// Give the photo this edit of its own (made on it in «Chỉnh ảnh»).
+pub fn op_recipe_set(app: &App, id: u32, idx: usize, s: Settings) -> Result<bool, String> {
+    let (path, work) = photo_path(app, id, idx)?;
+    keep_edits(&work, vec![(path, s)])?;
+    Ok(true)
+}
+
+/// The photos of the session that have an edit of their own.
+pub fn op_recipes(app: &App, id: u32) -> Result<Vec<usize>, String> {
+    let (items, source) = {
+        let map = app.sessions.lock().unwrap();
+        let s = map.get(&id).ok_or("Phiên đã đóng")?;
+        let items: Vec<PathBuf> = s.items.iter().map(|x| x.path.clone()).collect();
+        (items, s.source.clone().ok_or("Phiên chưa có thư mục")?)
+    };
+    let b = recipe_book(&pipeline::work_dir(&app.data_dir, Path::new(&source)));
+    let mine: std::collections::HashSet<PathBuf> = b.photos().into_iter().collect();
+    if mine.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(items.iter().enumerate().filter(|(_, p)| mine.contains(*p)).map(|(i, _)| i).collect())
 }
 
 fn export_err(e: &std::io::Error) -> String {
@@ -994,7 +1243,7 @@ pub struct StyleReport {
 pub fn op_learn_style(app: &Arc<App>, path: &str, name: &str) -> Result<StyleReport, String> {
     let name = look_name(name)?;
     let p = Path::new(path);
-    let img = load_retouch(p, PREVIEW_LONG).map_err(|e| format!("Không mở được ảnh mẫu: {e}"))?.0;
+    let img = load_retouch(p, PREVIEW_LONG).map_err(|e| format!("Không mở được ảnh mẫu: {e}"))?.img;
     let faces = faces_of(app, &img);
     let skin = parser(app).and_then(|pa| retouch::skin_map(&img, &faces, &pa));
     let f = skin.as_ref().map(|m| move |x: u32, y: u32| m.get_pixel(x.min(m.width() - 1), y.min(m.height() - 1))[0] as f32 / 255.0);
@@ -1022,7 +1271,7 @@ fn preview_img(app: &App, id: u32, idx: usize) -> Result<image::RgbImage, String
             return Ok(c.img.clone());
         }
     }
-    Ok(load_retouch(&path, PREVIEW_LONG)?.0)
+    Ok(load_retouch(&path, PREVIEW_LONG)?.img)
 }
 
 /// «Tự động» like Lightroom's Auto, for this photo.
@@ -1075,17 +1324,25 @@ pub fn op_learn_style_from(app: &Arc<App>, id: u32, idx: usize, name: &str) -> R
 
 // ------------------------------------------------------------------ RAW sensor data, read ahead
 
+/// A photo read for retouching: upright, as shot, its full size, and for RAW files the sensor
+/// data it was developed from (to develop again with another white balance or exposure).
+struct Loaded {
+    img: image::RgbImage,
+    full: (u32, u32),
+    raw: Option<Arc<Linear>>,
+}
+
 /// Photos read ahead (the next ones in the strip), so going to the next photo is instant even
 /// for RAW files, whose real development takes about a second. Key: path and long side.
-fn ahead() -> &'static Mutex<Vec<((PathBuf, u32), (image::RgbImage, (u32, u32)))>> {
-    static A: OnceLock<Mutex<Vec<((PathBuf, u32), (image::RgbImage, (u32, u32)))>>> = OnceLock::new();
+fn ahead() -> &'static Mutex<Vec<((PathBuf, u32), Loaded)>> {
+    static A: OnceLock<Mutex<Vec<((PathBuf, u32), Loaded)>>> = OnceLock::new();
     A.get_or_init(|| Mutex::new(vec![]))
 }
 
 /// A photo for retouching, upright, at most `long` px, and its full size. RAW files are
 /// developed from their sensor data (all highlights and colours the camera recorded); when the
 /// RAW decoder does not know a camera, its embedded JPEG is used as before.
-fn load_retouch(path: &Path, long: u32) -> Result<(image::RgbImage, (u32, u32)), String> {
+fn load_retouch(path: &Path, long: u32) -> Result<Loaded, String> {
     // Taken out under one lock, in its own block: a guard made in an `if let` condition lives
     // through the whole body, so locking `ahead` again in there never returned (and the
     // preview, which calls this holding the cache, froze every later preview with it).
@@ -1099,17 +1356,20 @@ fn load_retouch(path: &Path, long: u32) -> Result<(image::RgbImage, (u32, u32)),
     }
 }
 
-fn read_retouch(path: &Path, long: u32) -> Result<(image::RgbImage, (u32, u32)), String> {
+fn read_retouch(path: &Path, long: u32) -> Result<Loaded, String> {
     if preview::is_raw(path) {
-        match rawpick_core::rawdev::develop(path, long) {
-            Ok(d) => return Ok((d.rgb, (d.full_w, d.full_h))),
+        match rawdev::decode_linear(path, long) {
+            Ok(lin) => {
+                let img = rawdev::render(&lin, &rawdev::RawLook { gains: lin.color.as_shot, exposure: 0.0 });
+                return Ok(Loaded { img, full: (lin.full_w, lin.full_h), raw: Some(Arc::new(lin)) });
+            }
             Err(e) => eprintln!("RAW {}: {e:#}, dùng ảnh JPEG nhúng", path.display()),
         }
     }
     let pv = preview::load(path, long).map_err(|e| format!("{e:#}"))?;
     let full = (pv.native_w, pv.native_h);
     let img = if pv.rgb.width().max(pv.rgb.height()) > long { metrics::resize_long(&pv.rgb, long) } else { pv.rgb };
-    Ok((img, full))
+    Ok(Loaded { img, full, raw: None })
 }
 
 /// Read the photos `idxs` ahead in the background (at preview size), keeping at most three.
@@ -1132,4 +1392,76 @@ pub fn op_prefetch(app: &Arc<App>, id: u32, idxs: Vec<usize>) -> Result<bool, St
         }
     });
     Ok(true)
+}
+
+// ------------------------------------------------------------------ GPU preview (Phase 4)
+
+/// What the page's GPU preview develops while a colour slider moves (gpu.js): the photo the
+/// preview shows, at the preview's size (see [`rawdev::gpu_source`]).
+pub fn op_gpu_source(app: &Arc<App>, id: u32, idx: usize) -> Result<Vec<u8>, String> {
+    let (path, _) = photo_path(app, id, idx)?;
+    let (img, raw) = {
+        let cache = st().cache.lock().unwrap();
+        match cache.as_ref().filter(|c| c.path == path) {
+            Some(c) => (Some(c.img.clone()), c.raw.clone()),
+            None => (None, None),
+        }
+    };
+    let (img, raw) = match img {
+        Some(i) => (i, raw),
+        None => {
+            let l = load_retouch(&path, PREVIEW_LONG)?;
+            (l.img, l.raw)
+        }
+    };
+    Ok(rawdev::gpu_source(raw.as_deref(), &img))
+}
+
+/// A preview file the page shows (the GPU preview starts from it): only files of the app's
+/// own folder.
+pub fn op_file_bytes(app: &App, path: &str) -> Result<Vec<u8>, String> {
+    let base = app.data_dir.canonicalize().unwrap_or_else(|_| app.data_dir.clone());
+    let c = Path::new(path).canonicalize().ok().filter(|c| c.starts_with(&base) && c.is_file()).ok_or("Không có ảnh này")?;
+    if !c.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("png")) {
+        return Err("Không được phép".into());
+    }
+    std::fs::read(&c).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_keeps_only_what_was_changed() {
+        let mut s = Settings::default();
+        s.smooth = 40.0;
+        s.dev.exposure = -0.5;
+        s.dev.hue[2] = 10.0;
+        let v = recipe_value(&s);
+        let o = v.as_object().unwrap();
+        assert_eq!(o.len(), 2, "{v}");
+        assert_eq!(o["dev"].as_object().unwrap().len(), 2, "{v}");
+        // Read back: the rest from the defaults.
+        let back: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(back, s);
+        // Untouched: an empty edit of its own (not «no edit», which would follow the screen).
+        assert_eq!(recipe_value(&Settings::default()), serde_json::json!({}));
+    }
+
+    #[test]
+    fn edits_are_kept_by_photo() {
+        let dir = std::env::temp_dir().join(format!("svm-recipe-{}", rand_u32()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("DSC_0001.NEF");
+        std::fs::write(&photo, b"raw").unwrap();
+        let work = dir.join("work");
+        let mut s = Settings::default();
+        s.dev.temp = 12.0;
+        keep_edits(&work, vec![(photo.clone(), s.clone())]).unwrap();
+        let b = recipe_book(&work);
+        let got: Settings = serde_json::from_value(b.get(&photo).unwrap().settings.clone()).unwrap();
+        assert_eq!(got, s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

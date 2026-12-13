@@ -139,6 +139,11 @@ const rt = {
   shownKey: "", full: [0, 0],
   // Settings copied with Ctrl+C, to paste on other photos.
   clip: null,
+  // Photos (session indexes) with an edit of their own; the settings the photo on screen came
+  // with; a change waiting to be remembered (photo index) and its timer.
+  own: new Set(), arrive: "", editIdx: null, keepTimer: null,
+  // RAW white balance of the photo on screen, in Kelvin: { shot: [K, tint], now: [K, tint] }.
+  wb: null,
 };
 
 /* Zoom. Both panes (the edit, and the original beside it for «So sánh») show the same part of
@@ -183,18 +188,77 @@ async function openRetouch(list, at = 0) {
   if (!rt.info.faces_ok) toast("Thiếu mô hình nhận diện khuôn mặt: chỉ chỉnh được màu và nền.", 8000);
   rt.list = list; rt.at = Math.max(0, Math.min(at, list.length - 1));
   if (!rt.s) { rt.look = "Gốc"; rtApplyAudience(); }
+  rt.own = new Set(await invoke("retouch_recipes", { id: st.sid }).catch(() => []));
+  rt.wb = null;
+  gpuHide();
+  gpuReady();
   rt.open = true;
   rtZoomReset();
   $("retouch").hidden = false;
+  await rtLoadOwn();
   renderRtPanel();
   renderRtStrip();
   rtLayout();
-  rtRender(true);
+  rtRender(true, false, true);
 }
 
 function closeRetouch() {
+  rtKeepNow();
+  gpuHide();
   rt.open = false;
   $("retouch").hidden = true;
+}
+
+/* Each photo remembers its own edit (kept in the session, never in the photo): a photo edited
+ * before opens with its edit; one not edited yet starts from the settings on screen, as always. */
+
+/** The photo on screen: its own edit on the sliders, if it has one. */
+async function rtLoadOwn() {
+  const idx = rt.list[rt.at];
+  if (rt.own.has(idx)) {
+    try {
+      const s = await invoke("retouch_recipe_get", { id: st.sid, idx });
+      if (s && rt.list[rt.at] === idx) { rt.s = Object.assign(rtDefaults(), s); rt.look = ""; }
+    } catch (e) { console.warn("retouch_recipe_get", e); }
+  }
+  if (rt.list[rt.at] === idx) rt.arrive = JSON.stringify(rt.s);
+}
+
+/** Something was changed on the photo on screen: remember it a moment after the last change. */
+function rtMarkEdit() {
+  const idx = rt.list[rt.at];
+  if (rt.editIdx !== null && rt.editIdx !== idx) rtKeepNow();
+  rt.editIdx = idx;
+  clearTimeout(rt.keepTimer);
+  rt.keepTimer = setTimeout(rtKeepNow, 800);
+}
+
+/** Remember the edit waiting (the settings on screen belong to that photo until it is left). */
+function rtKeepNow() {
+  clearTimeout(rt.keepTimer);
+  const idx = rt.editIdx;
+  if (idx === null || idx === undefined) return;
+  rt.editIdx = null;
+  const key = JSON.stringify(rt.s);
+  // Looked at, nothing changed: it keeps following the settings on screen.
+  if (!rt.own.has(idx) && key === rt.arrive) return;
+  rt.own.add(idx);
+  if (rt.list[rt.at] === idx) rt.arrive = key;
+  const k = rt.list.indexOf(idx);
+  const b = k >= 0 && $("rtStrip").children[k];
+  if (b) b.classList.add("own");
+  invoke("retouch_recipe_set", { id: st.sid, idx, settings: rt.s }).catch((e) => console.warn("retouch_recipe_set", e));
+}
+
+/** RAW white balance next to the temperature and tint sliders. */
+function rtShowWb() {
+  for (const el of $("rtPanel").querySelectorAll("[data-wb]")) {
+    const w = rt.wb, i = +el.dataset.wb;
+    if (!w) { el.textContent = ""; el.title = ""; continue; }
+    const fmt = (v) => (i ? (v > 0 ? "+" : "") + v : `${v} K`);
+    el.textContent = fmt(w.now[i]);
+    el.title = `Ảnh RAW: ${i ? "sắc thái" : "nhiệt độ màu"} lúc chụp ${fmt(w.shot[i])}, bây giờ ${fmt(w.now[i])}`;
+  }
 }
 
 function applyLook(name, go = true) {
@@ -420,7 +484,8 @@ function devFmt(v, step) { return step < 1 ? (v > 0 ? "+" : "") + Number(v).toFi
 /** A Camera Raw slider bound to a path in the settings ("dev.temp", "dev.hue.3"). */
 function devSlider(path, label, min, max, step = 1, cls = "", style = "") {
   const v = devGet(path) || 0;
-  return `<label class="rtsl ${cls}"><span>${esc(label)}</span><output>${devFmt(v, step)}</output>
+  const wb = path === "dev.temp" ? `<em class="rtk" data-wb="0"></em>` : path === "dev.tint" ? `<em class="rtk" data-wb="1"></em>` : "";
+  return `<label class="rtsl ${cls}"><span>${esc(label)}${wb}</span><output>${devFmt(v, step)}</output>
     <input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-k="${path}" data-step="${step}" data-zero="${min < 0 ? 0 : (path.endsWith("gradeBlending") ? 50 : 0)}" style="${style}"></label>`;
 }
 
@@ -579,6 +644,7 @@ function renderRtPanel() {
   }
   $("rtPanel").innerHTML = h;
   wireRtPanel();
+  rtShowWb();
 }
 
 function wireRtPanel() {
@@ -704,7 +770,8 @@ function renderRtStrip() {
   const P = st.session.photos;
   $("rtStrip").innerHTML = rt.list.map((i, k) => {
     const p = P[i];
-    return `<button class="rtth${k === rt.at ? " on" : ""}" data-k="${k}" title="${esc(p.name)}">${p.thumb ? `<img src="${fileSrc(p.thumb)}" alt="">` : esc(p.name)}</button>`;
+    const own = rt.own.has(i);
+    return `<button class="rtth${k === rt.at ? " on" : ""}${own ? " own" : ""}" data-k="${k}" title="${esc(p.name)}${own ? " · đã chỉnh riêng" : ""}">${p.thumb ? `<img src="${fileSrc(p.thumb)}" alt="">` : esc(p.name)}</button>`;
   }).join("");
   for (const b of $("rtStrip").children) b.onclick = () => rtGo(+b.dataset.k);
   const cur = $("rtStrip").children[rt.at];
@@ -714,7 +781,11 @@ function renderRtStrip() {
 
 /** Ask for a new preview; only one runs at a time, the newest settings win. `draft`: a quick,
  *  smaller one while a slider is dragged (the sharp one follows on release). */
-function rtRender(now = false, draft = false) {
+function rtRender(now = false, draft = false, nav = false) {
+  if (!nav) rtMarkEdit();
+  // A colour slider: the graphics card shows it at once; while dragging, the CPU waits for
+  // the slider to be let go.
+  if (!nav && rtGpuDraw() && draft) { clearTimeout(rt.timer); return; }
   clearTimeout(rt.timer);
   rt.draft = draft;
   rt.timer = setTimeout(rtRun, now ? 0 : draft ? 20 : 180);
@@ -743,7 +814,10 @@ async function rtRun() {
       rt.shownDraft = draft;
       rt.shownKey = key;
       if (r.full && r.full[0] > 0 && r.full[1] > 0) rt.full = r.full;
+      rt.wb = r.raw || null;
+      rtShowWb();
       rtShow();
+      rtGpuAfter(idx, r.path, key, draft);
       $("rtFaces").textContent = (r.faces ? `${r.faces} khuôn mặt` : "Không thấy khuôn mặt: chỉ chỉnh màu và nền") + (r.body ? " · thấy dáng người" : "");
       if (!draft) { rt.close = r.closeness || null; rtShowMatch(); rtPrefetch(); }
     }
@@ -755,6 +829,24 @@ async function rtRun() {
   $("rtWait").hidden = true;
   if (rt.again) { rt.again = false; rtRun(); }
   else rtTileSoon(120);
+}
+
+/** Show the settings on screen with the graphics card, if it can (false: the CPU must). */
+function rtGpuDraw() {
+  const idx = rt.list[rt.at];
+  if (rz.z > 1.001 || rt.hold || !gpuCan(idx, rt.s)) return false;
+  gpuDraw(structuredClone(rt.s));
+  return true;
+}
+
+/** A sharp CPU picture arrived: it becomes the GPU preview's start, and replaces the GPU
+ *  picture when it shows the newest settings. */
+function rtGpuAfter(idx, path, key, draft) {
+  if (key === JSON.stringify(rt.s) || !gpuCan(idx, rt.s)) gpuHide();
+  if (draft || !path || /\.png$/i.test(path) || GPU.state === "failed") return;
+  gpuSetBase(st.sid, idx, path, key, () => rt.shownKey === key && rt.list[rt.at] === idx).then((ok) => {
+    if (ok && GPU.showing && rt.list[rt.at] === idx && !rtGpuDraw()) gpuHide();
+  });
 }
 
 /** Wait until the picture at `src` is loaded and decoded (never fails: shown when it loads). */
@@ -777,6 +869,7 @@ function rtShow() {
   const src = rt.hold ? rt.before : rt.after;
   if (src && $("rtA").getAttribute("src") !== src) $("rtA").src = src;
   if (rt.before && $("rtB").getAttribute("src") !== rt.before) $("rtB").src = rt.before;
+  $("rtGpu").style.visibility = rt.hold ? "hidden" : "";
   $("rtPaneB").hidden = !split;
   $("rtView").classList.toggle("split", split);
   $("rtView").classList.toggle("transparent", rt.s.background === "transparent");
@@ -792,13 +885,20 @@ function rtZoomReset() {
 }
 
 /** Show photo `k` of the strip, at fit. */
-function rtGo(k) {
+async function rtGo(k) {
   if (k < 0 || k >= rt.list.length) return;
+  rtKeepNow();
+  gpuHide();
   rt.at = k;
   rtZoomReset();
   renderRtStrip();
   rtLayout();
-  rtRender(true);
+  const idx = rt.list[k];
+  const was = JSON.stringify(rt.s);
+  await rtLoadOwn();
+  if (rt.list[rt.at] !== idx) return;
+  if (JSON.stringify(rt.s) !== was) renderRtPanel();
+  rtRender(true, false, true);
 }
 
 /** The photo's shape (width / height). */
@@ -852,6 +952,7 @@ function rtLayout() {
     s.transform = `translate(${tx}px, ${ty}px) scale(${rz.z})`;
   }
   const zoomed = rz.z > 1.001;
+  if (zoomed) gpuHide();
   $("rtView").classList.toggle("zoomed", zoomed);
   $("rtView").style.setProperty("--rtz", String(rz.z));
   $("rtZPct").textContent = zoomed ? `${Math.round((rz.z / rtScale100()) * 100)}%` : "Vừa khung";
@@ -1001,26 +1102,71 @@ async function rtApply(which) {
   else if (which === "all") idxs = P.map((_, i) => i);
   else idxs = st.verdicts.map((v, i) => (v.decision.kind === "selected" ? i : -1)).filter((i) => i >= 0);
   if (!idxs.length) { toast("Không có ảnh nào."); return; }
+  rtKeepNow();
   const m = meta();
-  const ok = await ask(`Chỉnh ${idxs.length} ảnh với cài đặt đang dùng và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${rt.s.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Áp dụng chỉnh ảnh", ok: "Chỉnh và lưu" });
-  if (!ok) return;
+  // The photo on screen shows its own edit already: only the others can differ.
+  const cur = rt.list[rt.at];
+  const ownCount = which === "one" ? 0 : idxs.filter((i) => i !== cur && rt.own.has(i)).length;
+  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${rt.s.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Áp dụng chỉnh ảnh", ownCount });
+  if (!how) return;
   void P;
-  await rtSaveMany(idxs, rt.s);
+  await rtSaveMany(idxs, rt.s, how);
 }
 
-/** Retouch photos `idxs` with `settings` into «… anh chinh». */
-async function rtSaveMany(idxs, settings) {
+/** The save dialog: what to save each photo with, and the .xmp for Lightroom. Resolves to
+ *  { own, xmp } or null. `ownCount`: photos among them edited on their own. */
+function rtAskSave(text, { title, ok = "Chỉnh và lưu", ownCount = 0 }) {
+  return new Promise((resolve) => {
+    let xmp = true;
+    try { xmp = localStorage.getItem("rtXmp") !== "0"; } catch (_) { /* storage off */ }
+    const wrap = document.createElement("div");
+    wrap.className = "modal ask";
+    wrap.innerHTML = `<form class="box">
+      <h3>${esc(title)}</h3>
+      <p class="asktext">${esc(text)}</p>
+      ${ownCount ? `<fieldset class="rtown"><legend>${ownCount} ảnh trong số này đã được chỉnh riêng</legend>
+        <label><input type="radio" name="rtown" value="1" checked> Ảnh đã chỉnh riêng giữ cách chỉnh của nó, ảnh còn lại dùng cài đặt đang xem</label>
+        <label><input type="radio" name="rtown" value="0"> Dùng cài đặt đang xem cho tất cả (bỏ cách chỉnh riêng)</label></fieldset>` : ""}
+      <label class="check"><input type="checkbox" id="rtXmpOn" ${xmp ? "checked" : ""}> Ghi thông số màu vào file .xmp cạnh ảnh RAW, để mở bằng Lightroom / Camera Raw thấy đúng màu đã chỉnh (ảnh đã chỉnh trong Lightroom thì giữ nguyên)</label>
+      <div class="row2 end"><button type="button" class="btn" data-no>Huỷ</button><button type="submit" class="btn primary">${esc(ok)}</button></div>
+    </form>`;
+    const done = (v) => { wrap.remove(); document.removeEventListener("keydown", onKey, true); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    wrap.querySelector("form").onsubmit = (e) => {
+      e.preventDefault();
+      const x = wrap.querySelector("#rtXmpOn").checked;
+      try { localStorage.setItem("rtXmp", x ? "1" : "0"); } catch (_) { /* storage off */ }
+      const o = wrap.querySelector("input[name=rtown]:checked");
+      done({ own: !!o && o.value === "1", xmp: x });
+    };
+    wrap.querySelector("[data-no]").onclick = () => done(null);
+    wrap.onclick = (e) => { if (e.target === wrap) done(null); };
+    document.addEventListener("keydown", onKey, true);
+    document.body.append(wrap);
+    wrap.querySelector("[type=submit]").focus();
+  });
+}
+
+/** Retouch photos `idxs` with `settings` into «… anh chinh» (`own`: photos edited on their own
+ *  keep their edit; `xmp`: RAW colour settings into .xmp for Lightroom). */
+async function rtSaveMany(idxs, settings, { own = false, xmp = false } = {}) {
   busy(true, `Đang chỉnh ${idxs.length} ảnh…`);
   try {
-    const r = await invoke("retouch_save", { id: st.sid, idxs, settings, quality: 95 });
+    const r = await invoke("retouch_save", { id: st.sid, idxs, settings, quality: 95, own, xmp });
     busy(false);
-    toast(`Đã lưu ${r.saved} ảnh đã chỉnh${r.errors.length ? `, <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""} · <a id="openRt">Mở thư mục</a>`, 15000);
+    const lr = r.xmp || r.xmp_lightroom ? ` · .xmp cho Lightroom: ${r.xmp} ảnh RAW${r.xmp_lightroom ? `, ${r.xmp_lightroom} ảnh đã chỉnh trong Lightroom nên giữ nguyên` : ""}` : "";
+    toast(`Đã lưu ${r.saved} ảnh đã chỉnh${lr}${r.errors.length ? `, <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""} · <a id="openRt">Mở thư mục</a>`, 15000);
     const a = document.getElementById("openRt");
     if (a) a.onclick = () => T.opener.openPath(r.out_dir);
   } catch (e) {
     busy(false);
     toast("Lỗi: " + esc(e), 10000);
   }
+  // Each saved photo keeps the edit it was saved with.
+  try {
+    rt.own = new Set(await invoke("retouch_recipes", { id: st.sid }));
+    if (rt.open) renderRtStrip();
+  } catch (_) { /* shown next time */ }
 }
 
 /* ---------------------------------------------------------------- copy and paste settings */
@@ -1065,9 +1211,9 @@ async function rtPasteSel() {
   if (!idxs.length) { toast("Tích các ảnh cần chỉnh trước (Ctrl+bấm từng ảnh, Shift+bấm cả dải), rồi bấm Ctrl+V."); return; }
   const m = meta();
   const look = c.look && c.look !== "Gốc" ? ` (màu «${c.look}»)` : "";
-  const ok = await ask(`Chỉnh ${idxs.length} ảnh đang tích bằng cài đặt đã sao chép${look} và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${c.settings.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Dán chỉnh ảnh", ok: "Chỉnh và lưu" });
-  if (!ok) return;
-  await rtSaveMany(idxs, c.settings);
+  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh đang tích bằng cài đặt đã sao chép${look} và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${c.settings.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Dán chỉnh ảnh" });
+  if (!how) return;
+  await rtSaveMany(idxs, c.settings, how);
 }
 
 async function rtSavePreset() {

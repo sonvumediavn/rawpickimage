@@ -42,12 +42,13 @@ rawpickimage/
 │       ├── xmp.rs            đọc/ghi sidecar .xmp: xmp:Rating, xmp:Label, lr:hierarchicalSubject
 │       ├── export.rs         xuất ảnh chọn, kiểm tra CRC32
 │       ├── rawdev.rs develop.rs lut.rs                 giải mã RAW thật (rawler), chỉnh màu, LUT
+│       ├── rawcolor.rs recipe.rs                      nhiệt độ màu K theo ma trận máy ảnh, thông số riêng từng ảnh
 │       └── retouch.rs denoise.rs fabric.rs crop.rs     chỉnh da, khử nhiễu, ủi nếp vải, crop
 ├── app/
 │   ├── src-tauri/src/        main.rs (lệnh Tauri, phiên, bộ đệm), web.rs (truy cập từ xa), retouch_ui.rs
-│   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), style.css
+│   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), gpu.js (xem trước GPU), style.css
 ├── models/                   model ONNX đi kèm bản cài
-└── scripts/                  tải model, công cụ phụ
+└── scripts/                  tải model, công cụ phụ; kiem-tra-gpu/ so gpu.js với develop.rs
 ```
 
 ## Phase 1: Core Speed, RAM Pre-fetcher & XMP
@@ -102,9 +103,24 @@ Thiết kế chi tiết: https://claude.ai/artifact/Q4wgds2tdZi3L33tKoSE5B
 - `wgpu` cần DX12/Vulkan; máy nâng từ Win7 có thể không có, nên luôn giữ đường CPU dự phòng. Texture tối đa
   8192 px nên ảnh 45 MP phải xử lý theo ô (tile).
 
-Hiện trạng: tab «Chỉnh ảnh» và «Màu kiểu Camera Raw» đã có trên CPU: giải mã RAW thật bằng `rawler`
-(`rawdev.rs`), chỉnh màu (`develop.rs`, `lut.rs`), crop ghi `crs:` vào `.xmp` (`crop.rs`), copy/dán thông số
-(Ctrl+C/V), bắt màu theo ảnh mẫu. Chưa có: `wgpu`, `lcms2`, `lensfun`, mặt nạ cục bộ.
+Hiện trạng: tab «Chỉnh ảnh» và «Màu kiểu Camera Raw»: giải mã RAW thật bằng `rawler` (`rawdev.rs`), chỉnh màu
+(`develop.rs`, `lut.rs`), crop ghi `crs:` vào `.xmp` (`crop.rs`), copy/dán thông số (Ctrl+C/V), bắt màu theo ảnh mẫu.
+Thêm 2026-12-13 (bước 1–2 của thiết kế):
+- RAW thành số tuyến tính 16 bit (`rawdev::Linear`, ×16384); cân bằng trắng theo K/tint thật của máy ảnh
+  (`rawcolor.rs`: ma trận D65/A, 1,5 mired mỗi nấc, hiện «5313 K → 6982 K»), dựng lại vùng cháy sáng, phơi sáng
+  trong ánh sáng tuyến tính. Phần AI (da, nốt ruồi…) làm trên ảnh «như lúc chụp» rồi chuyển sang bằng `rawdev::rebase`.
+- Thông số riêng từng ảnh (`recipe.rs`, `<phiên>/retouch/chinh-rieng.json`, chỉ lưu phần khác mặc định), chấm đỏ
+  trên dải ảnh; lưu nhiều ảnh có lựa chọn giữ thông số riêng của từng ảnh.
+- Lưu ảnh RAW ghi `crs:` (Temperature/Tint thật, Exposure2012, tone, HSL…) vào `.xmp` cạnh ảnh (`xmp::write_develop`),
+  không ghi đè chỉnh sửa của Lightroom, bỏ qua DNG (Lightroom đọc thông số trong file DNG).
+- Xem trước GPU khi kéo thanh màu: `app/ui/gpu.js` (WebGPU của WebView2), WGSL chép y hệt `develop.rs` +
+  `rawdev::render` (kiểm bằng `scripts/kiem-tra-gpu/run.js`, lệch trung bình < 0,01/255). Ảnh hiện = ảnh CPU gần
+  nhất × (GPU mới / GPU cũ) nên giữ phần chỉnh da của CPU; nhả chuột thì ảnh CPU thay vào. Tự tắt khi zoom, nền
+  trong suốt / màu trơn, card giả lập (không driver) hoặc card chậm (3/5 khung > 120 ms). Lệnh Tauri `bin` trả byte
+  (`retouch_gpu_source`, `file_bytes`); bản web `POST /api/bin/<lệnh>`. Thử trên Linux: Chromium cần
+  `--use-angle=vulkan --enable-features=Vulkan --use-vulkan=swiftshader`, thiếu là mất card khi vẽ lên canvas.
+- Xuất ảnh vẫn chạy CPU (giống hệt xem trước).
+Chưa có: xuất bằng `wgpu` theo ô, `lcms2`/ICC, méo ống kính, mặt nạ cục bộ, xoá vật thể, hàng đợi xuất.
 
 ## Phase 5: AI Portrait & Commercial Retouch Engine
 

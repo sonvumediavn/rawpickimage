@@ -340,7 +340,7 @@
     </div>
     <div class="rtview" id="rtView">
       <div class="rtpane" id="rtPaneB" hidden><div class="rtstage" id="rtStageB"><img id="rtB" alt="Ảnh gốc" draggable="false"><img class="rtz" id="rtZB" alt="" draggable="false" hidden></div></div>
-      <div class="rtpane" id="rtPaneA"><div class="rtstage" id="rtStageA"><img id="rtA" alt="Ảnh đã chỉnh" draggable="false"><img class="rtz" id="rtZA" alt="" draggable="false" hidden></div></div>
+      <div class="rtpane" id="rtPaneA"><div class="rtstage" id="rtStageA"><img id="rtA" alt="Ảnh đã chỉnh" draggable="false"><canvas id="rtGpu" hidden></canvas><img class="rtz" id="rtZA" alt="" draggable="false" hidden></div></div>
       <div class="rtwait" id="rtWait" hidden>Đang xử lý…</div>
       <div class="zoombar rtzbar" role="toolbar" aria-label="Phóng to thu nhỏ" title="Lăn chuột để phóng to, kéo để xem chỗ khác, nhấp đúp để xem 100%">
         <button class="btn sm" id="rtZOut" title="Thu nhỏ (phím −)">−</button>
@@ -417,6 +417,7 @@
 <div class="toast" id="toast" hidden></div>
 
 <script src="app.js"></script>
+<script src="gpu.js"></script>
 <script src="retouch.js"></script>
 </body>
 </html>

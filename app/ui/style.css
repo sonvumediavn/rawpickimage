@@ -351,6 +351,9 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .rtstage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .rtstage img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; }
 .rtstage img.under { visibility: hidden; }
+/* The GPU preview while a colour slider moves (gpu.js), over the last CPU picture. */
+.rtstage canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+.rtstage canvas[hidden] { display: none; }
 .rtstage .rtz { pointer-events: none; }
 .rtstage .rtz[hidden] { display: none; }
 .rtview.zoomed .rtpane { cursor: grab; }
@@ -362,6 +365,13 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .rtth { flex: 0 0 auto; width: 84px; height: 60px; padding: 0; border: 2px solid transparent; border-radius: 4px; background: var(--surface); color: var(--muted); font-size: 10px; overflow: hidden; cursor: pointer; }
 .rtth img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .rtth.on { border-color: var(--pencil); }
+/* A photo with an edit of its own: a dot in the corner. */
+.rtth { position: relative; }
+.rtth.own::after { content: ""; position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--pencil); box-shadow: 0 0 0 1.5px #fff; }
+.rtk { font-style: normal; margin-left: 6px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.rtown { border: 1px solid var(--line, #ccc); border-radius: 6px; padding: 6px 10px; margin: 8px 0; display: grid; gap: 6px; font-size: 13px; }
+.rtown legend { font-weight: 600; padding: 0 4px; }
+.modal.ask label.check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 8px 0; }
 .rtside { display: grid; grid-template-columns: 1fr 64px; grid-template-rows: 1fr auto; border-left: 1px solid var(--line); background: var(--surface); min-height: 0; }
 .rtside .rtfoot { grid-column: 1 / -1; }
 .rtrail { grid-row: 1; grid-column: 2; display: flex; flex-direction: column; gap: 4px; padding: 8px 4px; border-left: 1px solid var(--line); background: var(--bg); }

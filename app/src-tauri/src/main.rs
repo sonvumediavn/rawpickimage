@@ -2624,6 +2624,10 @@ struct Args {
     /// Stars 0–5 and colour label given in the app.
     stars: Option<u8>,
     label: Option<String>,
+    /// «Chỉnh ảnh» saving: each photo with an edit of its own is saved with it.
+    own: bool,
+    /// «Chỉnh ảnh» saving: a RAW photo's colour settings also go into its .xmp for Lightroom.
+    xmp: bool,
 }
 
 fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
@@ -2632,6 +2636,16 @@ fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
 
 fn json<T: Serialize>(v: T) -> Result<serde_json::Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// Commands that answer with bytes (the GPU preview's pixels), for the window and the web.
+fn dispatch_bin(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<Vec<u8>, String> {
+    let a: Args = if args.is_null() { Args::default() } else { serde_json::from_value(args).map_err(|e| format!("Sai tham số: {e}"))? };
+    match cmd {
+        "retouch_gpu_source" => retouch_ui::op_gpu_source(app, need(a.id, "id")?, need(a.idx, "idx")?),
+        "file_bytes" => retouch_ui::op_file_bytes(app, &need(a.path, "path")?),
+        _ => Err(format!("Không có lệnh {cmd}")),
+    }
 }
 
 /// Every command of the app, shared by the desktop window and the web version.
@@ -2686,7 +2700,10 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "retouch_preview" => json(retouch_ui::op_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), a.draft)?),
         "retouch_detail" => json(retouch_ui::op_detail(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), need(a.crop, "crop")?, a.long_side.unwrap_or(2000), a.before)?),
         "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
-        "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95))?),
+        "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95), a.own, a.xmp)?),
+        "retouch_recipe_get" => json(retouch_ui::op_recipe_get(app, need(a.id, "id")?, need(a.idx, "idx")?)?),
+        "retouch_recipe_set" => json(retouch_ui::op_recipe_set(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.settings, "settings")?)?),
+        "retouch_recipes" => json(retouch_ui::op_recipes(app, need(a.id, "id")?)?),
         "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
         "retouch_learn_look" => json(retouch_ui::op_learn_look(app, &need(a.source, "source")?, &need(a.dest, "dest")?, &need(a.name, "name")?)?),
         "retouch_import_look" => json(retouch_ui::op_import_look(app, &need(a.path, "path")?)?),
@@ -2715,6 +2732,14 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
 async fn call(state: State<'_, Arc<App>>, cmd: String, args: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
     let app = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || dispatch(&app, &cmd, args.unwrap_or_default())).await.map_err(|e| e.to_string())?
+}
+
+/// [`dispatch_bin`] for the window: the bytes go to the page as they are (an ArrayBuffer).
+#[tauri::command]
+async fn bin(state: State<'_, Arc<App>>, cmd: String, args: Option<serde_json::Value>) -> Result<tauri::ipc::Response, String> {
+    let app = state.inner().clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || dispatch_bin(&app, &cmd, args.unwrap_or_default())).await.map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 fn find_model(handle: &AppHandle, data_dir: &Path) -> Option<PathBuf> {
@@ -2818,7 +2843,7 @@ fn main() {
             app.manage(app_state);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![call])
+        .invoke_handler(tauri::generate_handler![call, bin])
         .build(tauri::generate_context!())
         .expect("không khởi động được Son Vu Media")
         .run(|handle, event| {
