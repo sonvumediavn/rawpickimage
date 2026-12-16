@@ -26,10 +26,14 @@ fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     let extras: Vec<retouch::FaceExtra> = faces
         .iter()
-        .map(|f| retouch::FaceExtra {
-            mesh: if std::env::var("NOMESH").is_ok() { vec![] } else { mesh.points(&img, [f.x, f.y, f.w, f.h]).unwrap_or_default() },
-            parse: if std::env::var("NOPARSE").is_ok() { None } else { parser.parse(&img, f).map(std::sync::Arc::new) },
-            clothes: if s.fabric > 0.0 { parser.parse_body(&img, f).map(std::sync::Arc::new) } else { None },
+        .map(|f| {
+            let points = if std::env::var("NOMESH").is_ok() { vec![] } else { mesh.points(&img, [f.x, f.y, f.w, f.h]).unwrap_or_default() };
+            retouch::FaceExtra {
+                parse: if std::env::var("NOPARSE").is_ok() { None } else { parser.parse(&img, f).map(std::sync::Arc::new) },
+                clothes: if s.fabric > 0.0 { parser.parse_body(&img, f).map(std::sync::Arc::new) } else { None },
+                glasses: if s.glasses_glare > 0.0 { parser.parse_eyes(&img, &points).map(std::sync::Arc::new) } else { None },
+                mesh: points,
+            }
         })
         .collect();
     eprintln!("extras {:?} in {:?}", extras.iter().map(|x| (x.mesh.len(), x.parse.is_some())).collect::<Vec<_>>(), t.elapsed());

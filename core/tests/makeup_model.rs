@@ -36,7 +36,7 @@ fn portrait(dir: &Path) -> Portrait {
     let f = &faces[0];
     let mesh = rawpick_core::mesh::MeshModel::load(dir).unwrap().points(&img, [f.x, f.y, f.w, f.h]).expect("lưới mặt");
     let parse = retouch::FaceParser::load(&dir.join(retouch::PARSE_MODEL)).unwrap().parse(&img, f).map(Arc::new);
-    let extras = vec![FaceExtra { mesh: mesh.clone(), parse, clothes: None }];
+    let extras = vec![FaceExtra { mesh: mesh.clone(), parse, clothes: None, glasses: None }];
     Portrait { img, faces, extras, mesh }
 }
 

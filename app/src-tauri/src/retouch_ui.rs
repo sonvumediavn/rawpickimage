@@ -77,6 +77,8 @@ struct Cached {
     body_of: Option<usize>,
     /// The clothes maps are in `extras` (made the first time «Là phẳng quần áo» is used).
     clothes: bool,
+    /// The close-up maps of the eyes are in `extras` (made the first time «Khử lóa kính» is used).
+    glasses: bool,
     /// The AI parts of recent previews, newest first: blemishes filled, then the skin model over
     /// that. Sliders other than theirs re-render from these without running the models again.
     filled: Vec<(FillKey, Arc<image::RgbImage>)>,
@@ -163,25 +165,26 @@ fn amounts(s: &Settings, f: impl Fn(&Settings) -> f32) -> u64 {
     h.finish().max(1)
 }
 
-/// What the AI blemish fill depends on: each face's amounts. The person mask only counts for
-/// the body's blemishes: the face's are found the same with or without it.
+/// What the AI fill depends on: each face's blemish and glasses-glare amounts. The person mask
+/// only counts for the body's blemishes: the face's are found the same with or without it.
 #[derive(Clone, Copy, PartialEq)]
 struct FillKey {
     blemish: u64,
     body: u64,
+    glare: u64,
     person: bool,
 }
 
 /// Nothing filled: the untouched picture.
-const NO_FILL: FillKey = FillKey { blemish: 0, body: 0, person: false };
+const NO_FILL: FillKey = FillKey { blemish: 0, body: 0, glare: 0, person: false };
 
 impl FillKey {
     fn of(s: &Settings, person: bool) -> FillKey {
-        let (blemish, body) = (amounts(s, |x| x.blemish), amounts(s, |x| x.blemish_body));
-        if blemish == 0 && body == 0 {
+        let (blemish, body, glare) = (amounts(s, |x| x.blemish), amounts(s, |x| x.blemish_body), amounts(s, |x| x.glasses_glare));
+        if blemish == 0 && body == 0 && glare == 0 {
             return NO_FILL;
         }
-        FillKey { blemish, body, person: person && body != 0 }
+        FillKey { blemish, body, glare, person: person && body != 0 }
     }
 }
 
@@ -442,6 +445,7 @@ fn extras_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<retouch
             mesh: m.as_ref().and_then(|m| m.points(img, [f.x, f.y, f.w, f.h])).unwrap_or_default(),
             parse: if big.contains(&i) { p.as_ref().and_then(|p| p.parse(img, f)).map(Arc::new) } else { None },
             clothes: None,
+            glasses: None,
         })
         .collect()
 }
@@ -453,6 +457,17 @@ fn add_clothes(app: &App, img: &image::RgbImage, faces: &[RawFace], extras: &mut
     by_size.sort_by(|a, b| faces[*b].w.partial_cmp(&faces[*a].w).unwrap_or(std::cmp::Ordering::Equal));
     for i in by_size.into_iter().take(4) {
         extras[i].clothes = p.parse_body(img, &faces[i]).map(Arc::new);
+    }
+}
+
+/// A close look at the eyes of the biggest few faces (where a glasses frame shows), for
+/// «Khử lóa kính».
+fn add_glasses(app: &App, img: &image::RgbImage, faces: &[RawFace], extras: &mut [retouch::FaceExtra]) {
+    let Some(p) = parser(app) else { return };
+    let mut by_size: Vec<usize> = (0..faces.len().min(extras.len())).collect();
+    by_size.sort_by(|a, b| faces[*b].w.partial_cmp(&faces[*a].w).unwrap_or(std::cmp::Ordering::Equal));
+    for i in by_size.into_iter().take(6) {
+        extras[i].glasses = p.parse_eyes(img, &extras[i].mesh).map(Arc::new);
     }
 }
 
@@ -832,7 +847,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
         *st().seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), seen_of(&faces, &prints, img.width(), img.height())));
-        *cache = Some(Cached { path: path.clone(), img, faces, extras, prints, person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![], plate_tiles: Default::default() });
+        *cache = Some(Cached { path: path.clone(), img, faces, extras, prints, person: None, bodies: None, body_of: None, clothes: false, glasses: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![], plate_tiles: Default::default() });
     }
     let c = cache.as_mut().unwrap();
     // Phase 5: each face with the settings of who it is, for the people marked in the album.
@@ -852,6 +867,11 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     if s.any(|x| x.fabric > 0.0) && !c.clothes {
         add_clothes(app, &c.img, &c.faces, &mut c.extras);
         c.clothes = true;
+        c.draft = None;
+    }
+    if s.any(|x| x.glasses_glare > 0.0) && !c.glasses {
+        add_glasses(app, &c.img, &c.faces, &mut c.extras);
+        c.glasses = true;
         c.draft = None;
     }
     let use_person = wants_person(&s) && c.person.is_some();
@@ -980,7 +1000,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
     if zoom.as_ref().map(|z| z.c.path != path).unwrap_or(true) {
         *zoom = None;
         let Loaded { img, full, raw } = load_retouch(&path, DETAIL_LONG)?;
-        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], prints: vec![], person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![], plate_tiles: Default::default() };
+        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], prints: vec![], person: None, bodies: None, body_of: None, clothes: false, glasses: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![], plate_tiles: Default::default() };
         *zoom = Some(Zoom { c, synced: false, shown: None });
     }
     let z = zoom.as_mut().unwrap();
@@ -991,17 +1011,18 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
             return none();
         };
         let bodies = if z.c.bodies.is_none() || z.c.body_of != p.body_of { p.bodies.clone().map(|b| (p.body_of, b)) } else { None };
-        let parts = (!z.synced || (p.clothes && !z.c.clothes)).then(|| (p.faces.clone(), p.extras.clone(), p.clothes));
+        let parts = (!z.synced || (p.clothes && !z.c.clothes) || (p.glasses && !z.c.glasses)).then(|| (p.faces.clone(), p.extras.clone(), p.clothes, p.glasses));
         (p.img.width(), bodies, parts, seen_of(&p.faces, &p.prints, p.img.width(), p.img.height()))
     };
     let (pw, bodies, parts, seen) = found;
     // The same faces as the preview's (scaled up, in its order), so the same people.
     let s = with_people(&work, &path, &s, &seen).0;
     let f = z.c.img.width() as f32 / pw.max(1) as f32;
-    if let Some((faces, extras, clothes)) = parts {
+    if let Some((faces, extras, clothes, glasses)) = parts {
         z.c.faces = faces.iter().map(|x| x.scaled(f)).collect();
         z.c.extras = extras.iter().map(|x| x.scaled(f)).collect();
         z.c.clothes = clothes;
+        z.c.glasses = glasses;
         z.c.filled.clear();
         z.c.staged.clear();
         z.synced = true;
@@ -1205,6 +1226,9 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, given: Settings, quali
             let mut extras = extras_of(app, &img, &faces);
             if s.any(|x| x.fabric > 0.0) {
                 add_clothes(app, &img, &faces, &mut extras);
+            }
+            if s.any(|x| x.glasses_glare > 0.0) {
+                add_glasses(app, &img, &faces, &mut extras);
             }
             let mask = if mask_needed(&s) { person_mask(app, &img) } else { None };
             let person = if wants_person(&s) { mask.as_ref() } else { None };

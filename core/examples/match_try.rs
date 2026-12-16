@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("style {}", serde_json::to_string(&style)?);
     let img = image::open(&a[2])?.to_rgb8();
     let faces = det.detect(&img, 0.6)?;
-    let extras: Vec<retouch::FaceExtra> = faces.iter().map(|f| retouch::FaceExtra { mesh: vec![], parse: parser.parse(&img, f).map(std::sync::Arc::new), clothes: None }).collect();
+    let extras: Vec<retouch::FaceExtra> = faces.iter().map(|f| retouch::FaceExtra { mesh: vec![], parse: parser.parse(&img, f).map(std::sync::Arc::new), clothes: None, glasses: None }).collect();
     let mut s = Settings::default();
     if let Some(j) = a.get(5) {
         s.dev = serde_json::from_str(j)?;

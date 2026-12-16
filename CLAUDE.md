@@ -45,7 +45,7 @@ rawpickimage/
 │       ├── rawcolor.rs recipe.rs                      nhiệt độ màu K theo ma trận máy ảnh, thông số riêng từng ảnh
 │       ├── people.rs         nhóm Nữ/Nam/Trẻ em/Người lớn tuổi, người trong album (Phase 5)
 │       ├── retouch.rs denoise.rs fabric.rs crop.rs     chỉnh da, khử nhiễu, ủi nếp vải, crop
-│       └── retouch/reshape.rs plate.rs cdb.rs makeup.rs   nắn mặt/dáng, phông nền AI vá, Crop-Delta-Blend, trang điểm
+│       └── retouch/reshape.rs plate.rs cdb.rs makeup.rs glare.rs   nắn mặt/dáng, phông nền AI vá, Crop-Delta-Blend, trang điểm, lóa kính
 ├── app/
 │   ├── src-tauri/src/        main.rs (lệnh Tauri, phiên, bộ đệm), web.rs (truy cập từ xa), retouch_ui.rs
 │   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), gpu.js (xem trước GPU), style.css
@@ -187,4 +187,23 @@ Thêm 2026-12-16 (bước 4: tia máu mắt và trang điểm, `retouch/makeup.r
   (viền lông mày của lưới thô, tô theo viền là lộ khối). Màu lưu dạng `#rrggbb`, thuộc từng khuôn mặt (nhóm Nữ…).
 - Tâm má hồng = trung bình điểm lưới 50/101/118 (bên phải người trong ảnh), 280/330/347 (bên trái).
 - Không có lưới mặt thì không trang điểm. Kiểm thử thật: `core/tests/makeup_model.rs` (ảnh NASA trong repo).
-Chưa có: khử lóa kính, `wgpu`.
+Thêm 2026-12-16 (bước 5: «Khử lóa kính», `glassesGlare`, nhóm Đẹp ngũ quan, `retouch/glare.rs`, không có model riêng):
+- Gọng kính: `FaceParser::parse_eyes` chạy selfie multiclass trên ô vuông 2,6·ed quanh hai mắt (lệch xuống 0,15·ed);
+  ở cỡ đó lớp 5 «phụ kiện» vẽ rõ gọng, cả mặt thì chỉ thấy vài đoạn. Chỉ tạo khi thanh này > 0 (`FaceExtra::glasses`,
+  app: `add_glasses`, 6 mặt lớn nhất).
+- Tròng kính: 96 tia từ mỗi con ngươi, quy hoạch động khép kín (mỗi tia lệch tối đa 2 nấc) theo mép trong của gọng,
+  hoặc mép ngoài trừ bề rộng gọng khi kính mờ; không qua sống mũi (điểm lưới 168), trong một elip cỡ tròng. Nhận là
+  kính khi thấy gọng trên ≥ 50% tia, bán kính giữa ≥ 0,18·ed, ≥ 80% viền mắt nằm trong. Mặt không kính không đổi điểm nào.
+- Vệt lóa sáng (flash, cửa sổ): trong tròng, mọi kênh ≥ 0,8 sRGB, trắng hơn da mặt (G/R, B/R cao hơn ngưỡng da + 0,05),
+  sáng ≥ 1,25 lần da sau kính, tránh mắt, lông mày, tóc; vá bằng MI-GAN như xoá mụn (`fill_ai`, chung với `ai_blemishes`),
+  chừa mép gọng. Phủ quá 40% tròng (mặt cháy sáng) thì không vá.
+- Ánh màu/trắng mờ của kính: so màu da sau kính (làm mờ 0,03·ed) với màu da của chính mặt đó (bách phân vị 97%, 85% khi
+  thanh 100, tính cả chỗ bóng da), phần vượt giải thích trước bằng ánh trắng rồi ánh xanh lá/xanh dương, trừ trong ánh sáng
+  tuyến tính, không quá 80% giá trị tối nhất quanh đó. Không đọc trên mắt, mí, quầng mắt, lông mày (phấn mắt, kẻ mắt,
+  quầng thâm không phải ánh kính) mà mang vào từ da quanh; chỗ không có da để so thì không trừ.
+- Kính râm (da sau kính tối hơn 0,35 lần da mặt): chỉ vá vệt lóa, không trừ ánh màu.
+- Chạy trong `ai_fill_pass` trước xoá mụn, trên màu như lúc chụp (RAW: `rawdev::rebase`); `FillKey` có `glare`.
+- Kết quả: kính sạch đổi trung bình ~1/255 trong tròng, tối đa 8/255 trên ảnh thật; vệt flash trên da vá gần sạch;
+  ánh màu trong khoảng màu da của chính mặt đó (xanh nhẹ trên da xám) và phản chiếu có hình sắc nét (cửa sổ) chỉ nhạt
+  bớt; chỗ lóa đè lên chính con mắt không vẽ lại. Kiểm thử: `core/tests/glare_model.rs` (kính vẽ lên ảnh NASA).
+Chưa có: `wgpu`.

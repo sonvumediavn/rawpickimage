@@ -35,11 +35,12 @@ const RT_TABS = [
       ["glow", "Da căng bóng"],
       ["skinTexture", "Vân da (lỗ chân lông)", "pm"],
     ] },
-    { id: "features", title: "Đẹp ngũ quan thông minh", items: [
+    { id: "features", title: "Đẹp ngũ quan thông minh", note: "Khử lóa kính: app tự tìm gọng kính; vệt lóa sáng trên da trong tròng kính được AI vá như xoá mụn, ánh xanh, tím, trắng mờ của kính được bỏ. Chỗ lóa đè lên chính con mắt không vẽ lại. Mặt không đeo kính thì không đổi gì.", items: [
       ["teethYellow", "Khử vàng răng", "sw"],
       ["teeth", "Trắng răng"],
       ["eyes", "Làm đẹp ánh mắt"],
       ["redVeins", "Xoá tia máu mắt"],
+      ["glassesGlare", "Khử lóa kính"],
       ["sharpen", "Tăng nét (mặt)"],
       ["oil", "Giảm bóng dầu"],
     ] },

@@ -105,12 +105,12 @@ impl Group {
 /// The sliders that belong to one face, by their JSON names in [`Settings`]. The rest (light,
 /// colour, noise, background, Camera Raw, height and long legs, which stretch the whole frame)
 /// belong to the photo.
-pub const FACE_KEYS: [&str; 48] = [
+pub const FACE_KEYS: [&str; 49] = [
     "skinAi", "blemish", "blemishBody", "smooth", "evenTone", "wrinkleForehead", "wrinkleEyes", "wrinkleMouth", "wrinkleNeck",
     "darkCircles", "skinLight", "oil", "bodyEven", "doubleChin", "dodgeBurn", "highlight", "glow", "skinTexture", "lips", "eyes",
     "teeth", "teethYellow", "sharpen", "slimLeft", "slimRight", "templesLeft", "templesRight", "cheekLeft", "cheekRight", "chinLeft",
     "chinRight", "faceSmooth", "bodyAuto", "slimNeck", "slimArms", "slimWaist", "slimLegs", "hairSmooth", "hairFlyaway", "fabric",
-    "redVeins", "lipstick", "lipstickColor", "blush", "blushColor", "eyeshadow", "eyeshadowColor", "browFill",
+    "redVeins", "lipstick", "lipstickColor", "blush", "blushColor", "eyeshadow", "eyeshadowColor", "browFill", "glassesGlare",
 ];
 
 /// The face settings that are a colour ("#rrggbb"), not a slider.

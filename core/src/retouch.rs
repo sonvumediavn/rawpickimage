@@ -19,6 +19,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 mod cdb;
+mod glare;
 mod makeup;
 mod plate;
 mod reshape;
@@ -73,6 +74,9 @@ pub struct Settings {
     pub teeth: f32,
     /// Xoá tia máu mắt: the red veins in the whites of the eyes.
     pub red_veins: f32,
+    /// Khử lóa kính: the light a pair of glasses reflects (bright spots, a coloured or whitish
+    /// sheen) taken off the face seen through the lenses.
+    pub glasses_glare: f32,
     /// Trang điểm, drawn along the face mesh: lipstick, blush, eyeshadow (how much, and the
     /// colour as #rrggbb), and fuller, darker brows.
     pub lipstick: f32,
@@ -194,6 +198,7 @@ impl Default for Settings {
             eyes: 0.0,
             teeth: 0.0,
             red_veins: 0.0,
+            glasses_glare: 0.0,
             lipstick: 0.0,
             lipstick_color: MAKEUP_LIPSTICK.into(),
             blush: 0.0,
@@ -338,7 +343,7 @@ impl Settings {
     }
 
     pub fn needs_faces(&self) -> bool {
-        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.red_veins > 0.0 || self.makeup() || self.face_shape() || self.needs_body() || self.needs_hair() || self.fabric > 0.0
+        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.red_veins > 0.0 || self.glasses_glare > 0.0 || self.makeup() || self.face_shape() || self.needs_body() || self.needs_hair() || self.fabric > 0.0
     }
 
     pub fn needs_mask(&self) -> bool {
@@ -652,6 +657,8 @@ struct FaceGeo {
     mesh: Option<MeshGeo>,
     /// Which pixels are face skin, body skin, hair, clothes around this face.
     parse: Option<std::sync::Arc<Parse>>,
+    /// The close look at the eyes, for glasses (`FaceExtra::glasses`).
+    glasses: Option<std::sync::Arc<Parse>>,
     /// Its place among the faces given to the render (for its own settings).
     fi: usize,
 }
@@ -665,13 +672,16 @@ pub struct FaceExtra {
     /// The clothes over the whole body (`FaceParser::parse_body`), for «Là phẳng quần áo»;
     /// only made when that slider is used.
     pub clothes: Option<std::sync::Arc<Parse>>,
+    /// A close look at the eyes (`FaceParser::parse_eyes`), where a glasses frame shows clearly,
+    /// for «Khử lóa kính»; only made when that slider is used.
+    pub glasses: Option<std::sync::Arc<Parse>>,
 }
 
 impl FaceExtra {
     /// The same on the picture scaled by `f`.
     pub fn scaled(&self, f: f32) -> FaceExtra {
         let sc = |p: &Option<std::sync::Arc<Parse>>| p.as_ref().map(|p| std::sync::Arc::new(p.scaled(f)));
-        FaceExtra { mesh: self.mesh.iter().map(|(x, y)| (x * f, y * f)).collect(), parse: sc(&self.parse), clothes: sc(&self.clothes) }
+        FaceExtra { mesh: self.mesh.iter().map(|(x, y)| (x * f, y * f)).collect(), parse: sc(&self.parse), clothes: sc(&self.clothes), glasses: sc(&self.glasses) }
     }
 }
 
@@ -941,15 +951,44 @@ impl FaceParser {
         self.parse_square(img, f, 9.0, 0.2)
     }
 
+    /// The eyes and brows close up, from the 478-point `mesh`: a square 2.6 eye distances wide
+    /// around the eyes (a bit below them, for big lenses). At that size a glasses frame comes out
+    /// as its own class (5, accessories) along its whole rim, where the face-wide `parse` only
+    /// sees bits of it. None without the mesh or on a face too small for glasses to matter.
+    pub fn parse_eyes(&self, img: &RgbImage, mesh: &[(f32, f32)]) -> Option<Parse> {
+        if mesh.len() < 478 {
+            return None;
+        }
+        let (r, l) = (mesh[468], mesh[473]);
+        let ed = ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt();
+        if ed < 16.0 {
+            return None;
+        }
+        // Down the face: across the eye line, toward the mouth.
+        let (ux, uy) = ((l.0 - r.0) / ed, (l.1 - r.1) / ed);
+        let mut down = (-uy, ux);
+        let mid = ((r.0 + l.0) / 2.0, (r.1 + l.1) / 2.0);
+        if (mesh[13].0 - mid.0) * down.0 + (mesh[13].1 - mid.1) * down.1 < 0.0 {
+            down = (uy, -ux);
+        }
+        let side = 2.6 * ed;
+        let c = (mid.0 + down.0 * 0.15 * ed, mid.1 + down.1 * 0.15 * ed);
+        self.parse_box(img, c.0 - side / 2.0, c.1 - side / 2.0, side)
+    }
+
     /// A square `mul` faces wide, its top `up` of the side above the face's centre.
     fn parse_square(&self, img: &RgbImage, f: &RawFace, mul: f32, up: f32) -> Option<Parse> {
-        use tract_onnx::prelude::*;
         let s = f.w.max(f.h);
         if s < 24.0 {
             return None;
         }
         let side = s * mul;
-        let (x0, y0) = (f.x + f.w / 2.0 - side / 2.0, f.y + f.h / 2.0 - side * up);
+        self.parse_box(img, f.x + f.w / 2.0 - side / 2.0, f.y + f.h / 2.0 - side * up, side)
+    }
+
+    /// The square of `side` picture pixels from (`x0`, `y0`), read at the model's 256².
+    fn parse_box(&self, img: &RgbImage, x0: f32, y0: f32, side: f32) -> Option<Parse> {
+        use tract_onnx::prelude::*;
         let k = side / P_SIDE as f32;
         let (iw, ih) = (img.width() as f32, img.height() as f32);
         // Average the picture over each cell (area sampling), black outside it.
@@ -1000,7 +1039,10 @@ struct Poly {
 
 impl Poly {
     fn of(m: &[(f32, f32)], idx: &[usize]) -> Self {
-        let pts: Vec<(f32, f32)> = idx.iter().map(|&i| m[i]).collect();
+        Poly::from_pts(idx.iter().map(|&i| m[i]).collect())
+    }
+
+    fn from_pts(pts: Vec<(f32, f32)>) -> Self {
         let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for p in &pts {
             bb = [bb[0].min(p.0), bb[1].min(p.1), bb[2].max(p.0), bb[3].max(p.1)];
@@ -1071,6 +1113,8 @@ struct MeshGeo {
     cheeks: [(f32, f32); 2],
     /// The inner corners of the eyes (by the nose), where the pink caruncle is.
     inner: [(f32, f32); 2],
+    /// The top of the nose between the eyes, where a glasses frame's bridge sits.
+    bridge: (f32, f32),
 }
 
 impl MeshGeo {
@@ -1096,6 +1140,7 @@ impl MeshGeo {
             subnasale: m[2],
             cheeks: [avg(&[50, 101, 118]), avg(&[280, 330, 347])],
             inner: [m[133], m[362]],
+            bridge: m[168],
         })
     }
 }
@@ -1128,7 +1173,7 @@ impl FaceGeo {
         if (mm.0 - mid.0) * uy.0 + (mm.1 - mid.1) * uy.1 > 0.0 {
             uy = (-uy.0, -uy.1);
         }
-        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None, parse: None, fi: 0 })
+        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None, parse: None, glasses: None, fi: 0 })
     }
 
     fn eye_mid(&self) -> (f32, f32) {
@@ -2091,6 +2136,19 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // How much of the AI fill each pixel takes: the hole, soft at its rim, as strong as the slider.
     let blend = soft_blur(&hole, 1);
     let strength: Vec<f32> = blend.d.iter().zip(&k).map(|(b, kk)| b * (0.75 + 0.25 * kk.max(*b))).collect();
+    fill_ai(img, reg, &hole, &blend, &strength, &z.skin, face_w, ai);
+    true
+}
+
+/// Fills `hole` (1 where to fill, over the region `reg` of `img`) with the inpainter, in
+/// windows of 512 at the picture's own resolution. `blend` is the hole softened at its rim and
+/// `strength` how much of the fill each pixel takes. The fill keeps its light and colour; its
+/// fine detail is swapped for the grain of `skin` a little way off (a healing brush), so a filled
+/// patch does not show as a waxy one.
+#[allow(clippy::too_many_arguments)]
+fn fill_ai(img: &mut RgbImage, reg: (u32, u32, u32, u32), hole: &Plane, blend: &Plane, strength: &[f32], skin: &Plane, face_w: f32, ai: &dyn Inpainter) {
+    let (x0, y0, w, h) = reg;
+    let ch = planes_of(img, x0, y0, w, h);
     // Windows of 512 at full resolution over the holes, each pasting back its middle part; the
     // windows run side by side on the CPU cores.
     let step = INPAINT_SIDE - 2 * INPAINT_MARGIN;
@@ -2118,7 +2176,7 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // for the grain of clear skin nearby (a healing brush), so a filled mark does not show as a
     // waxy patch.
     let r_h = texture_radius(face_w) * 2;
-    let src = heal_sources(&blend, &z.skin, face_w);
+    let src = heal_sources(blend, skin, face_w);
     let low_orig: Vec<Plane> = ch.iter().map(|p| box_blur(p, r_h)).collect();
     let orig = img.clone();
     let fills: Vec<Option<RgbImage>> = jobs
@@ -2173,7 +2231,6 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             }
         }
     }
-    true
 }
 
 /// Dodge & burn as a retoucher paints it over a frequency-separated face. The brightness under
@@ -3132,6 +3189,7 @@ fn face_geos(faces: &[RawFace], extras: &[FaceExtra]) -> Vec<FaceGeo> {
                     g = g.with_mesh(&x.mesh);
                 }
                 g.parse = x.parse.clone().filter(|p| parse_sees_face(p, &g));
+                g.glasses = x.glasses.clone();
             }
             Some(g)
         })
@@ -3183,17 +3241,22 @@ fn person_at<'a>(img: &RgbImage, person: Option<&'a Plane>) -> Option<&'a Plane>
     person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize)
 }
 
-/// The first part of an edit, the slow one: the AI fills blemishes and moles, on the untouched
-/// colours. It depends on the picture, the person mask, `blemish` and `blemish_body` only, so the
-/// app keeps it while the other sliders move (see `render_staged`).
+/// The first part of an edit, the slow one: the AI fills blemishes and moles, and takes the glare
+/// off glasses, on the untouched colours. It depends on the picture, the person mask, `blemish`,
+/// `blemish_body` and `glasses_glare` only, so the app keeps it while the other sliders move
+/// (see `render_staged`).
 pub fn ai_fill_pass(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], person: Option<&Plane>, s: &Settings, ai: &dyn Inpainter) -> RgbImage {
     let person = person_at(img, person);
     let mut out = img.clone();
-    if s.any(|x| x.blemish > 0.0 || x.blemish_body > 0.0) {
+    if s.any(|x| x.blemish > 0.0 || x.blemish_body > 0.0 || x.glasses_glare > 0.0) {
         let geos = face_geos(faces, extras);
         let big = big_faces(&geos);
         for (k, g) in geos.iter().enumerate() {
             let fs = s.face(g.fi);
+            // Glasses first: a glare spot is gone before the skin is searched for marks.
+            if g.ed > 14.0 && fs.glasses_glare > 0.0 {
+                glare::glare(&mut out, g, fs.glasses_glare / 100.0, Some(ai));
+            }
             if g.ed > 14.0 && (fs.blemish > 0.0 || fs.blemish_body > 0.0) {
                 ai_blemishes(&mut out, g, fs, person, ai, big.contains(&k));
             }
