@@ -6,8 +6,9 @@
 //! - The lenses: on rays from each iris, the frame's inner edge (where the close-up parse turns
 //!   to "accessory"), or, where the glass itself looks hazy to the parser, a rim's width inside
 //!   the frame's outer edge. One closed, smooth outline is drawn through the rays (dynamic
-//!   programming), so hair over the rim or a gap in a thin frame is bridged. Without a frame on
-//!   most rays there are no glasses: the face is left as it is.
+//!   programming), so hair over the rim or a gap in a thin frame is bridged; it always holds the
+//!   whole eye. With the frame on fewer than two fifths of the rays there are no glasses: the
+//!   face is left as it is.
 //! - Bright spots (the flash, a window, a lamp): inside a lens, near white and far brighter than
 //!   the skin behind the glass, never on the eye itself or the brows. Filled by the AI as a
 //!   blemish is, at the picture's resolution, with the skin's own grain laid back on.
@@ -36,9 +37,10 @@ const P_OTHER: usize = 5;
 /// The outline of the lens round the eye at `c` (eye distance `ed`; `ux` along the eyes from the
 /// subject's right eye to the left one, `uy` up the face), from the close-up parse `p`. `out` is
 /// −1 for the subject's right eye, +1 for the left one (the side the temple is on, along `ux`);
-/// `bridge` is the top of the nose, which a lens never reaches. None when no frame goes round
-/// the eye.
-fn outline(p: &Parse, c: (f32, f32), ed: f32, ux: (f32, f32), uy: (f32, f32), out: f32, bridge: (f32, f32)) -> Option<Vec<(f32, f32)>> {
+/// `bridge` is the top of the nose, which a lens never reaches; `eye` the eye's outline, which a
+/// lens always holds. None when no frame goes round the eye.
+#[allow(clippy::too_many_arguments)]
+fn outline(p: &Parse, c: (f32, f32), ed: f32, ux: (f32, f32), uy: (f32, f32), out: f32, bridge: (f32, f32), eye: &[(f32, f32)]) -> Option<Vec<(f32, f32)>> {
     let nose = (-out * ux.0, -out * ux.1);
     let dirs: Vec<(f32, f32)> = (0..RAYS)
         .map(|a| {
@@ -48,6 +50,19 @@ fn outline(p: &Parse, c: (f32, f32), ed: f32, ux: (f32, f32), uy: (f32, f32), ou
         })
         .collect();
     let radius = |j: usize| (R0 + R_STEP * j as f32) * ed;
+    // A lens holds the whole eye: on each ray, at least a little past the eye's outline (each
+    // outline point counts for the rays near its own, the points being far fewer than the rays).
+    let mut min_r = vec![0f32; RAYS];
+    for q in eye {
+        let v = (q.0 - c.0, q.1 - c.1);
+        let t = (-(v.0 * uy.0 + v.1 * uy.1)).atan2(v.0 * ux.0 + v.1 * ux.1);
+        let a = ((t / std::f32::consts::TAU * RAYS as f32).round() as i64).rem_euclid(RAYS as i64);
+        let r = (v.0 * v.0 + v.1 * v.1).sqrt() + 0.03 * ed;
+        for da in -3i64..=3 {
+            let k = (a + da).rem_euclid(RAYS as i64) as usize;
+            min_r[k] = min_r[k].max(r);
+        }
+    }
     // How surely each point is frame, and where a lens may reach: inside the close-up square,
     // short of the nose line, within a lens-sized ellipse (a little outward and down).
     let mut pf = vec![0f32; RAYS * R_N];
@@ -61,7 +76,7 @@ fn outline(p: &Parse, c: (f32, f32), ed: f32, ux: (f32, f32), uy: (f32, f32), ou
             let past_nose = (pt.0 - bridge.0) * nose.0 + (pt.1 - bridge.1) * nose.1 >= -0.02 * ed;
             let (u, v) = (((pt.0 - c.0) * ux.0 + (pt.1 - c.1) * ux.1) / ed, ((pt.0 - c.0) * uy.0 + (pt.1 - c.1) * uy.1) / ed);
             let e = ((u - 0.08 * out) / 0.85).powi(2) + ((v + 0.1) / 0.72).powi(2);
-            ok[a * R_N + j] = !past_nose && e < 1.0;
+            ok[a * R_N + j] = !past_nose && e < 1.0 && r >= min_r[a];
         }
     }
     let at = |a: usize, j: i64| pf[a * R_N + j.clamp(0, R_N as i64 - 1) as usize];
@@ -137,13 +152,15 @@ fn outline(p: &Parse, c: (f32, f32), ed: f32, ux: (f32, f32), uy: (f32, f32), ou
         j = (j as i64 - dj).clamp(0, R_N as i64 - 1) as usize;
     }
     let path = &path[RAYS..];
-    // Glasses: the frame seen along at least half the outline, and a lens bigger than an eye.
+    // Glasses: the frame seen along two fifths of the outline at least (hair over a lens hides
+    // up to half its rim; a face without glasses shows none at all), and a lens bigger than an
+    // eye.
     let seen = (0..RAYS).filter(|&a| s[a * R_N + path[a]] > 0.3).count();
     let mut r: Vec<f32> = path.iter().map(|&j| radius(j)).collect();
     let mid = r.len() / 2;
     let median = *r.select_nth_unstable_by(mid, |x, y| x.total_cmp(y)).1;
     let fits = path.iter().enumerate().all(|(a, &j)| ok[a * R_N + j]);
-    if seen * 2 < RAYS || median < 0.18 * ed || !fits {
+    if seen * 5 < RAYS * 2 || median < 0.18 * ed || !fits {
         if std::env::var("RT_DEBUG").is_ok() {
             eprintln!("glare: no lens round {c:?}: frame on {seen} of {RAYS} rays, median radius {:.2} ed, path fits {fits}", median / ed);
         }
@@ -166,7 +183,7 @@ fn lenses(g: &FaceGeo, m: &MeshGeo, p: &Parse) -> [Option<Poly>; 2] {
         uy = (-uy.0, -uy.1);
     }
     let one = |e: usize| {
-        let pts = outline(p, m.iris[e].0, ed, ux, uy, if e == 0 { -1.0 } else { 1.0 }, m.bridge)?;
+        let pts = outline(p, m.iris[e].0, ed, ux, uy, if e == 0 { -1.0 } else { 1.0 }, m.bridge, &m.eyes[e].pts)?;
         let poly = Poly::from_pts(pts);
         // The eye has to be inside its lens (most of its outline).
         let inside = m.eyes[e].pts.iter().filter(|q| poly.sd(**q) < 0.0).count();
@@ -554,7 +571,7 @@ mod tests {
         let bridge = (78.0, 125.0);
         let lc = (133.0, 134.0);
         let p = ring_parse(lc, 42.0, 32.0, 4.0, None);
-        let pts = outline(&p, c, ed, ux, uy, 1.0, bridge).expect("a lens");
+        let pts = outline(&p, c, ed, ux, uy, 1.0, bridge, &[]).expect("a lens");
         // Every point of the outline on the frame's inner edge, within a couple of pixels.
         for q in &pts {
             let e = (((q.0 - lc.0) / 42.0).powi(2) + ((q.1 - lc.1) / 32.0).powi(2)).sqrt();
@@ -563,7 +580,7 @@ mod tests {
         }
         // Hair over a quarter of the rim: bridged, the outline still goes round.
         let p = ring_parse(lc, 42.0, 32.0, 4.0, Some((-2.4, -1.0)));
-        let pts = outline(&p, c, ed, ux, uy, 1.0, bridge).expect("a lens through the gap");
+        let pts = outline(&p, c, ed, ux, uy, 1.0, bridge, &[]).expect("a lens through the gap");
         let poly = Poly::from_pts(pts);
         assert!(poly.sd(c) < -20.0, "the eye is inside, well clear of the outline");
         // Across the gap the path keeps its distance from the eye, so it may run a little past
@@ -571,7 +588,34 @@ mod tests {
         assert!(poly.sd((lc.0, lc.1 - 44.0)) > 0.0, "nothing far past where the rim would be");
         // No frame at all: no lens.
         let bare = Parse::new(c.0 - 128.0, c.1 - 128.0, 1.0, vec![[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]; P_SIDE * P_SIDE]).unwrap();
-        assert!(outline(&bare, c, ed, ux, uy, 1.0, bridge).is_none());
+        assert!(outline(&bare, c, ed, ux, uy, 1.0, bridge, &[]).is_none());
+    }
+
+    #[test]
+    fn a_lens_always_holds_the_whole_eye() {
+        // The parse sees an inner ring that cuts across the eye's inner corner (a reflection's
+        // edge, say) and the real rim further out on the other rays: the outline goes round the
+        // whole eye, never through it.
+        let (c, ed) = ((128.0, 128.0), 100.0);
+        let (ux, uy) = ((1.0, 0.0), (0.0, -1.0));
+        let bridge = (60.0, 125.0);
+        let p = ring_parse((140.0, 134.0), 30.0, 30.0, 4.0, None);
+        // An eye 44 px wide round the iris, its inner corner (towards the nose, −x) at 106,
+        // 34 px from the ring's middle.
+        let eye: Vec<(f32, f32)> = (0..16)
+            .map(|i| {
+                let t = std::f32::consts::TAU * i as f32 / 16.0;
+                (c.0 + 22.0 * t.cos(), c.1 + 8.0 * t.sin())
+            })
+            .collect();
+        let without = outline(&p, c, ed, ux, uy, 1.0, bridge, &[]).expect("a lens");
+        let poly = Poly::from_pts(without);
+        assert!(eye.iter().any(|q| poly.sd(*q) > 0.0), "the test's ring does cut the eye");
+        let with = outline(&p, c, ed, ux, uy, 1.0, bridge, &eye).expect("a lens round the eye");
+        let poly = Poly::from_pts(with);
+        for q in &eye {
+            assert!(poly.sd(*q) < -1.0, "{q:?} left outside the lens");
+        }
     }
 
     #[test]
@@ -581,7 +625,7 @@ mod tests {
         let (c, ed) = ((128.0, 128.0), 100.0);
         let p = ring_parse((80.0, 128.0), 90.0, 30.0, 4.0, None);
         let bridge = (78.0, 125.0);
-        if let Some(pts) = outline(&p, c, ed, (1.0, 0.0), (0.0, -1.0), 1.0, bridge) {
+        if let Some(pts) = outline(&p, c, ed, (1.0, 0.0), (0.0, -1.0), 1.0, bridge, &[]) {
             assert!(pts.iter().all(|q| q.0 > bridge.0), "{pts:?}");
         }
     }

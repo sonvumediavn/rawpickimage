@@ -192,8 +192,10 @@ Thêm 2026-12-16 (bước 5: «Khử lóa kính», `glassesGlare`, nhóm Đẹp 
   ở cỡ đó lớp 5 «phụ kiện» vẽ rõ gọng, cả mặt thì chỉ thấy vài đoạn. Chỉ tạo khi thanh này > 0 (`FaceExtra::glasses`,
   app: `add_glasses`, 6 mặt lớn nhất).
 - Tròng kính: 96 tia từ mỗi con ngươi, quy hoạch động khép kín (mỗi tia lệch tối đa 2 nấc) theo mép trong của gọng,
-  hoặc mép ngoài trừ bề rộng gọng khi kính mờ; không qua sống mũi (điểm lưới 168), trong một elip cỡ tròng. Nhận là
-  kính khi thấy gọng trên ≥ 50% tia, bán kính giữa ≥ 0,18·ed, ≥ 80% viền mắt nằm trong. Mặt không kính không đổi điểm nào.
+  hoặc mép ngoài trừ bề rộng gọng khi kính mờ; không qua sống mũi (điểm lưới 168), trong một elip cỡ tròng, luôn bao
+  trọn con mắt (cách viền mắt ít nhất 0,03·ed; tóc che gọng từng làm viền cắt ngang khoé mắt). Nhận là kính khi thấy
+  gọng trên ≥ 40% tia (tóc che được tới một nửa gọng; mặt không kính thấy 0%), bán kính giữa ≥ 0,18·ed. Mặt không kính
+  không đổi điểm nào.
 - Vệt lóa sáng (flash, cửa sổ): trong tròng, mọi kênh ≥ 0,8 sRGB, trắng hơn da mặt (G/R, B/R cao hơn ngưỡng da + 0,05),
   sáng ≥ 1,25 lần da sau kính, tránh mắt, lông mày, tóc; vá bằng MI-GAN như xoá mụn (`fill_ai`, chung với `ai_blemishes`),
   chừa mép gọng. Phủ quá 40% tròng (mặt cháy sáng) thì không vá.
