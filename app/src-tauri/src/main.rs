@@ -2628,6 +2628,8 @@ struct Args {
     own: bool,
     /// «Chỉnh ảnh» saving: a RAW photo's colour settings also go into its .xmp for Lightroom.
     xmp: bool,
+    /// «Chỉnh ảnh»: a change to the people marked in the album (`retouch_ui::PeopleOp`).
+    op: Option<serde_json::Value>,
 }
 
 fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
@@ -2704,6 +2706,8 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "retouch_recipe_get" => json(retouch_ui::op_recipe_get(app, need(a.id, "id")?, need(a.idx, "idx")?)?),
         "retouch_recipe_set" => json(retouch_ui::op_recipe_set(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.settings, "settings")?)?),
         "retouch_recipes" => json(retouch_ui::op_recipes(app, need(a.id, "id")?)?),
+        "retouch_people" => json(retouch_ui::op_people(app, need(a.id, "id")?, need(a.op, "op")?)?),
+        "retouch_people_view" => json(retouch_ui::op_people_view(app, need(a.id, "id")?)?),
         "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
         "retouch_learn_look" => json(retouch_ui::op_learn_look(app, &need(a.source, "source")?, &need(a.dest, "dest")?, &need(a.name, "name")?)?),
         "retouch_import_look" => json(retouch_ui::op_import_look(app, &need(a.path, "path")?)?),

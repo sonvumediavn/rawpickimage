@@ -477,3 +477,31 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .cpane img { position: absolute; left: 0; top: 0; max-width: none; user-select: none; -webkit-user-drag: none; }
 .cpane .cinfo { position: absolute; left: 6px; top: 6px; font-size: 12px; background: rgba(0,0,0,.7); border-radius: 5px; padding: 2px 7px; z-index: 2; }
 .cpane .cinfo b { font-family: var(--f-display); font-size: 16px; margin-right: 6px; }
+
+/* «Người trong ảnh» (Phase 5): who each face is, and where the sliders write. */
+.rtpeople { border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-bottom: 10px; display: grid; gap: 8px; }
+.rtpeople[hidden] { display: none; }
+.rtpplhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.rtfaces { display: flex; flex-wrap: wrap; gap: 6px; }
+.rtface { display: grid; grid-template-columns: 34px auto; grid-template-rows: auto auto; column-gap: 6px; align-items: center; border: 1px solid var(--line); background: var(--raised); color: var(--fg); border-radius: 8px; padding: 3px 8px 3px 3px; cursor: pointer; font-size: 12px; text-align: left; max-width: 150px; }
+.rtface i { grid-row: 1 / 3; width: 34px; height: 34px; border-radius: 50%; background-color: #777; background-repeat: no-repeat; }
+.rtface span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rtface small { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.rtface.marked i { box-shadow: 0 0 0 2px var(--pencil); }
+.rtface.skip { opacity: .6; }
+.rtface[aria-pressed="true"] { border-color: var(--pencil); background: var(--pencil-soft); }
+.rtwho { display: grid; gap: 6px; }
+.rtwho p { margin: 0; font-size: 13px; }
+.rtwho .seg { margin-bottom: 0; }
+.rtwho .seg button { text-align: center; }
+.rtwho .seg button[aria-pressed="true"], .rtsc button[aria-pressed="true"] { background: var(--pencil); border-color: var(--pencil); color: #fff; }
+.rtbtns { display: flex; flex-wrap: wrap; gap: 6px; }
+.rtscope { display: grid; gap: 4px; }
+.rtscope .note { margin: 0; }
+.seg.rtsc { grid-template-columns: 1fr 1fr; margin-bottom: 0; }
+.seg.rtsc button { text-align: left; display: grid; gap: 1px; }
+.seg.rtsc button b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seg.rtsc button small { font-size: 11px; opacity: .75; }
+.rtphoto { opacity: .55; }
+.rtstage .rtfacebox { position: absolute; border: 2px solid #ffd43b; border-radius: 6px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .55); pointer-events: none; }
+.rtstage .rtfacebox[hidden] { display: none; }

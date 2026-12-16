@@ -146,6 +146,11 @@ pub struct Settings {
     pub style: Option<std::sync::Arc<crate::develop::Style>>,
     /// The Camera Raw / Lightroom-like panels, on top of everything else.
     pub dev: crate::develop::Develop,
+    /// Phase 5: the settings of each face, in the order of the faces given to the render, when
+    /// the people marked in the album get their own (see `people`); a face past its end uses
+    /// these. Filled in by the app, never saved.
+    #[serde(skip)]
+    pub per_face: Option<std::sync::Arc<Vec<Settings>>>,
 }
 
 impl Default for Settings {
@@ -211,6 +216,7 @@ impl Default for Settings {
             dev: crate::develop::Develop::default(),
             lut: None,
             lut_skin: None,
+            per_face: None,
         }
     }
 }
@@ -244,6 +250,16 @@ impl Settings {
             saturation: 10.0,
             ..Default::default()
         }
+    }
+
+    /// The settings of face `i` (of the faces given to the render).
+    pub fn face(&self, i: usize) -> &Settings {
+        self.per_face.as_ref().and_then(|v| v.get(i)).unwrap_or(self)
+    }
+
+    /// Whether these settings, or those of any face, ask for `f`.
+    pub fn any(&self, f: impl Fn(&Settings) -> bool) -> bool {
+        f(self) || self.per_face.as_ref().is_some_and(|v| v.iter().any(&f))
     }
 
     fn skin_work(&self) -> bool {
@@ -594,6 +610,8 @@ struct FaceGeo {
     mesh: Option<MeshGeo>,
     /// Which pixels are face skin, body skin, hair, clothes around this face.
     parse: Option<std::sync::Arc<Parse>>,
+    /// Its place among the faces given to the render (for its own settings).
+    fi: usize,
 }
 
 /// What a face knows beyond the detector: its mesh and the skin / hair / clothes map around it.
@@ -1057,7 +1075,7 @@ impl FaceGeo {
         if (mm.0 - mid.0) * uy.0 + (mm.1 - mid.1) * uy.1 > 0.0 {
             uy = (-uy.0, -uy.1);
         }
-        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None, parse: None })
+        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None, parse: None, fi: 0 })
     }
 
     fn eye_mid(&self) -> (f32, f32) {
@@ -3254,6 +3272,7 @@ fn face_geos(faces: &[RawFace], extras: &[FaceExtra]) -> Vec<FaceGeo> {
         .enumerate()
         .filter_map(|(fi, f)| {
             let mut g = FaceGeo::new(f)?;
+            g.fi = fi;
             if let Some(x) = extras.get(fi) {
                 if !x.mesh.is_empty() {
                     g = g.with_mesh(&x.mesh);
@@ -3288,6 +3307,16 @@ fn parse_sees_face(p: &Parse, g: &FaceGeo) -> bool {
     m > 0.35
 }
 
+/// Which of `faces` is the head of body `sk`: the one around its nose, else the nearest.
+fn body_face(sk: &crate::pose::Skeleton, faces: &[RawFace]) -> Option<usize> {
+    let nose = sk.pts.first()?;
+    let d = |f: &RawFace| {
+        let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
+        ((nose.x - cx) / f.w.max(1.0)).hypot((nose.y - cy) / f.h.max(1.0))
+    };
+    faces.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).filter(|(_, f)| d(f) < 1.5).map(|(i, _)| i)
+}
+
 /// The skin models take a second or two a face: the biggest few faces only.
 fn big_faces(geos: &[FaceGeo]) -> Vec<usize> {
     let mut v: Vec<usize> = (0..geos.len()).filter(|k| geos[*k].ed > 16.0).collect();
@@ -3306,12 +3335,13 @@ fn person_at<'a>(img: &RgbImage, person: Option<&'a Plane>) -> Option<&'a Plane>
 pub fn ai_fill_pass(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], person: Option<&Plane>, s: &Settings, ai: &dyn Inpainter) -> RgbImage {
     let person = person_at(img, person);
     let mut out = img.clone();
-    if s.needs_faces() && (s.blemish > 0.0 || s.blemish_body > 0.0) {
+    if s.any(|x| x.blemish > 0.0 || x.blemish_body > 0.0) {
         let geos = face_geos(faces, extras);
         let big = big_faces(&geos);
         for (k, g) in geos.iter().enumerate() {
-            if g.ed > 14.0 {
-                ai_blemishes(&mut out, g, s, person, ai, big.contains(&k));
+            let fs = s.face(g.fi);
+            if g.ed > 14.0 && (fs.blemish > 0.0 || fs.blemish_body > 0.0) {
+                ai_blemishes(&mut out, g, fs, person, ai, big.contains(&k));
             }
         }
     }
@@ -3324,10 +3354,13 @@ pub fn ai_skin_pass(filled: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], 
     let mut out = filled.clone();
     // The model's own layer is mild: the slider's 70 (the presets) is about twice it, which
     // stayed clean on every test face; 100 is three times, where a jaw shadow starts to flatten.
-    if s.skin_ai > 0.0 {
+    if s.any(|x| x.skin_ai > 0.0) {
         let geos = face_geos(faces, extras);
         for k in big_faces(&geos) {
-            ai_skin(&mut out, &geos[k], s.skin_ai * 0.03, ai);
+            let amount = s.face(geos[k].fi).skin_ai;
+            if amount > 0.0 {
+                ai_skin(&mut out, &geos[k], amount * 0.03, ai);
+            }
         }
     }
     out
@@ -3365,13 +3398,14 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
     }
     // Noise first, before any curve or skin step makes it stronger or smears it.
     crate::denoise::denoise(&mut out, s.denoise, s.denoise_color);
-    // Clothes next, on the colours as shot (the faces find them).
-    if s.fabric > 0.0 {
+    // Clothes next, on the colours as shot (the faces find them), each person's as much as
+    // their own settings say.
+    if s.any(|x| x.fabric > 0.0) {
         if stop() {
             return None;
         }
-        let parts: Vec<(&RawFace, &Parse)> = faces.iter().zip(extras).filter_map(|(f, x)| Some((f, x.clothes.as_deref()?))).collect();
-        crate::fabric::iron(&mut out, &parts, person, s.fabric / 100.0);
+        let parts: Vec<(&RawFace, &Parse, f32)> = faces.iter().zip(extras).enumerate().filter_map(|(i, (f, x))| Some((f, x.clothes.as_deref()?, s.face(i).fabric / 100.0))).collect();
+        crate::fabric::iron_each(&mut out, &parts, person);
     }
     if stop() {
         return None;
@@ -3432,11 +3466,13 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
     }
     colour_pass(&mut out, s);
     crate::develop::apply_colour(&mut out, &s.dev);
-    if s.needs_faces() {
+    if s.any(|x| x.needs_faces()) {
         for g in geos.iter() {
             if stop() {
                 return None;
             }
+            // Each face with its own settings (a person marked in the album), else the photo's.
+            let s = s.face(g.fi);
             // What the AI left (spots right by the eyes, lips, nose) the skin step still softens.
             if s.skin_work() {
                 retouch_skin(&mut out, g, s, person);
@@ -3472,12 +3508,16 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
         Some(a) if s.needs_mask() => apply_background(&mut out, a, s),
         _ => None,
     };
-    if s.needs_body() {
+    if s.any(|x| x.needs_body()) {
         if let Some(sk) = bodies.iter().max_by(|a, b| a.conf.partial_cmp(&b.conf).unwrap_or(std::cmp::Ordering::Equal)) {
             if stop() {
                 return None;
             }
-            reshape_body(&mut out, sk, s);
+            // The body gets the settings of the face it carries.
+            let bs = body_face(sk, faces).map(|i| s.face(i)).unwrap_or(s);
+            if bs.needs_body() {
+                reshape_body(&mut out, sk, bs);
+            }
         }
     }
     crate::develop::effects(&mut out, &s.dev);
@@ -4087,6 +4127,30 @@ mod tests {
         // Outside the face square nothing moves.
         assert_eq!(img.get_pixel(20, 20), before.get_pixel(20, 20));
         assert_eq!(img.get_pixel(395, 395), before.get_pixel(395, 395));
+    }
+
+    #[test]
+    fn each_face_gets_its_own_settings() {
+        // Two faces of the same patchy skin side by side: the photo asks for strong skin work,
+        // the left face (a person left alone) gets none, the right one the photo's.
+        let (one, _) = patchy_face();
+        let mut img = RgbImage::new(800, 400);
+        image::imageops::overlay(&mut img, &one, 0, 0);
+        image::imageops::overlay(&mut img, &one, 400, 0);
+        let face = |dx: f32| RawFace { x: 140.0 + dx, y: 130.0, w: 120.0, h: 140.0, score: 0.9, lm: [(170.0 + dx, 180.0), (230.0 + dx, 180.0), (200.0 + dx, 210.0), (175.0 + dx, 240.0), (225.0 + dx, 240.0)] };
+        let faces = [face(0.0), face(400.0)];
+        let mut s = Settings { smooth: 100.0, dodge_burn: 100.0, skin_light: 60.0, ..Default::default() };
+        let alike = render(&img, &faces, &[], &[], None, &s, None).rgb;
+        s.per_face = Some(std::sync::Arc::new(vec![Settings::default(), s.clone()]));
+        let r = render(&img, &faces, &[], &[], None, &s, None).rgb;
+        let changed = |a: &RgbImage, x0: u32| (x0..x0 + 400).flat_map(|x| (0..400).map(move |y| (x, y))).filter(|&(x, y)| a.get_pixel(x, y) != img.get_pixel(x, y)).count();
+        assert_eq!(changed(&r, 0), 0, "the face left alone is untouched");
+        assert!(changed(&r, 400) > 5000, "the other face is retouched: {}", changed(&r, 400));
+        // The right face comes out as it does when every face has the photo's settings.
+        assert!((400..800).all(|x| (0..400).all(|y| r.get_pixel(x, y) == alike.get_pixel(x, y))));
+        // A face past the end of the list keeps the photo's settings.
+        assert!(std::ptr::eq(s.face(5), &s));
+        assert!(s.any(|x| x.smooth == 0.0) && !s.any(|x| x.glow > 0.0));
     }
 
     #[test]

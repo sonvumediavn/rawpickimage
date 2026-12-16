@@ -5,6 +5,7 @@
 
 use super::*;
 use rawpick_core::faces::{FaceDetector, RawFace};
+use rawpick_core::people::{self, Album, FaceState, Group, Seen, Tier};
 use rawpick_core::rawdev::{self, Linear};
 use rawpick_core::retouch::{self, Plane, Segmenter, Settings};
 use std::sync::OnceLock;
@@ -33,6 +34,13 @@ struct State {
     mesh: Mutex<Option<Arc<rawpick_core::mesh::MeshModel>>>,
     parser: Mutex<Option<Arc<retouch::FaceParser>>>,
     inpaint: Mutex<Option<Arc<retouch::FaceAi>>>,
+    /// Who a face is (SFace), for the people marked in an album.
+    faceid: Mutex<Option<Arc<rawpick_core::faceid::FaceId>>>,
+    /// The people marked in the album of the session being retouched, with its work folder.
+    album: Mutex<Option<(PathBuf, Album)>>,
+    /// The faces of the photo previewed last, as the panel numbers them (taken apart from the
+    /// preview's own lock, which a render holds for seconds).
+    seen: Mutex<Option<(PathBuf, Vec<Seen>)>>,
     /// Learned looks read so far: the table, and the one for skin when it was learned apart.
     looks: Mutex<std::collections::HashMap<String, LookTables>>,
     /// Colour matches from one sample photo read so far.
@@ -61,8 +69,12 @@ struct Cached {
     img: image::RgbImage,
     faces: Vec<RawFace>,
     extras: Vec<retouch::FaceExtra>,
+    /// Who each face is (SFace prints; None for a face too small to tell).
+    prints: Vec<Option<Vec<i8>>>,
     person: Option<Plane>,
     bodies: Option<Vec<rawpick_core::pose::Skeleton>>,
+    /// Whose body `bodies` is (the face's place in `faces`).
+    body_of: Option<usize>,
     /// The clothes maps are in `extras` (made the first time «Là phẳng quần áo» is used).
     clothes: bool,
     /// The AI parts of recent previews, newest first: blemishes filled, then the skin model over
@@ -133,12 +145,27 @@ fn raw_wb(raw: Option<&Arc<Linear>>, s: &Settings) -> Option<RawWb> {
     Some(RawWb { shot: r(shot), now: r(now) })
 }
 
-/// What the AI blemish fill depends on (amounts as bits, so they compare exactly). The person
-/// mask only counts for the body's blemishes: the face's are found the same with or without it.
+/// The amounts `f` gives for the photo and each of its faces, as one number (their bits hashed,
+/// so equal amounts give equal numbers; 0 when every one is 0).
+fn amounts(s: &Settings, f: impl Fn(&Settings) -> f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if !s.any(|x| f(x) > 0.0) {
+        return 0;
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    f(s).max(0.0).to_bits().hash(&mut h);
+    for x in s.per_face.iter().flat_map(|v| v.iter()) {
+        f(x).max(0.0).to_bits().hash(&mut h);
+    }
+    h.finish().max(1)
+}
+
+/// What the AI blemish fill depends on: each face's amounts. The person mask only counts for
+/// the body's blemishes: the face's are found the same with or without it.
 #[derive(Clone, Copy, PartialEq)]
 struct FillKey {
-    blemish: u32,
-    body: u32,
+    blemish: u64,
+    body: u64,
     person: bool,
 }
 
@@ -147,10 +174,11 @@ const NO_FILL: FillKey = FillKey { blemish: 0, body: 0, person: false };
 
 impl FillKey {
     fn of(s: &Settings, person: bool) -> FillKey {
-        if s.blemish <= 0.0 && s.blemish_body <= 0.0 {
+        let (blemish, body) = (amounts(s, |x| x.blemish), amounts(s, |x| x.blemish_body));
+        if blemish == 0 && body == 0 {
             return NO_FILL;
         }
-        FillKey { blemish: s.blemish.max(0.0).to_bits(), body: s.blemish_body.max(0.0).to_bits(), person: person && s.blemish_body > 0.0 }
+        FillKey { blemish, body, person: person && body != 0 }
     }
 }
 
@@ -158,7 +186,7 @@ impl FillKey {
 #[derive(Clone, Copy, PartialEq)]
 struct StageKey {
     fill: FillKey,
-    skin_ai: u32,
+    skin_ai: u64,
 }
 
 /// The photo at the quick preview's size, with what was found on it scaled to match.
@@ -191,7 +219,7 @@ impl Cached {
         let Some(ai) = ai else {
             return (StageKey { fill: NO_FILL, skin_ai: 0 }, Arc::new(self.img.clone()));
         };
-        let mut key = StageKey { fill: FillKey::of(s, person), skin_ai: s.skin_ai.max(0.0).to_bits() };
+        let mut key = StageKey { fill: FillKey::of(s, person), skin_ai: amounts(s, |x| x.skin_ai) };
         if let Some(i) = recall(&self.staged, &key) {
             return (key, i);
         }
@@ -211,7 +239,7 @@ impl Cached {
             remember(&mut self.filled, key.fill, f.clone());
             Some(f)
         };
-        let staged = if s.skin_ai > 0.0 {
+        let staged = if key.skin_ai != 0 {
             Arc::new(retouch::ai_skin_pass(filled.as_deref().unwrap_or(&self.img), &self.faces, &self.extras, s, ai))
         } else {
             filled.unwrap_or_else(|| Arc::new(self.img.clone()))
@@ -337,6 +365,65 @@ fn inpainter(app: &App) -> Option<Arc<retouch::FaceAi>> {
     d.clone()
 }
 
+/// SFace, which tells people apart, next to the face model as well.
+fn face_reader(app: &App) -> Option<Arc<rawpick_core::faceid::FaceId>> {
+    let mut d = st().faceid.lock().unwrap();
+    if d.is_none() {
+        let p = face_model_path(app)?.parent()?.join(rawpick_core::faceid::MODEL);
+        *d = rawpick_core::faceid::FaceId::load(&p).ok().map(Arc::new);
+    }
+    d.clone()
+}
+
+/// Who each of `faces` is: their SFace prints (None for a face too small to tell). Read at the
+/// preview's size, for the saved photo too, so a face is told the same in both.
+fn prints_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<Option<Vec<i8>>> {
+    let Some(r) = face_reader(app).filter(|_| !faces.is_empty()) else { return vec![None; faces.len()] };
+    let small;
+    let (pic, f) = if img.width().max(img.height()) > PREVIEW_LONG {
+        small = metrics::resize_long(img, PREVIEW_LONG);
+        (&small, small.width() as f32 / img.width() as f32)
+    } else {
+        (img, 1.0)
+    };
+    faces
+        .iter()
+        .map(|x| {
+            let x = x.scaled(f);
+            (x.w >= rawpick_core::faceid::MIN_SIDE).then(|| r.describe(pic, &x.lm)).flatten()
+        })
+        .collect()
+}
+
+/// The faces of a photo as the album sees them: where (fractions of the photo) and who.
+fn seen_of(faces: &[RawFace], prints: &[Option<Vec<i8>>], w: u32, h: u32) -> Vec<Seen> {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    faces.iter().enumerate().map(|(i, f)| Seen { rect: [f.x / w, f.y / h, f.w / w, f.h / h], print: prints.get(i).cloned().flatten() }).collect()
+}
+
+fn album_dir(work: &Path) -> PathBuf {
+    work.join("retouch")
+}
+
+/// Work on the album of the session whose work folder is `work` (read once, then kept). Never
+/// called with the album's lock taken first and then the preview's.
+fn with_album<T>(work: &Path, f: impl FnOnce(&mut Album) -> T) -> T {
+    let mut g = st().album.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().map(|(p, _)| p != work).unwrap_or(true) {
+        *g = Some((work.to_path_buf(), Album::load(&album_dir(work))));
+    }
+    f(&mut g.as_mut().unwrap().1)
+}
+
+/// `s` with each face's own settings for the people marked in the album (none marked: `s` as
+/// it is), and who each face is, for the panel.
+fn with_people(work: &Path, photo: &Path, s: &Settings, seen: &[Seen]) -> (Settings, Vec<FaceState>) {
+    let (per, states, changed) = with_album(work, |a| a.resolve(&photo.display().to_string(), s, seen));
+    let mut s = s.clone();
+    s.per_face = changed.then(|| Arc::new(per));
+    (s, states)
+}
+
 /// Exact outlines (eyes, brows, lips, face) and the skin map around each face.
 fn extras_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<retouch::FaceExtra> {
     let (m, p) = (mesh_model(app), parser(app));
@@ -366,12 +453,16 @@ fn add_clothes(app: &App, img: &image::RgbImage, faces: &[RawFace], extras: &mut
     }
 }
 
-/// Body landmarks of the largest people (the main subjects).
-fn bodies_of(app: &App, img: &image::RgbImage, faces: &[RawFace]) -> Vec<rawpick_core::pose::Skeleton> {
-    let Some(pm) = pose_model(app) else { return vec![] };
-    let mut big: Vec<&RawFace> = faces.iter().collect();
-    big.sort_by(|a, b| b.w.partial_cmp(&a.w).unwrap_or(std::cmp::Ordering::Equal));
-    big.into_iter().take(1).filter_map(|f| pm.skeleton(img, [f.x, f.y, f.w, f.h])).filter(|s| s.conf > 0.5).collect()
+/// Whose body is reshaped: the biggest face (the main subject) among those whose settings ask
+/// for it (with people marked, a man's settings may not, the woman's beside him may).
+fn body_face_for(s: &Settings, faces: &[RawFace]) -> Option<usize> {
+    (0..faces.len()).filter(|&i| s.face(i).needs_body()).max_by(|&a, &b| faces[a].w.total_cmp(&faces[b].w))
+}
+
+/// Body landmarks of the person with face `who`.
+fn bodies_of(app: &App, img: &image::RgbImage, faces: &[RawFace], who: Option<usize>) -> Vec<rawpick_core::pose::Skeleton> {
+    let (Some(pm), Some(f)) = (pose_model(app), who.and_then(|i| faces.get(i))) else { return vec![] };
+    pm.skeleton(img, [f.x, f.y, f.w, f.h]).filter(|s| s.conf > 0.5).into_iter().collect()
 }
 
 fn segmenter(app: &App) -> Option<Arc<Segmenter>> {
@@ -392,9 +483,9 @@ fn faces_of(app: &App, img: &image::RgbImage) -> Vec<RawFace> {
 }
 
 /// Whether the person mask is used: a new background, lighter skin over the whole body, or
-/// clothes (it keeps the ironing off the background).
+/// clothes (it keeps the ironing off the background), for the photo or any of its faces.
 fn wants_person(s: &Settings) -> bool {
-    s.needs_mask() || s.needs_hair() || s.skin_light > 0.0 || s.even_tone > 0.0 || s.body_even > 0.0 || s.blemish_body > 0.0 || s.fabric > 0.0
+    s.needs_mask() || s.any(|s| s.needs_hair() || s.skin_light > 0.0 || s.even_tone > 0.0 || s.body_even > 0.0 || s.blemish_body > 0.0 || s.fabric > 0.0)
 }
 
 /// Person mask at the size of `img`.
@@ -688,6 +779,8 @@ pub struct PreviewOut {
     closeness: Option<rawpick_core::develop::Closeness>,
     /// RAW files: the light it was shot under and the one the sliders give (K, tint).
     raw: Option<RawWb>,
+    /// Who each face is (in the order the panel numbers them) and what it gets.
+    people: Vec<FaceState>,
 }
 
 /// `draft`: a quick, smaller preview while a slider is being dragged.
@@ -701,7 +794,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     let before = dir.join(format!("{key}-goc-r.jpg"));
     let mut cache = st().cache.lock().unwrap();
     if st().ticket.load(Ordering::SeqCst) != ticket {
-        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false, full: [0, 0], closeness: None, raw: None });
+        return Ok(PreviewOut { path: None, before: before.display().to_string(), faces: 0, person: false, body: false, full: [0, 0], closeness: None, raw: None, people: vec![] });
     }
     if cache.as_ref().map(|c| c.path != path).unwrap_or(true) {
         // Another photo: the big copy of the last one goes (never waiting for it: a zoomed
@@ -714,21 +807,27 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
         let Loaded { img, full, raw } = load_retouch(&path, PREVIEW_LONG)?;
         let faces = faces_of(app, &img);
         let extras = extras_of(app, &img, &faces);
+        let prints = prints_of(app, &img, &faces);
         if !before.exists() {
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
-        *cache = Some(Cached { path: path.clone(), img, faces, extras, person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] });
+        *st().seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), seen_of(&faces, &prints, img.width(), img.height())));
+        *cache = Some(Cached { path: path.clone(), img, faces, extras, prints, person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] });
     }
     let c = cache.as_mut().unwrap();
+    // Phase 5: each face with the settings of who it is, for the people marked in the album.
+    let (s, people) = with_people(&work, &path, &s, &seen_of(&c.faces, &c.prints, c.img.width(), c.img.height()));
     if wants_person(&s) && c.person.is_none() {
         c.person = person_mask(app, &c.img);
         c.draft = None;
     }
-    if s.needs_body() && c.bodies.is_none() {
-        c.bodies = Some(bodies_of(app, &c.img, &c.faces));
+    let who = body_face_for(&s, &c.faces);
+    if who.is_some() && (c.bodies.is_none() || c.body_of != who) {
+        c.bodies = Some(bodies_of(app, &c.img, &c.faces, who));
+        c.body_of = who;
         c.draft = None;
     }
-    if s.fabric > 0.0 && !c.clothes {
+    if s.any(|x| x.fabric > 0.0) && !c.clothes {
         add_clothes(app, &c.img, &c.faces, &mut c.extras);
         c.clothes = true;
         c.draft = None;
@@ -736,7 +835,8 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     let use_person = wants_person(&s) && c.person.is_some();
     let ai = inpainter(app);
     let (skey, staged) = c.staged(&s, use_person, ai.as_deref().map(|m| m as &dyn retouch::Inpainter), draft);
-    let (faces, has_body) = (c.faces.len(), s.needs_body() && c.bodies.as_ref().is_some_and(|b| !b.is_empty()));
+    let needs_body = s.any(|x| x.needs_body());
+    let (faces, has_body) = (c.faces.len(), needs_body && c.bodies.as_ref().is_some_and(|b| !b.is_empty()));
     // RAW: developed again with this edit's white balance and exposure, the AI parts carried
     // over; the colour panels then skip those two.
     let s_run = if c.raw.is_some() { without_raw_parts(&s) } else { s.clone() };
@@ -758,11 +858,11 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
             small = rawdev::rebase(&small, &d.img, b);
         }
         let person = if use_person { d.person.as_ref() } else { None };
-        let bodies = if s.needs_body() { d.bodies.clone().unwrap_or_default() } else { vec![] };
+        let bodies = if needs_body { d.bodies.clone().unwrap_or_default() } else { vec![] };
         retouch::render_staged(small_base.as_deref().unwrap_or(&d.img), small, &d.faces, &d.extras, &bodies, person, &s_run)
     } else {
         let person = if use_person { c.person.as_ref() } else { None };
-        let bodies = if s.needs_body() { c.bodies.clone().unwrap_or_default() } else { vec![] };
+        let bodies = if needs_body { c.bodies.clone().unwrap_or_default() } else { vec![] };
         let staged = match &base {
             Some(b) => rawdev::rebase(&staged, &c.img, b),
             None => (*staged).clone(),
@@ -810,7 +910,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
         _ => None,
     };
     let raw = raw_wb(c.raw.as_ref(), &s);
-    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body, full: [c.full.0, c.full.1], closeness, raw })
+    Ok(PreviewOut { path: Some(out.display().to_string()), before: before.display().to_string(), faces, person: use_person, body: has_body, full: [c.full.0, c.full.1], closeness, raw, people })
 }
 
 #[derive(Serialize)]
@@ -846,7 +946,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
     if zoom.as_ref().map(|z| z.c.path != path).unwrap_or(true) {
         *zoom = None;
         let Loaded { img, full, raw } = load_retouch(&path, DETAIL_LONG)?;
-        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], person: None, bodies: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] };
+        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], prints: vec![], person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] };
         *zoom = Some(Zoom { c, synced: false, shown: None });
     }
     let z = zoom.as_mut().unwrap();
@@ -856,11 +956,13 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
         let Some(p) = cache.as_ref().filter(|p| p.path == path) else {
             return none();
         };
-        let bodies = if z.c.bodies.is_none() { p.bodies.clone() } else { None };
+        let bodies = if z.c.bodies.is_none() || z.c.body_of != p.body_of { p.bodies.clone().map(|b| (p.body_of, b)) } else { None };
         let parts = (!z.synced || (p.clothes && !z.c.clothes)).then(|| (p.faces.clone(), p.extras.clone(), p.clothes));
-        (p.img.width(), bodies, parts)
+        (p.img.width(), bodies, parts, seen_of(&p.faces, &p.prints, p.img.width(), p.img.height()))
     };
-    let (pw, bodies, parts) = found;
+    let (pw, bodies, parts, seen) = found;
+    // The same faces as the preview's (scaled up, in its order), so the same people.
+    let s = with_people(&work, &path, &s, &seen).0;
     let f = z.c.img.width() as f32 / pw.max(1) as f32;
     if let Some((faces, extras, clothes)) = parts {
         z.c.faces = faces.iter().map(|x| x.scaled(f)).collect();
@@ -871,8 +973,9 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
         z.synced = true;
         z.shown = None;
     }
-    if let Some(b) = bodies {
+    if let Some((who, b)) = bodies {
         z.c.bodies = Some(b.iter().map(|x| x.scaled(f)).collect());
+        z.c.body_of = who;
         z.shown = None;
     }
     // The person's outline is found again at this size, as saving does: the preview's, blown
@@ -887,7 +990,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
     let shown = if before {
         None
     } else {
-        let key = serde_json::to_string(&s).unwrap_or_default();
+        let key = serde_json::to_string(&s).unwrap_or_default() + &serde_json::to_string(&s.per_face.as_deref()).unwrap_or_default();
         match &z.shown {
             Some((k, r)) if *k == key => Some(r.clone()),
             _ => {
@@ -912,7 +1015,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
                     None => (*staged).clone(),
                 };
                 let person = if use_person { z.c.person.as_ref() } else { None };
-                let bodies = if s.needs_body() { z.c.bodies.clone().unwrap_or_default() } else { vec![] };
+                let bodies = if s.any(|x| x.needs_body()) { z.c.bodies.clone().unwrap_or_default() } else { vec![] };
                 let Some(r) = retouch::render_staged_or_stop(base.as_deref().unwrap_or(&z.c.img), staged, &z.c.faces, &z.c.extras, &bodies, person, &s_run, &newer) else {
                     return none();
                 };
@@ -1024,6 +1127,8 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, given: Settings, quali
     };
     let work = pipeline::work_dir(&app.data_dir, Path::new(&source));
     let book = own.then(|| recipe_book(&work));
+    // People marked in the album: every face is looked at, to give each the settings of who it is.
+    let marked = !with_album(&work, |a| a.is_empty());
     let (mut kept, mut xmp_n, mut xmp_lr) = (vec![], 0usize, 0usize);
     if paths.is_empty() {
         return Err("Chưa có ảnh nào để chỉnh".into());
@@ -1047,17 +1152,24 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, given: Settings, quali
             // RAW: developed with this edit's white balance and exposure (the AI parts are
             // made on the photo as shot, then carried over, as in the preview).
             let base = raw.as_deref().and_then(|r| developed(r, &s));
-            let s_run = if raw.is_some() { without_raw_parts(&s) } else { s.clone() };
+            let is_raw = raw.is_some();
             // Its white balance in Kelvin, for Lightroom (a RAW photo only).
             let wb = raw.as_deref().and_then(|r| r.color.kelvin(s.dev.temp, s.dev.tint));
             drop(raw);
-            let faces = if s.needs_faces() || s.style.is_some() { faces_of(app, &img) } else { vec![] };
+            let faces = if s.needs_faces() || s.style.is_some() || marked { faces_of(app, &img) } else { vec![] };
+            let s = if marked && !faces.is_empty() {
+                let seen = seen_of(&faces, &prints_of(app, &img, &faces), img.width(), img.height());
+                with_people(&work, p, &s, &seen).0
+            } else {
+                s.clone()
+            };
+            let s_run = if is_raw { without_raw_parts(&s) } else { s.clone() };
             let mut extras = extras_of(app, &img, &faces);
-            if s.fabric > 0.0 {
+            if s.any(|x| x.fabric > 0.0) {
                 add_clothes(app, &img, &faces, &mut extras);
             }
             let person = if wants_person(&s) { person_mask(app, &img) } else { None };
-            let bodies = if s.needs_body() { bodies_of(app, &img, &faces) } else { vec![] };
+            let bodies = bodies_of(app, &img, &faces, body_face_for(&s, &faces));
             let ai = inpainter(app);
             let r = match &base {
                 None => retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s_run, ai.as_deref().map(|m| m as &dyn retouch::Inpainter)),
@@ -1197,12 +1309,223 @@ pub fn op_recipes(app: &App, id: u32) -> Result<Vec<usize>, String> {
         let items: Vec<PathBuf> = s.items.iter().map(|x| x.path.clone()).collect();
         (items, s.source.clone().ok_or("Phiên chưa có thư mục")?)
     };
-    let b = recipe_book(&pipeline::work_dir(&app.data_dir, Path::new(&source)));
-    let mine: std::collections::HashSet<PathBuf> = b.photos().into_iter().collect();
+    let work = pipeline::work_dir(&app.data_dir, Path::new(&source));
+    let b = recipe_book(&work);
+    let mut mine: std::collections::HashSet<PathBuf> = b.photos().into_iter().collect();
+    // A face changed or left alone in a photo is an edit of that photo too.
+    mine.extend(with_album(&work, |a| a.photos_with_own_faces().into_iter().map(PathBuf::from).collect::<Vec<_>>()));
     if mine.is_empty() {
         return Ok(vec![]);
     }
     Ok(items.iter().enumerate().filter(|(_, p)| mine.contains(*p)).map(|(i, _)| i).collect())
+}
+
+// ------------------------------------------------------------------ people (Phase 5)
+
+/// A change to the people marked in the album, from the panel. Faces are numbered as the
+/// preview of photo `idx` found them (`PreviewOut::people`).
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum PeopleOp {
+    /// Face `face` of photo `idx` is someone new, in `group`.
+    New {
+        idx: usize,
+        face: usize,
+        #[serde(default)]
+        name: String,
+        group: Group,
+    },
+    /// Face `face` of photo `idx` is `person`.
+    Is { idx: usize, face: usize, person: u32 },
+    /// Face `face` of photo `idx` is none of the people marked (the app mistook it).
+    Nobody { idx: usize, face: usize },
+    /// Leave face `face` of photo `idx` alone (`skip`), or retouch it again.
+    Skip { idx: usize, face: usize, skip: bool },
+    /// Face `face` of photo `idx`: who it is goes back to what the app finds by itself.
+    Auto { idx: usize, face: usize },
+    /// Rename a person or move them to another group.
+    Person {
+        person: u32,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        group: Option<Group>,
+    },
+    Forget { person: u32 },
+    /// One slider at a tier; `null` takes that tier's change away. `keep`: write the album now
+    /// (when the slider is let go; while it is dragged only the album in memory changes).
+    Tune {
+        tier: PageTier,
+        key: String,
+        value: serde_json::Value,
+        #[serde(default)]
+        keep: bool,
+    },
+    /// Every change at a tier taken away (a group back to its starting sliders).
+    Reset { tier: PageTier },
+}
+
+/// Where a slider is changed, as the panel names it.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PageTier {
+    Group { group: Group },
+    Person { person: u32 },
+    Face { idx: usize, face: usize },
+}
+
+#[derive(Serialize)]
+pub struct GroupView {
+    group: Group,
+    label: &'static str,
+    /// Its face sliders as they are now (None: «Theo ảnh», the photo's own).
+    values: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Changed from its starting sliders.
+    changed: bool,
+}
+
+#[derive(Serialize)]
+pub struct PersonView {
+    id: u32,
+    name: String,
+    group: Group,
+    /// How many faces the app learned them from (0: it cannot find them in other photos).
+    prints: usize,
+    overrides: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The album as the panel shows it.
+#[derive(Serialize)]
+pub struct AlbumView {
+    rev: u64,
+    groups: Vec<GroupView>,
+    people: Vec<PersonView>,
+    /// The sliders that belong to a face (the rest belong to the photo).
+    face_keys: Vec<&'static str>,
+}
+
+fn album_view(a: &Album) -> AlbumView {
+    AlbumView {
+        rev: a.rev,
+        groups: Group::ALL.iter().map(|g| GroupView { group: *g, label: g.label(), values: a.profile(*g), changed: a.profiles.contains_key(g) }).collect(),
+        people: a.people.iter().map(|p| PersonView { id: p.id, name: p.name.clone(), group: p.group, prints: p.prints.len(), overrides: p.overrides.clone() }).collect(),
+        face_keys: people::FACE_KEYS.to_vec(),
+    }
+}
+
+fn session_work(app: &App, id: u32) -> Result<PathBuf, String> {
+    let map = app.sessions.lock().unwrap();
+    let s = map.get(&id).ok_or("Phiên đã đóng")?;
+    Ok(pipeline::work_dir(&app.data_dir, s.source.as_ref().ok_or("Phiên chưa có thư mục")?))
+}
+
+/// The people marked in the session's album.
+pub fn op_people_view(app: &App, id: u32) -> Result<AlbumView, String> {
+    let work = session_work(app, id)?;
+    Ok(with_album(&work, |a| album_view(a)))
+}
+
+/// Face `face` of photo `idx` as its preview found it: the photo, where the face is, who.
+fn seen_face(app: &App, id: u32, idx: usize, face: usize) -> Result<(PathBuf, Seen), String> {
+    let (path, _) = photo_path(app, id, idx)?;
+    let seen = st().seen.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, v) = seen.as_ref().filter(|(p, _)| *p == path).ok_or("Ảnh này chưa xem trước xong, thử lại sau giây lát")?;
+    Ok((p.clone(), v.get(face).cloned().ok_or("Không còn khuôn mặt này trong ảnh")?))
+}
+
+/// Change the people marked in the album (see [`PeopleOp`]).
+pub fn op_people(app: &App, id: u32, op: serde_json::Value) -> Result<AlbumView, String> {
+    let op: PeopleOp = serde_json::from_value(op).map_err(|e| format!("Sai thao tác: {e}"))?;
+    let work = session_work(app, id)?;
+    let tier = |t: PageTier| -> Result<Tier, String> {
+        Ok(match t {
+            PageTier::Group { group } => Tier::Group { group },
+            PageTier::Person { person } => Tier::Person { person },
+            PageTier::Face { idx, face } => {
+                let (p, f) = seen_face(app, id, idx, face)?;
+                Tier::Face { photo: p.display().to_string(), rect: f.rect }
+            }
+        })
+    };
+    let at = |idx: usize, face: usize| -> Result<(String, Seen), String> {
+        let (p, f) = seen_face(app, id, idx, face)?;
+        Ok((p.display().to_string(), f))
+    };
+    let mut keep = true;
+    let r: Result<(), String> = match op {
+        PeopleOp::New { idx, face, name, group } => {
+            let (photo, f) = at(idx, face)?;
+            with_album(&work, |a| {
+                let pid = a.add_person(&name, group, f.print.clone());
+                a.edit_fix(&photo, f.rect, |x| {
+                    x.person = Some(pid);
+                    x.nobody = false;
+                });
+            });
+            Ok(())
+        }
+        PeopleOp::Is { idx, face, person } => {
+            let (photo, f) = at(idx, face)?;
+            with_album(&work, |a| {
+                if let Some(pr) = f.print.clone() {
+                    a.teach(person, pr).map_err(|e| format!("{e:#}"))?;
+                } else if a.person(person).is_none() {
+                    return Err("Không còn người này trong album".to_string());
+                }
+                a.edit_fix(&photo, f.rect, |x| {
+                    x.person = Some(person);
+                    x.nobody = false;
+                });
+                Ok(())
+            })
+        }
+        PeopleOp::Nobody { idx, face } => {
+            let (photo, f) = at(idx, face)?;
+            with_album(&work, |a| {
+                a.edit_fix(&photo, f.rect, |x| {
+                    x.person = None;
+                    x.nobody = true;
+                })
+            });
+            Ok(())
+        }
+        PeopleOp::Skip { idx, face, skip } => {
+            let (photo, f) = at(idx, face)?;
+            with_album(&work, |a| a.edit_fix(&photo, f.rect, |x| x.skip = skip));
+            Ok(())
+        }
+        PeopleOp::Auto { idx, face } => {
+            let (photo, f) = at(idx, face)?;
+            with_album(&work, |a| {
+                a.edit_fix(&photo, f.rect, |x| {
+                    x.person = None;
+                    x.nobody = false;
+                })
+            });
+            Ok(())
+        }
+        PeopleOp::Person { person, name, group } => with_album(&work, |a| a.set_person(person, name.as_deref(), group).map_err(|e| format!("{e:#}"))),
+        PeopleOp::Forget { person } => {
+            with_album(&work, |a| a.forget(person));
+            Ok(())
+        }
+        PeopleOp::Tune { tier: t, key, value, keep: k } => {
+            keep = k;
+            let t = tier(t)?;
+            with_album(&work, |a| a.tune(&t, &key, &value).map_err(|e| format!("{e:#}")))
+        }
+        PeopleOp::Reset { tier: t } => {
+            let t = tier(t)?;
+            with_album(&work, |a| a.reset(&t).map_err(|e| format!("{e:#}")))
+        }
+    };
+    r?;
+    with_album(&work, |a| {
+        if keep {
+            a.save(&album_dir(&work)).map_err(|e| format!("Không ghi được danh sách người: {e:#}"))?;
+        }
+        Ok(album_view(a))
+    })
 }
 
 fn export_err(e: &std::io::Error) -> String {

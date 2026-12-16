@@ -33,6 +33,7 @@ pub mod develop;
 pub mod rawdev;
 pub mod rawcolor;
 pub mod recipe;
+pub mod people;
 pub mod post;
 pub mod mesh;
 pub mod chat;

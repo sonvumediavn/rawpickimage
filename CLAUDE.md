@@ -139,4 +139,17 @@ Thiết kế chi tiết: https://claude.ai/artifact/QfH7GLLi6bCB3tG8Fu3Pmj
 
 Hiện trạng: `retouch.rs` đã có làm mịn da tách tần số, Dodge & Burn, xoá nốt ruồi (MI-GAN), nắn mặt/dáng
 tự động, ủi nếp quần áo (`fabric.rs`), mặt nạ người (selfie multiclass), lưới 478 điểm. Chạy CPU.
-Chưa có: phân nhóm giới tính/tuổi, khử lóa kính, tia máu mắt, trang điểm AI, `wgpu`.
+Thêm 2026-12-16 (bước 1 của thiết kế: nhóm và người):
+- `people.rs`: album theo phiên (`<phiên>/retouch/nguoi.json`). Nhóm «Theo ảnh» (dùng thanh trượt của ảnh),
+  Nữ, Nam, Trẻ em, Người lớn tuổi; mặc định lấy từ các preset đối tượng cũ. Thứ tự áp: thanh của ảnh → nhóm →
+  riêng người đó (mọi ảnh) → chỉ mặt này (ảnh này). 40 thanh trong `FACE_KEYS` áp theo từng mặt; ánh sáng, màu,
+  nền, Camera Raw, chiều cao vẫn theo cả ảnh.
+- Nhận lại người ở ảnh khác bằng SFace: giống nhất ≥ `faceid::SAME_PERSON` (0,45) và hơn người thứ hai ≥ 0,05,
+  mỗi người chỉ một mặt mỗi ảnh, đánh dấu tay được ưu tiên; giữ tối đa 12 mẫu mỗi người. Mặt đọc ở cỡ xem trước
+  1600 px (cả lúc lưu) để kết quả giống nhau.
+- `Settings.per_face` (không lưu JSON) mang thông số từng mặt; pipeline dùng `s.face(i)` / `s.any(f)`. Nắn dáng
+  vẫn một người mỗi ảnh: người có mặt lớn nhất mà thông số cần nắn dáng.
+- Giao diện: khung «Người trong ảnh» (tab Làm đẹp, Tạo dáng): bấm mặt trên ảnh để chọn, gán nhóm, đặt tên,
+  «Không phải người này», «Không chỉnh mặt này», phạm vi thanh trượt 4 mức. Lệnh `retouch_people`,
+  `retouch_people_view`.
+Chưa có: nắn dáng bảo vệ phông nền, Crop-Delta-Blend, tia máu mắt, trang điểm AI, khử lóa kính, `wgpu`.
