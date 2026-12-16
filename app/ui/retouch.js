@@ -2,8 +2,15 @@
 // (st, invoke, $, esc, fileSrc, toast, ask, busy, meta).
 "use strict";
 
+// Make-up colours to pick from (the first is the one a new photo starts with); any other colour
+// through the colour box.
+const RT_LIPSTICKS = [["Đỏ hồng", "#b4344d"], ["Đỏ", "#b3262e"], ["Đỏ cam", "#d0473a"], ["Cam đất", "#b4553c"], ["Hồng đất", "#b0585e"], ["Hồng", "#d4617d"], ["Đỏ rượu", "#7f1f2e"], ["Nude", "#c48577"]];
+const RT_BLUSHES = [["Hồng đào", "#e6877e"], ["Hồng", "#ec8ca0"], ["Cam", "#f0956b"], ["Hồng đất", "#c97b74"]];
+const RT_SHADOWS = [["Nâu", "#8a5a44"], ["Nâu cam", "#b0704a"], ["Hồng đất", "#a8626a"], ["Đồng", "#9c6b3c"], ["Khói", "#5b5560"]];
+
 // Sections (the icon rail on the right) → groups → one slider (or switch) per feature.
-// Item: [key, label, kind] — kind "pm" = −100…100, "sw" = on/off switch, "pair" = [label, leftKey, rightKey].
+// Item: [key, label, kind] — kind "pm" = −100…100, "sw" = on/off switch, "col" = a colour (with
+// its swatches as the 4th entry), "pair" = [label, leftKey, rightKey].
 const RT_TABS = [
   { id: "beauty", icon: "☺", title: "Làm đẹp chân dung", groups: [
     { id: "skin", title: "Đẹp da thông minh", items: [
@@ -32,10 +39,19 @@ const RT_TABS = [
       ["teethYellow", "Khử vàng răng", "sw"],
       ["teeth", "Trắng răng"],
       ["eyes", "Làm đẹp ánh mắt"],
+      ["redVeins", "Xoá tia máu mắt"],
       ["sharpen", "Tăng nét (mặt)"],
       ["oil", "Giảm bóng dầu"],
     ] },
-    { id: "makeup", title: "Trang điểm (chỉ dành cho nữ)", note: "Mẫu trang điểm (lông mày, mắt, má hồng, son) sẽ có ở bản sau.", items: [] },
+    { id: "makeup", title: "Trang điểm", note: "Vẽ theo 478 điểm của khuôn mặt: son giữ vân môi và chừa răng, má hồng và phấn mắt mềm mép, không dính mắt, lông mày, tóc; lông mày được dày và đậm theo sợi thật. Muốn trang điểm mọi cô dâu, khách nữ trong album: gán họ vào nhóm Nữ rồi chỉnh ở «Nhóm Nữ».", items: [
+      ["lipstick", "Son môi"],
+      ["lipstickColor", "Màu son", "col", RT_LIPSTICKS],
+      ["blush", "Má hồng"],
+      ["blushColor", "Màu má hồng", "col", RT_BLUSHES],
+      ["eyeshadow", "Phấn mắt"],
+      ["eyeshadowColor", "Màu phấn mắt", "col", RT_SHADOWS],
+      ["browFill", "Lông mày dày và đậm"],
+    ] },
   ] },
   { id: "shape", icon: "⛹", title: "Dáng người, mặt & quần áo", groups: [
     { id: "body", title: "Mô hình toàn thân thông minh", seg: true, note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân). «Tự nắn dáng» là một thanh làm thon mặt, cổ, tay, eo, chân; thấy cả bàn chân thì kéo dài chân, không bao giờ đẩy chân ra khỏi ảnh. «Giữ phông nền thẳng»: chỉ người được nắn, khung cửa, gạch, đường chân trời cạnh người không bị cong; chỗ eo, tay thon lại do AI vá phông nền (lần đầu mất vài giây).", items: [
@@ -772,6 +788,11 @@ function rtSwitch(key, label) {
   const on = !!(rt.view || rt.s)[key];
   return `<label class="rtsw${rtPhotoCls(key)}"${rtTip(key)}><span>${esc(label)}</span><input type="checkbox" role="switch" data-sw="${key}" ${on ? "checked" : ""}><i></i></label>`;
 }
+function rtColour(key, label, swatches) {
+  const val = String((rt.view || rt.s)[key] || swatches[0][1]).toLowerCase();
+  return `<div class="rtcol${rtPhotoCls(key)}"${rtTip(key)}><span>${esc(label)}</span><span class="rtsws">${swatches.map(([n, c]) =>
+    `<button class="rtswatch" data-col="${key}" data-c="${c}" title="${esc(n)}" aria-label="${esc(n)}" aria-pressed="${val === c}" style="background:${c}"></button>`).join("")}<input type="color" data-k="${key}" value="${esc(val)}" title="Màu khác"></span></div>`;
+}
 function rtPair(label, l, r) {
   const linked = rt.linked[l] !== false;
   const v = rt.view || rt.s;
@@ -953,6 +974,7 @@ function renderRtPanel() {
     for (const it of g.items) {
       if (it[3] === "pair") h += rtPair(it[0], it[1], it[2]);
       else if (it[2] === "sw") h += rtSwitch(it[0], it[1]);
+      else if (it[2] === "col") h += rtColour(it[0], it[1], it[3]);
       else h += slider(it[0], it[1], it[2] === "pm" ? -100 : 0);
     }
     if (g.id === "bg") {
@@ -1027,7 +1049,20 @@ function wireRtPanel() {
     if (RT_COLOR_KEYS.includes(k)) rt.look = "";
     rtRender();
   };
-  for (const c of P.querySelectorAll("input[type=color][data-k]")) c.oninput = () => { rt.s[c.dataset.k] = c.value; rtRender(); };
+  for (const c of P.querySelectorAll("input[type=color][data-k]")) {
+    // Like a slider: what is picked shows at once; a person's or a face's colour is written
+    // to the album when the box closes.
+    c.oninput = () => { rtSet(c.dataset.k, c.value); rtRender(false, true); };
+    c.onchange = () => {
+      const k = c.dataset.k;
+      if (rtTier() && rtFaceKey(k)) rtSet(k, c.value, true);
+      renderRtPanel(); rtRender(true);
+    };
+  }
+  for (const b of P.querySelectorAll("[data-col]")) b.onclick = () => {
+    rtSet(b.dataset.col, b.dataset.c, true);
+    renderRtPanel(); rtRender(true);
+  };
   for (const b of P.querySelectorAll("#rtMode button")) b.onclick = () => { rt.pro = b.dataset.m === "1"; if (!rt.pro) rtApplyAudience(); renderRtPanel(); rtRender(); };
   for (const b of P.querySelectorAll("#rtAud button")) b.onclick = () => { rt.audience = b.dataset.a; rtApplyAudience(); renderRtPanel(); rtRender(); };
   for (const b of P.querySelectorAll("[data-look]")) b.onclick = () => applyLook(b.dataset.look);

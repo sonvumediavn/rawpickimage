@@ -45,7 +45,7 @@ rawpickimage/
 │       ├── rawcolor.rs recipe.rs                      nhiệt độ màu K theo ma trận máy ảnh, thông số riêng từng ảnh
 │       ├── people.rs         nhóm Nữ/Nam/Trẻ em/Người lớn tuổi, người trong album (Phase 5)
 │       ├── retouch.rs denoise.rs fabric.rs crop.rs     chỉnh da, khử nhiễu, ủi nếp vải, crop
-│       └── retouch/reshape.rs plate.rs cdb.rs         nắn mặt/dáng một lần, phông nền AI vá, Crop-Delta-Blend
+│       └── retouch/reshape.rs plate.rs cdb.rs makeup.rs   nắn mặt/dáng, phông nền AI vá, Crop-Delta-Blend, trang điểm
 ├── app/
 │   ├── src-tauri/src/        main.rs (lệnh Tauri, phiên, bộ đệm), web.rs (truy cập từ xa), retouch_ui.rs
 │   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), gpu.js (xem trước GPU), style.css
@@ -176,4 +176,15 @@ Thêm 2026-12-16 (bước 3: Crop-Delta-Blend):
   (lệch trung bình 0,05/255), mặt bị mép ảnh cắt hết vệt tối lớn do model thấy mặt bị kéo dẹt.
 - Ảnh trong pipeline sau develop là sRGB 8 bit nên delta tính bằng số thực rồi cộng vào ảnh 8 bit (chưa có ảnh f16
   xuyên suốt); phần AI vẫn làm trên ảnh «như lúc chụp» rồi `rawdev::rebase` cho RAW.
-Chưa có: tia máu mắt, trang điểm AI, khử lóa kính, `wgpu`.
+Thêm 2026-12-16 (bước 4: tia máu mắt và trang điểm, `retouch/makeup.rs`, không cần model, chỉ cần lưới mặt):
+- «Xoá tia máu mắt» (`redVeins`, nhóm Đẹp ngũ quan): trong lòng trắng (trong mí, lùi khỏi mép mí, ngoài mống
+  mắt, tránh góc hồng phía mũi), điểm nào đỏ hơn lòng trắng ngay quanh nó (làm mờ có trọng số, hai lượt để tia máu
+  không tự nhuộm mẫu của nó) thì kéo về màu đó. Mảng hồng rộng ở góc mắt giữ nguyên; mắt sạch không đổi điểm nào.
+- Trang điểm (nhóm «Trang điểm»): son (`lipstick`, `lipstickColor`) thay màu môi bằng màu đã chọn theo sáng tối
+  của từng điểm, giữ vân môi và vệt bóng, chừa răng và lòng miệng; má hồng (`blush`, `blushColor`) và phấn mắt
+  (`eyeshadow`, `eyeshadowColor`) là lớp màu nhân vào da, giữ lại một phần độ sáng, mép mềm, không dính mắt,
+  lông mày, môi, tóc; lông mày (`browFill`) lấp khe giữa các sợi bằng màu sợi quanh đó, chỉ ở chỗ có lông thật
+  (viền lông mày của lưới thô, tô theo viền là lộ khối). Màu lưu dạng `#rrggbb`, thuộc từng khuôn mặt (nhóm Nữ…).
+- Tâm má hồng = trung bình điểm lưới 50/101/118 (bên phải người trong ảnh), 280/330/347 (bên trái).
+- Không có lưới mặt thì không trang điểm. Kiểm thử thật: `core/tests/makeup_model.rs` (ảnh NASA trong repo).
+Chưa có: khử lóa kính, `wgpu`.

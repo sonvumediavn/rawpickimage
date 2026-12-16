@@ -401,6 +401,12 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .rtsl { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 13px; }
 .rtsl input { grid-column: 1 / -1; width: 100%; }
 .rtsl output { color: var(--muted); font-variant-numeric: tabular-nums; }
+.rtcol { display: grid; gap: 4px; font-size: 13px; padding-bottom: 2px; }
+.rtsws { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.rtswatch { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--line); padding: 0; cursor: pointer; }
+.rtswatch[aria-pressed="true"] { border-color: var(--fg); box-shadow: 0 0 0 2px var(--surface) inset; }
+.rtswatch:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.rtsws input[type=color] { width: 30px; height: 24px; padding: 0 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); cursor: pointer; }
 .rtpair { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 4px 8px; align-items: end; font-size: 13px; }
 .rtpair > span { grid-column: 1 / -1; }
 .rtpair label { display: grid; grid-template-columns: 1fr auto; gap: 2px 6px; color: var(--muted); min-width: 0; }

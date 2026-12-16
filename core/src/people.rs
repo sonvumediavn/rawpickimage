@@ -105,12 +105,16 @@ impl Group {
 /// The sliders that belong to one face, by their JSON names in [`Settings`]. The rest (light,
 /// colour, noise, background, Camera Raw, height and long legs, which stretch the whole frame)
 /// belong to the photo.
-pub const FACE_KEYS: [&str; 40] = [
+pub const FACE_KEYS: [&str; 48] = [
     "skinAi", "blemish", "blemishBody", "smooth", "evenTone", "wrinkleForehead", "wrinkleEyes", "wrinkleMouth", "wrinkleNeck",
     "darkCircles", "skinLight", "oil", "bodyEven", "doubleChin", "dodgeBurn", "highlight", "glow", "skinTexture", "lips", "eyes",
     "teeth", "teethYellow", "sharpen", "slimLeft", "slimRight", "templesLeft", "templesRight", "cheekLeft", "cheekRight", "chinLeft",
     "chinRight", "faceSmooth", "bodyAuto", "slimNeck", "slimArms", "slimWaist", "slimLegs", "hairSmooth", "hairFlyaway", "fabric",
+    "redVeins", "lipstick", "lipstickColor", "blush", "blushColor", "eyeshadow", "eyeshadowColor", "browFill",
 ];
+
+/// The face settings that are a colour ("#rrggbb"), not a slider.
+const COLOUR_KEYS: [&str; 3] = ["lipstickColor", "blushColor", "eyeshadowColor"];
 
 /// A face slider's value, checked and kept in range.
 pub fn clean(key: &str, v: &Value) -> Result<Value> {
@@ -121,6 +125,12 @@ pub fn clean(key: &str, v: &Value) -> Result<Value> {
         return match v {
             Value::Bool(b) => Ok(Value::Bool(*b)),
             _ => bail!("«{key}» là công tắc bật / tắt"),
+        };
+    }
+    if COLOUR_KEYS.contains(&key) {
+        return match v.as_str().and_then(crate::retouch::hex_colour) {
+            Some(c) => Ok(Value::String(c)),
+            None => bail!("«{key}» cần một màu dạng #rrggbb"),
         };
     }
     let Some(x) = v.as_f64().filter(|x| x.is_finite()) else { bail!("«{key}» cần một con số") };
@@ -725,10 +735,21 @@ mod tests {
         assert!(a.tune(&g, "teethYellow", &serde_json::json!(1)).is_err());
         assert!(a.tune(&Tier::Group { group: Group::General }, "smooth", &serde_json::json!(10)).is_err());
         assert!(a.tune(&Tier::Person { person: 99 }, "smooth", &serde_json::json!(10)).is_err());
+        assert!(a.tune(&g, "lipstickColor", &serde_json::json!(40)).is_err());
+        assert!(a.tune(&g, "lipstickColor", &serde_json::json!("đỏ")).is_err());
+        assert!(a.tune(&g, "lipstick", &serde_json::json!("#b4344d")).is_err());
         a.tune(&g, "smooth", &serde_json::json!(250)).unwrap();
         a.tune(&g, "skinTexture", &serde_json::json!(-300)).unwrap();
+        a.tune(&g, "blushColor", &serde_json::json!("#E6877E")).unwrap();
         let p = a.profile(Group::Female).unwrap();
         assert_eq!((p["smooth"].as_f64(), p["skinTexture"].as_f64()), (Some(100.0), Some(-100.0)));
+        assert_eq!(p["blushColor"], serde_json::json!("#e6877e"));
+        // A person's colour reaches the settings their face is drawn with.
+        let mut m = Map::new();
+        m.insert("lipstick".into(), serde_json::json!(70));
+        m.insert("lipstickColor".into(), serde_json::json!("#C0392B"));
+        let s = lay(&Settings::default(), &m);
+        assert_eq!((s.lipstick, s.lipstick_color.as_str()), (70.0, "#c0392b"));
         // A value read from an edited file goes through the same checks.
         let mut m = Map::new();
         m.insert("smooth".into(), serde_json::json!("x"));

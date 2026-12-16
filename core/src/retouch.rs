@@ -19,8 +19,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 mod cdb;
+mod makeup;
 mod plate;
 mod reshape;
+pub use makeup::{hex_colour, MAKEUP_BLUSH, MAKEUP_EYESHADOW, MAKEUP_LIPSTICK};
 pub use cdb::{blend as blend_delta, Delta, FaceCrop};
 pub use plate::{plate, Plate, PlateTiles};
 pub use reshape::Reshape;
@@ -69,6 +71,17 @@ pub struct Settings {
     pub eyes: f32,
     /// Trắng răng.
     pub teeth: f32,
+    /// Xoá tia máu mắt: the red veins in the whites of the eyes.
+    pub red_veins: f32,
+    /// Trang điểm, drawn along the face mesh: lipstick, blush, eyeshadow (how much, and the
+    /// colour as #rrggbb), and fuller, darker brows.
+    pub lipstick: f32,
+    pub lipstick_color: String,
+    pub blush: f32,
+    pub blush_color: String,
+    pub eyeshadow: f32,
+    pub eyeshadow_color: String,
+    pub brow_fill: f32,
     /// Tăng nét mặt (eyes, brows, lips, hair line; not the skin).
     pub sharpen: f32,
     /// Thon mặt, each side (left/right as seen in the picture).
@@ -180,6 +193,14 @@ impl Default for Settings {
             lips: 0.0,
             eyes: 0.0,
             teeth: 0.0,
+            red_veins: 0.0,
+            lipstick: 0.0,
+            lipstick_color: MAKEUP_LIPSTICK.into(),
+            blush: 0.0,
+            blush_color: MAKEUP_BLUSH.into(),
+            eyeshadow: 0.0,
+            eyeshadow_color: MAKEUP_EYESHADOW.into(),
+            brow_fill: 0.0,
             sharpen: 0.0,
             slim_left: 0.0,
             slim_right: 0.0,
@@ -294,6 +315,11 @@ impl Settings {
             || self.skin_texture != 0.0
     }
 
+    /// Whether any make-up is asked for.
+    pub fn makeup(&self) -> bool {
+        [self.lipstick, self.blush, self.eyeshadow, self.brow_fill].iter().any(|v| *v > 0.0)
+    }
+
     pub fn face_shape(&self) -> bool {
         [self.body_auto, self.slim_left, self.slim_right, self.temples_left, self.temples_right, self.cheek_left, self.cheek_right, self.chin_left, self.chin_right, self.face_smooth].iter().any(|v| *v > 0.0)
     }
@@ -312,7 +338,7 @@ impl Settings {
     }
 
     pub fn needs_faces(&self) -> bool {
-        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.face_shape() || self.needs_body() || self.needs_hair() || self.fabric > 0.0
+        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.red_veins > 0.0 || self.makeup() || self.face_shape() || self.needs_body() || self.needs_hair() || self.fabric > 0.0
     }
 
     pub fn needs_mask(&self) -> bool {
@@ -1040,6 +1066,11 @@ struct MeshGeo {
     alae: [(f32, f32); 2],
     nose_tip: (f32, f32),
     subnasale: (f32, f32),
+    /// The apples of the cheeks (subject's right, left), where blush goes: the middle of the
+    /// cheek below the eye, between the nose and the cheekbone.
+    cheeks: [(f32, f32); 2],
+    /// The inner corners of the eyes (by the nose), where the pink caruncle is.
+    inner: [(f32, f32); 2],
 }
 
 impl MeshGeo {
@@ -1049,6 +1080,10 @@ impl MeshGeo {
         }
         let d = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
         let iris = |c: usize| (m[c], (1..5).map(|k| d(m[c], m[c + k])).sum::<f32>() / 4.0);
+        let avg = |ix: &[usize]| {
+            let n = ix.len() as f32;
+            (ix.iter().map(|&i| m[i].0).sum::<f32>() / n, ix.iter().map(|&i| m[i].1).sum::<f32>() / n)
+        };
         Some(MeshGeo {
             oval: Poly::of(m, &OVAL),
             eyes: [Poly::of(m, &EYE_R), Poly::of(m, &EYE_L)],
@@ -1059,6 +1094,8 @@ impl MeshGeo {
             alae: [m[64], m[294]],
             nose_tip: m[1],
             subnasale: m[2],
+            cheeks: [avg(&[50, 101, 118]), avg(&[280, 330, 347])],
+            inner: [m[133], m[362]],
         })
     }
 }
@@ -3343,11 +3380,18 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
                 if s.eyes > 0.0 {
                     retouch_eyes(&mut out, &g, s.eyes);
                 }
+                if s.red_veins > 0.0 {
+                    makeup::red_veins(&mut out, &g, s.red_veins);
+                }
                 if s.teeth > 0.0 || s.teeth_yellow {
                     retouch_teeth(&mut out, &g, s.teeth, s.teeth_yellow);
                 }
                 if s.sharpen > 0.0 {
                     sharpen_face(&mut out, &g, s.sharpen);
+                }
+                // Make-up last, over the finished skin, eyes and lips.
+                if s.makeup() {
+                    makeup::makeup(&mut out, &g, s);
                 }
             }
             if let (true, Some(pm)) = (s.needs_hair(), person) {
