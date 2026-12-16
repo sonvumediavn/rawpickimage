@@ -1,4 +1,4 @@
-// SonVu Raw Pick UI. Talks to the Rust side through Tauri commands; all heavy work happens there.
+// Son Vu Media UI. Talks to the Rust side through Tauri commands; all heavy work happens there.
 "use strict";
 
 const T = window.__TAURI__;
@@ -246,6 +246,8 @@ function renderRules() {
   $("optAuto").checked = s.options.auto_apply;
   $("expRawCrop").value = st.prefs.export.raw_crop || "both";
   $("expByScene").checked = !!st.prefs.export.by_scene;
+  $("expXmp").checked = st.prefs.export.xmp !== false;
+  renderShootMode();
   renderExpMode();
 }
 
@@ -376,6 +378,22 @@ function wireRail() {
   $("optAuto").onchange = () => { st.prefs.settings.options.auto_apply = $("optAuto").checked; savePrefs(); };
   $("expRawCrop").onchange = () => { st.prefs.export.raw_crop = $("expRawCrop").value; savePrefs(); };
   $("expByScene").onchange = () => { st.prefs.export.by_scene = $("expByScene").checked; savePrefs(); };
+  $("expXmp").onchange = () => { st.prefs.export.xmp = $("expXmp").checked; savePrefs(); };
+  $("btnWriteXmp").onclick = doWriteXmp;
+  for (const b of $("shootMode").children) {
+    b.onclick = () => {
+      const m = b.dataset.m;
+      st.prefs.settings.options.mode = m;
+      // The weights that suit the kind of shoot (product ignores people in the rules anyway).
+      const preset = m === "studio" ? "portrait" : m === "product" ? "balanced" : "event";
+      st.prefs.preset = preset;
+      st.prefs.settings.weights = [...PRESETS[preset]];
+      renderPresets();
+      renderWeights();
+      renderShootMode();
+      savePrefs();
+    };
+  }
   $("expFormat").onchange = () => { st.prefs.export.format = $("expFormat").value; renderExpMode(); savePrefs(); };
   $("expQuality").oninput = () => { $("expQualityVal").textContent = $("expQuality").value; };
   $("expQuality").onchange = () => { st.prefs.export.quality = +$("expQuality").value; savePrefs(); };
@@ -908,9 +926,10 @@ function renderGrid() {
       const p = P[i], v = st.verdicts[i], k = decKind(v.decision);
       const g = gradeOf(v.score);
       const tip = `${g[1]} · ${sceneLabel(v.scene)}${(v.key_people || []).length ? " · " + v.key_people.map(personName).join(", ") : ""}`;
-      return `<div class="card ${k}${st.sel.has(i) ? " ticked" : ""}" data-i="${i}" tabindex="0" title="${esc(tip)}">
+      const mk = markOf(i);
+      return `<div class="card ${k}${st.sel.has(i) ? " ticked" : ""}" data-i="${i}" tabindex="0" title="${esc(tip)}"${mk && mk.label ? ` data-label="${esc(mk.label)}"` : ""}>
         <div class="th"><span class="tick" role="checkbox" aria-checked="${k === "selected"}" aria-label="Chọn ảnh này để xuất" title="${k === "selected" ? "Đã chọn, sẽ được xuất. Bấm để bỏ chọn" : "Bấm để chọn ảnh này (sẽ được xuất)"}"></span>${p.thumb ? `<img loading="lazy" src="${fileSrc(p.thumb)}" alt="">` : ""}
-          <span class="sc ${cls(v.score)}">${v.score.toFixed(1)}</span>${v.overridden ? `<span class="man">sửa tay</span>` : ""}${p.stars > 0 ? `<span class="star">${"★".repeat(p.stars)}</span>` : p.protected ? `<span class="star" title="Khóa bảo vệ trên máy">🔒</span>` : ""}${p.crop ? CROP_BADGE : ""}${(v.key_people || []).length ? `<span class="kp" title="Có nhân vật quan trọng">♛</span>` : ""}</div>
+          <span class="sc ${cls(v.score)}">${v.score.toFixed(1)}</span>${v.overridden ? `<span class="man">sửa tay</span>` : ""}${mk && mk.stars ? `<span class="mystar" title="Sao bạn gắn trong app">${"★".repeat(mk.stars)}</span>` : ""}${p.stars > 0 ? `<span class="star">${"★".repeat(p.stars)}</span>` : p.protected ? `<span class="star" title="Khóa bảo vệ trên máy">🔒</span>` : ""}${p.crop ? CROP_BADGE : ""}${(v.key_people || []).length ? `<span class="kp" title="Có nhân vật quan trọng">♛</span>` : ""}</div>
         <div class="cap"><div class="nm">${esc(p.name)}${v.time != null ? " · " + fmtTime(v.time) : ""}</div><div class="why">${esc(topWhy(p, v))}</div></div>
       </div>`;
     })
@@ -1179,7 +1198,7 @@ function wireResults() {
   };
   // Grid keys: Ctrl+A ticks every photo on screen (not the page text), P/X/U act on the ticked ones.
   document.addEventListener("keydown", (e) => {
-    if (!$("detail").hidden || $("results").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden]), .busy:not([hidden])")) return;
+    if (!$("detail").hidden || !$("compare").hidden || $("results").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden]), .busy:not([hidden])")) return;
     if (!$("chat").hidden && $("chat").contains(e.target)) return;
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === "a") { e.preventDefault(); tickAll(true); return; }
@@ -1190,6 +1209,8 @@ function wireResults() {
     else if (k === "p") bulkDecide("selected");
     else if (k === "x") bulkDecide("rejected");
     else if (k === "u") bulkDecide(null);
+    else if (k === "c") openCompare([...st.sel]);
+    else if (markKey(e, [...st.sel], false)) { /* stars / label */ }
     else return;
     e.preventDefault();
   });
@@ -1254,6 +1275,7 @@ async function doExportShow() {
   const id = st.sid, m = meta(id);
   if (!m || m.phase !== "ready") return;
   await chooseTickedFirst("xuất");
+  if (!(await safetyCheck())) return;
   if (!st.summary.selected) return toast("Chưa có ảnh nào được chọn. Tích ảnh rồi bấm «Chọn» (phím P), hoặc bật «AI tự chọn».");
   let skipDrive = false;
   try { skipDrive = localStorage.getItem("noDrive") === "1"; } catch (e) { /* storage off */ }
@@ -1584,6 +1606,7 @@ async function doExport() {
   const id = st.sid, m = meta(id);
   if (!m || m.phase !== "ready") return;
   await chooseTickedFirst("xuất");
+  if (!(await safetyCheck())) return;
   const src = m.source || "";
   const defParent = st.info.export_parent || src.replace(/[\\/][^\\/]+[\\/]?$/, "");
   const parent = await T.dialog.open({ directory: true, multiple: false, title: "Chọn thư mục để xuất ảnh đã lọc", defaultPath: defParent || undefined });
@@ -1689,6 +1712,8 @@ async function renderDetail() {
     frame.appendChild(d);
   });
   renderEyes(i, p, mains);
+  renderMarks(i);
+  updateLoupe(i);
   renderCrop();
   const ai = v.overridden || (aiOff() && v.ai_decision.kind !== "review")
     ? ` <span class="note">(AI ${v.overridden ? "" : "gợi ý "}: ${esc(aiOff() && v.ai_decision.kind === "review" ? "Cần xem lại" : decLabel(v.ai_decision))})</span>`
@@ -1762,16 +1787,20 @@ function bigPreview(i, urgent) {
   return bigCache.get(key);
 }
 
-/** Get the next photos (and the one before) ready, so stepping through never waits. */
+/** Photos kept ready around the one on screen: 10 ahead, 5 behind (nearest first). */
+const PRE_AHEAD = 10, PRE_BACK = 5;
+const PRE_ORDER = [1, 2, -1, 3, 4, -2, 5, 6, -3, 7, 8, -4, 9, 10, -5];
+
+/** Get the next photos (and the ones before) ready, so stepping through never waits. */
 function prefetchAround(i) {
   const pos = st.view.indexOf(i);
   // Forget prefetches for photos we have stepped away from.
   for (let k = bigQueue.length - 1; k >= 0; k--) {
     const j = bigQueue[k];
     const d = st.view.indexOf(j.i) - pos;
-    if (j.sid !== st.sid || d < -2 || d > 6) { bigQueue.splice(k, 1); bigCache.delete(j.key); j.fail(new Error("skip")); }
+    if (j.sid !== st.sid || d < -PRE_BACK || d > PRE_AHEAD) { bigQueue.splice(k, 1); bigCache.delete(j.key); j.fail(new Error("skip")); }
   }
-  for (const d of [1, 2, -1, 3, 4, 5, -2]) {
+  for (const d of PRE_ORDER) {
     const n = st.view[pos + d];
     if (n != null && !st.session.photos[n].error) bigPreview(n).catch(() => {});
   }
@@ -1953,7 +1982,9 @@ async function decide(kind) {
     const cur = st.verdicts[i];
     decision = { kind: "rejected", reason: cur.ai_decision.kind === "rejected" ? cur.ai_decision.reason : "low-score" };
   }
+  const next = nextOf(i);
   applyVerdicts(await invoke("set_decision", { id: st.sid, idx: i, decision }));
+  if (advanceOn() && next != null && st.cur === i) openDetail(next);
 }
 
 /**
@@ -2062,7 +2093,7 @@ function wireDetail() {
   wireCrop();
   for (const b of document.querySelectorAll(".dact button")) b.onclick = () => decide(b.dataset.d === "ai" ? null : b.dataset.d);
   document.addEventListener("keydown", (e) => {
-    if ($("detail").hidden || e.target.matches("input,select,textarea")) return;
+    if ($("detail").hidden || !$("compare").hidden || e.target.matches("input,select,textarea")) return;
     const k = e.key.toLowerCase();
     const mod = e.ctrlKey || e.metaKey;
     if (mod && (k === "z" || k === "y")) {
@@ -2087,8 +2118,11 @@ function wireDetail() {
     else if (k === "u") decide(null);
     else if (k === "+" || k === "=") $("zIn").click();
     else if (k === "-" || k === "_") $("zOut").click();
-    else if (k === "0") $("zFit").click();
-    else if (k === "1" || k === "z") $("z100").click();
+    else if (k === "f") $("zFit").click();
+    else if (k === "z") $("z100").click();
+    else if (k === "l") { $("optLoupe").checked = !$("optLoupe").checked; $("optLoupe").onchange(); }
+    else if (k === "g") compareSeries(st.cur);
+    else if (!mod && markKey(e, [st.cur], true)) e.preventDefault();
   });
 }
 
@@ -2547,7 +2581,7 @@ async function checkClaude(asked) {
 function renderWeb(w) {
   const box = $("webBox");
   if (window.RP_WEB) {
-    box.innerHTML = `<p class="note">Bạn đang dùng bản web. Thư mục, ảnh và AI đã học đều là của máy tính đang mở SonVu Raw Pick; chọn hay chuyển ảnh ở đây là làm trên máy đó.</p>
+    box.innerHTML = `<p class="note">Bạn đang dùng bản web. Thư mục, ảnh và AI đã học đều là của máy tính đang mở Son Vu Media; chọn hay chuyển ảnh ở đây là làm trên máy đó.</p>
       <button class="btn" id="webLogout">Đăng xuất</button>`;
     $("webLogout").onclick = async () => { await fetch("/api/logout", { method: "POST", headers: { "X-RP": "1" } }); location.reload(); };
     return;
@@ -2602,6 +2636,7 @@ function wireWeb() {
   wireResults();
   wireDetail();
   wireZoom();
+  wirePro();
   wireChat();
   wireWeb();
   renderDrive(); renderPostBox();
@@ -2611,3 +2646,308 @@ function wireWeb() {
   await loadKeyPeople();
   restoreSessions();
 })();
+
+// ---------------------------------------------------------------- kinds of shoot, stars, labels, loupe, compare
+
+const MODE_NOTE = {
+  event: "Loại ảnh nhắm mắt và mờ mắt, mỗi loạt liên thanh giữ tấm đẹp nhất, ưu tiên khoảnh khắc cười, chia đoạn sự kiện theo giờ.",
+  studio: "Giữ 3 biến thể mỗi loạt để chọn dáng và biểu cảm. Nhắm mắt chỉ cảnh báo, không tự loại. Mắt hoặc chi tiết chưa nét thì đưa vào Xem lại.",
+  product: "Bỏ qua khuôn mặt, gom ảnh theo góc chụp. Ảnh rung nhẹ hoặc lệch nét bị loại ngay, kể cả khi chỉ kém tấm nét nhất cùng góc.",
+};
+/** Colour labels, keys 6–9 (Lightroom's order). */
+const LABEL_KEYS = ["Red", "Yellow", "Green", "Blue"];
+const LABEL_VI = { Red: "Đỏ", Yellow: "Vàng", Green: "Xanh lá", Blue: "Xanh dương", Purple: "Tím" };
+
+function renderShootMode() {
+  const m = st.prefs.settings.options.mode || "event";
+  for (const b of $("shootMode").children) b.setAttribute("aria-pressed", String(b.dataset.m === m));
+  $("shootModeNote").textContent = MODE_NOTE[m] || "";
+}
+
+const markOf = (i) => (st.session && st.session.marks ? st.session.marks[i] : null) || null;
+
+function advanceOn() {
+  try { return localStorage.getItem("advance") !== "0"; } catch (e) { return true; }
+}
+
+/** The photo after `i` in the list on screen (taken before a decision moves it to another tab). */
+function nextOf(i) {
+  const pos = st.view.indexOf(i);
+  return pos >= 0 ? st.view[pos + 1] ?? null : null;
+}
+
+async function setMark(idxs, patch) {
+  if (!idxs.length) return;
+  try {
+    const r = await invoke("set_rating", { id: st.sid, idxs, ...patch });
+    st.session.marks = r;
+    renderGrid();
+    if (st.cur >= 0) renderMarks(st.cur);
+    if (!$("compare").hidden) renderCompareInfo();
+  } catch (e) {
+    toast(esc(String(e)));
+  }
+}
+
+/** Keys 1–5 stars (again = off), 0 no stars, 6–9 colour labels (again = off). True when used. */
+function markKey(e, idxs, advance) {
+  if (e.ctrlKey || e.metaKey || e.altKey || !idxs.length) return false;
+  const k = e.key;
+  if (!/^[0-9]$/.test(k)) return false;
+  const n = +k, one = idxs.length === 1 ? markOf(idxs[0]) : null;
+  let patch;
+  if (n <= 5) patch = { stars: one && one.stars === n ? 0 : n };
+  else {
+    const l = LABEL_KEYS[n - 6];
+    if (!l) return false;
+    patch = { label: one && one.label === l ? "" : l };
+  }
+  const next = advance && idxs.length === 1 ? nextOf(idxs[0]) : null;
+  setMark(idxs, patch).then(() => { if (advance && advanceOn() && next != null && patch.stars) openDetail(next); });
+  return true;
+}
+
+function renderMarks(i) {
+  const m = markOf(i) || { stars: 0, label: null };
+  $("dstars").innerHTML = [1, 2, 3, 4, 5].map((n) => `<button data-s="${n}" class="${n <= m.stars ? "on" : ""}" role="radio" aria-checked="${n === m.stars}" title="${n} sao (phím ${n})">★</button>`).join("");
+  $("dlabels").innerHTML = LABEL_KEYS.map((l, k) => `<button class="lab${m.label === l ? " on" : ""}" data-l="${l}" role="radio" aria-checked="${m.label === l}" title="Nhãn ${LABEL_VI[l]} (phím ${k + 6})"></button>`).join("");
+  for (const b of $("dstars").children) b.onclick = () => setMark([i], { stars: m.stars === +b.dataset.s ? 0 : +b.dataset.s });
+  for (const b of $("dlabels").children) b.onclick = () => setMark([i], { label: m.label === b.dataset.l ? "" : b.dataset.l });
+}
+
+// ---- 1:1 loupe
+
+let loupeSeq = 0;
+function updateLoupe(i) {
+  const p = st.session.photos[i];
+  const on = $("optLoupe").checked && p && !p.error;
+  $("loupe").hidden = !on;
+  if (!on) return;
+  const seq = ++loupeSeq;
+  const size = Math.round($("loupe").clientWidth * (window.devicePixelRatio || 1)) || 400;
+  $("loupeImg").removeAttribute("src");
+  $("loupeTag").textContent = "Đang soi…";
+  invoke("loupe", { id: st.sid, idx: i, longSide: size })
+    .then((r) => {
+      if (seq !== loupeSeq) return;
+      $("loupeImg").src = fileSrc(r.path);
+      $("loupeTag").textContent = r.kind === "face" ? "Mặt 1:1" : "Vùng nét nhất 1:1";
+    })
+    .catch(() => { if (seq === loupeSeq) $("loupe").hidden = true; });
+}
+
+// ---- pre-export check
+
+/** Parts of the event (several photos in a row) where nothing is chosen. */
+function emptyRuns() {
+  const by = new Map();
+  st.verdicts.forEach((v, i) => {
+    if (!by.has(v.moment)) by.set(v.moment, []);
+    by.get(v.moment).push(i);
+  });
+  const out = [];
+  for (const idxs of by.values()) {
+    if (idxs.length < 4 || idxs.some((i) => st.verdicts[i].decision.kind === "selected")) continue;
+    const best = idxs.reduce((a, b) => (st.verdicts[b].score > st.verdicts[a].score ? b : a));
+    const t = idxs.map((i) => st.verdicts[i].time).filter((x) => x != null);
+    out.push({ n: idxs.length, best, start: t.length ? Math.min(...t) : null });
+  }
+  return out.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+}
+
+/** Warn when a run of photos lost every frame (a moment may be missing). False = do not export. */
+async function safetyCheck() {
+  if ((st.prefs.settings.options.mode || "event") === "product") return true;
+  const runs = emptyRuns();
+  if (!runs.length) return true;
+  const list = runs.slice(0, 6).map((r) => `• ${r.start != null ? fmtTime(r.start).slice(0, 5) : "?"}: ${r.n} ảnh liên tiếp`).join("\n");
+  const more = runs.length > 6 ? `\n… và ${runs.length - 6} đoạn khác` : "";
+  const k = await choose(`Có ${runs.length} đoạn ảnh liên tiếp không có ảnh nào được chọn, có thể sót khoảnh khắc:\n${list}${more}`, [["go", "Vẫn xuất"], ["look", "Xem đoạn đầu tiên"]], "Kiểm tra trước khi xuất");
+  if (k === "look") {
+    setTab("all");
+    st.reason = ""; st.scene = ""; st.grade = ""; st.person = null;
+    $("reasonSel").value = "";
+    renderGrid();
+    openDetail(runs[0].best);
+  }
+  return k === "go";
+}
+
+async function doWriteXmp() {
+  const m = meta();
+  if (!m || m.phase !== "ready") return toast("Phiên này chưa phân tích xong.");
+  const ok = await ask("App sẽ ghi file .xmp ngay cạnh mỗi file RAW gốc của phiên này: số sao, nhãn màu, và từ khoá «Son Vu Media» (Đã chọn / Cần xem lại / Bị loại, loại ảnh, điểm AI, đoạn sự kiện).\n\nFile RAW không bị đụng tới. File .xmp đã có (do Lightroom ghi) được giữ nguyên các thông số chỉnh màu, chỉ thay sao, nhãn và từ khoá của app.", { title: "Ghi XMP cạnh ảnh gốc", ok: "Ghi XMP" });
+  if (!ok) return;
+  try {
+    const r = await invoke("write_xmp", { id: st.sid });
+    toast(`Đã ghi ${r.written} file .xmp cạnh ảnh RAW gốc${r.skipped_jpeg ? `, bỏ qua ${r.skipped_jpeg} ảnh không có RAW (Lightroom không đọc .xmp của JPEG)` : ""}${r.errors.length ? `. <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""}.`, 9000);
+  } catch (e) {
+    toast(esc(String(e)));
+  }
+}
+
+// ---- compare 2–4 photos, zoom and pan together
+
+const cmp = { idxs: [], focus: 0, s: 1, cx: 0.5, cy: 0.5, drag: null, full: new Set() };
+
+function openCompare(idxs) {
+  idxs = [...new Set(idxs)].filter((i) => st.session.photos[i] && !st.session.photos[i].error);
+  if (idxs.length < 2) return toast("Tích 2 đến 4 ảnh rồi bấm «So sánh» (phím C).");
+  if (idxs.length > 4) { toast("So sánh tối đa 4 ảnh: lấy 4 ảnh đầu."); idxs = idxs.slice(0, 4); }
+  const cur = st.cur >= 0 ? idxs.indexOf(st.cur) : -1;
+  Object.assign(cmp, { idxs, focus: Math.max(0, cur), s: 1, cx: 0.5, cy: 0.5, drag: null, full: new Set() });
+  const g = $("cmpGrid");
+  g.className = `cmpgrid n${idxs.length}`;
+  g.innerHTML = idxs.map((i, k) => `<div class="cpane" data-k="${k}"><div class="cinfo"></div><img alt="" draggable="false"></div>`).join("");
+  $("compare").hidden = false;
+  [...g.children].forEach((pane, k) => {
+    const i = idxs[k], img = pane.querySelector("img");
+    const p = st.session.photos[i];
+    if (p.thumb) img.src = fileSrc(p.thumb);
+    img.onload = () => layoutCompare();
+    bigPreview(i, true).then((url) => { if (!cmp.full.has(i)) img.src = url; }).catch(() => {});
+    pane.onpointerdown = (e) => {
+      cmp.focus = k;
+      renderCompareInfo();
+      if (e.button !== 0) return;
+      cmp.drag = { x: e.clientX, y: e.clientY, cx: cmp.cx, cy: cmp.cy, w: pane.querySelector("img").offsetWidth || 1, h: pane.querySelector("img").offsetHeight || 1 };
+      pane.setPointerCapture(e.pointerId);
+    };
+    pane.onpointermove = (e) => {
+      if (!cmp.drag || cmp.s <= 1.001) return;
+      cmp.cx = Math.min(1, Math.max(0, cmp.drag.cx - (e.clientX - cmp.drag.x) / cmp.drag.w));
+      cmp.cy = Math.min(1, Math.max(0, cmp.drag.cy - (e.clientY - cmp.drag.y) / cmp.drag.h));
+      layoutCompare();
+    };
+    pane.onpointerup = pane.onpointercancel = () => { cmp.drag = null; };
+    pane.onwheel = (e) => {
+      e.preventDefault();
+      const r = pane.getBoundingClientRect(), im = pane.querySelector("img");
+      const ux = (e.clientX - r.left - im.offsetLeft) / (im.offsetWidth || 1);
+      const uy = (e.clientY - r.top - im.offsetTop) / (im.offsetHeight || 1);
+      cmpZoom(cmp.s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), pane, ux, uy, e.clientX - r.left, e.clientY - r.top);
+    };
+    pane.ondblclick = (e) => {
+      const r = pane.getBoundingClientRect(), im = pane.querySelector("img");
+      const ux = (e.clientX - r.left - im.offsetLeft) / (im.offsetWidth || 1);
+      const uy = (e.clientY - r.top - im.offsetTop) / (im.offsetHeight || 1);
+      const s100 = cmpScale100(pane, i);
+      cmpZoom(Math.abs(cmp.s - s100) < 0.05 ? 1 : s100, pane, ux, uy, e.clientX - r.left, e.clientY - r.top);
+    };
+  });
+  renderCompareInfo();
+  layoutCompare();
+}
+
+function cmpFit(pane, i) {
+  const p = st.session.photos[i], im = pane.querySelector("img");
+  const ratio = p.width && p.height ? p.width / p.height : (im.naturalWidth || 3) / (im.naturalHeight || 2);
+  const pw = pane.clientWidth, ph = pane.clientHeight;
+  const w = Math.min(pw, ph * ratio);
+  return { w, h: w / ratio, pw, ph };
+}
+
+function cmpScale100(pane, i) {
+  const p = st.session.photos[i], f = cmpFit(pane, i), im = pane.querySelector("img");
+  const native = p.width ? Math.max(p.width, p.height) : Math.max(im.naturalWidth, im.naturalHeight);
+  return Math.max(1, native / Math.max(f.w, f.h) / (window.devicePixelRatio || 1));
+}
+
+/** Zoom every pane to `s`, keeping the point (ux, uy) of `pane` under the pointer (px, py). */
+function cmpZoom(s, pane, ux, uy, px, py) {
+  const k = +pane.dataset.k, f = cmpFit(pane, cmp.idxs[k]);
+  s = Math.min(Math.max(s, 1), 16);
+  if (s <= 1.001) { cmp.s = 1; cmp.cx = 0.5; cmp.cy = 0.5; return layoutCompare(); }
+  const w = f.w * s, h = f.h * s;
+  cmp.cx = Math.min(1, Math.max(0, ux + (f.pw / 2 - px) / w));
+  cmp.cy = Math.min(1, Math.max(0, uy + (f.ph / 2 - py) / h));
+  cmp.s = s;
+  layoutCompare();
+}
+
+function layoutCompare() {
+  const dpr = window.devicePixelRatio || 1;
+  for (const pane of $("cmpGrid").children) {
+    const i = cmp.idxs[+pane.dataset.k], im = pane.querySelector("img");
+    const f = cmpFit(pane, i);
+    const w = f.w * cmp.s, h = f.h * cmp.s;
+    const left = cmp.s <= 1.001 ? (f.pw - w) / 2 : f.pw / 2 - cmp.cx * w;
+    const top = cmp.s <= 1.001 ? (f.ph - h) / 2 : f.ph / 2 - cmp.cy * h;
+    im.style.cssText = `width:${Math.round(w)}px;height:${Math.round(h)}px;left:${Math.round(left)}px;top:${Math.round(top)}px`;
+    // Past the 2560 px preview: every pixel of the file.
+    if (!cmp.full.has(i) && w * dpr > (im.naturalWidth || 1) * 0.95 && cmp.s > 1.001) {
+      cmp.full.add(i);
+      invoke("big_preview", { id: st.sid, idx: i, full: true }).then((src) => { im.src = fileSrc(src); }).catch(() => cmp.full.delete(i));
+    }
+  }
+}
+
+function renderCompareInfo() {
+  [...$("cmpGrid").children].forEach((pane, k) => {
+    const i = cmp.idxs[k], p = st.session.photos[i], v = st.verdicts[i], m = markOf(i);
+    pane.classList.toggle("focus", k === cmp.focus);
+    pane.classList.toggle("selected", v.decision.kind === "selected");
+    pane.querySelector(".cinfo").innerHTML = `<b class="${cls(v.score)}">${v.score.toFixed(1)}</b>${esc(p.name)} · ${esc(decLabel(v.decision))}${m && m.stars ? ` · ${"★".repeat(m.stars)}` : ""}${m && m.label ? ` · ${esc(LABEL_VI[m.label] || m.label)}` : ""}`;
+  });
+  $("cmpTitle").textContent = `So sánh ${cmp.idxs.length} ảnh`;
+}
+
+function closeCompare() {
+  $("compare").hidden = true;
+  $("cmpGrid").innerHTML = "";
+}
+
+/** Compare the photo with the other frames of its burst (at most 4, the best ones). */
+function compareSeries(i) {
+  const v = st.verdicts[i];
+  let same = v.series != null ? st.verdicts.filter((x) => x.series === v.series).map((x) => x.idx) : [];
+  if (same.length < 2) {
+    // No burst: the photos around it.
+    const pos = st.view.indexOf(i);
+    same = st.view.slice(Math.max(0, pos - 1), pos + 3);
+  }
+  const others = same.filter((x) => x !== i).sort((a, b) => st.verdicts[b].score - st.verdicts[a].score).slice(0, 3);
+  openCompare([i, ...others].sort((a, b) => (st.verdicts[a].time ?? 0) - (st.verdicts[b].time ?? 0)));
+}
+
+async function compareDecide(kind) {
+  const i = cmp.idxs[cmp.focus], cur = st.verdicts[i];
+  let decision = null;
+  if (kind === "selected") decision = { kind: "selected" };
+  else if (kind === "rejected") decision = { kind: "rejected", reason: cur.ai_decision.kind === "rejected" ? cur.ai_decision.reason : "low-score" };
+  try {
+    applyVerdicts(await invoke("set_decision", { id: st.sid, idx: i, decision }));
+    renderCompareInfo();
+  } catch (e) {
+    toast(esc(String(e)));
+  }
+}
+
+function wirePro() {
+  try { $("optAdvance").checked = localStorage.getItem("advance") !== "0"; } catch (e) { $("optAdvance").checked = true; }
+  try { $("optLoupe").checked = localStorage.getItem("loupe") !== "0"; } catch (e) { $("optLoupe").checked = true; }
+  $("optAdvance").onchange = () => { try { localStorage.setItem("advance", $("optAdvance").checked ? "1" : "0"); } catch (e) { /* storage off */ } };
+  $("optLoupe").onchange = () => {
+    try { localStorage.setItem("loupe", $("optLoupe").checked ? "1" : "0"); } catch (e) { /* storage off */ }
+    if (st.cur >= 0) updateLoupe(st.cur);
+  };
+  $("dCompare").onclick = () => compareSeries(st.cur);
+  $("btnCompare").onclick = () => openCompare([...st.sel]);
+  $("cmpClose").onclick = closeCompare;
+  window.addEventListener("resize", () => { if (!$("compare").hidden) layoutCompare(); });
+  document.addEventListener("keydown", (e) => {
+    if ($("compare").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden])")) return;
+    const k = e.key.toLowerCase();
+    if (k === "escape") closeCompare();
+    else if (k === "arrowright" || k === "tab") cmp.focus = (cmp.focus + 1) % cmp.idxs.length;
+    else if (k === "arrowleft") cmp.focus = (cmp.focus + cmp.idxs.length - 1) % cmp.idxs.length;
+    else if (k === "p") return void (e.preventDefault(), compareDecide("selected"));
+    else if (k === "x") return void (e.preventDefault(), compareDecide("rejected"));
+    else if (k === "u") return void (e.preventDefault(), compareDecide(null));
+    else if (markKey(e, [cmp.idxs[cmp.focus]], false)) { /* stars / label */ }
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    renderCompareInfo();
+  }, true);
+}

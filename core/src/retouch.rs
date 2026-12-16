@@ -18,6 +18,16 @@ use image::{GrayImage, RgbImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+mod cdb;
+mod glare;
+mod makeup;
+mod plate;
+mod reshape;
+pub use makeup::{hex_colour, MAKEUP_BLUSH, MAKEUP_EYESHADOW, MAKEUP_LIPSTICK};
+pub use cdb::{blend as blend_delta, Delta, FaceCrop};
+pub use plate::{plate, Plate, PlateTiles};
+pub use reshape::Reshape;
+
 /// What to do with the background.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -62,6 +72,20 @@ pub struct Settings {
     pub eyes: f32,
     /// Trắng răng.
     pub teeth: f32,
+    /// Xoá tia máu mắt: the red veins in the whites of the eyes.
+    pub red_veins: f32,
+    /// Khử lóa kính: the light a pair of glasses reflects (bright spots, a coloured or whitish
+    /// sheen) taken off the face seen through the lenses.
+    pub glasses_glare: f32,
+    /// Trang điểm, drawn along the face mesh: lipstick, blush, eyeshadow (how much, and the
+    /// colour as #rrggbb), and fuller, darker brows.
+    pub lipstick: f32,
+    pub lipstick_color: String,
+    pub blush: f32,
+    pub blush_color: String,
+    pub eyeshadow: f32,
+    pub eyeshadow_color: String,
+    pub brow_fill: f32,
     /// Tăng nét mặt (eyes, brows, lips, hair line; not the skin).
     pub sharpen: f32,
     /// Thon mặt, each side (left/right as seen in the picture).
@@ -105,6 +129,9 @@ pub struct Settings {
     pub slim_legs: f32,
     pub height: f32,
     pub long_legs: f32,
+    /// Giữ phông nền khi nắn: only the person moves, the background stays as shot (the person
+    /// mask and the inpainter's background plate); off, the background beside them bends along.
+    pub keep_bg: bool,
     /// Chỉnh tóc (needs the person mask).
     pub hair_smooth: f32,
     pub hair_flyaway: f32,
@@ -146,6 +173,11 @@ pub struct Settings {
     pub style: Option<std::sync::Arc<crate::develop::Style>>,
     /// The Camera Raw / Lightroom-like panels, on top of everything else.
     pub dev: crate::develop::Develop,
+    /// Phase 5: the settings of each face, in the order of the faces given to the render, when
+    /// the people marked in the album get their own (see `people`); a face past its end uses
+    /// these. Filled in by the app, never saved.
+    #[serde(skip)]
+    pub per_face: Option<std::sync::Arc<Vec<Settings>>>,
 }
 
 impl Default for Settings {
@@ -165,6 +197,15 @@ impl Default for Settings {
             lips: 0.0,
             eyes: 0.0,
             teeth: 0.0,
+            red_veins: 0.0,
+            glasses_glare: 0.0,
+            lipstick: 0.0,
+            lipstick_color: MAKEUP_LIPSTICK.into(),
+            blush: 0.0,
+            blush_color: MAKEUP_BLUSH.into(),
+            eyeshadow: 0.0,
+            eyeshadow_color: MAKEUP_EYESHADOW.into(),
+            brow_fill: 0.0,
             sharpen: 0.0,
             slim_left: 0.0,
             slim_right: 0.0,
@@ -190,6 +231,7 @@ impl Default for Settings {
             slim_legs: 0.0,
             height: 0.0,
             long_legs: 0.0,
+            keep_bg: true,
             hair_smooth: 0.0,
             hair_flyaway: 0.0,
             denoise: 0.0,
@@ -211,6 +253,7 @@ impl Default for Settings {
             dev: crate::develop::Develop::default(),
             lut: None,
             lut_skin: None,
+            per_face: None,
         }
     }
 }
@@ -246,6 +289,16 @@ impl Settings {
         }
     }
 
+    /// The settings of face `i` (of the faces given to the render).
+    pub fn face(&self, i: usize) -> &Settings {
+        self.per_face.as_ref().and_then(|v| v.get(i)).unwrap_or(self)
+    }
+
+    /// Whether these settings, or those of any face, ask for `f`.
+    pub fn any(&self, f: impl Fn(&Settings) -> bool) -> bool {
+        f(self) || self.per_face.as_ref().is_some_and(|v| v.iter().any(&f))
+    }
+
     fn skin_work(&self) -> bool {
         self.smooth > 0.0
             || self.skin_ai > 0.0
@@ -267,7 +320,12 @@ impl Settings {
             || self.skin_texture != 0.0
     }
 
-    fn face_shape(&self) -> bool {
+    /// Whether any make-up is asked for.
+    pub fn makeup(&self) -> bool {
+        [self.lipstick, self.blush, self.eyeshadow, self.brow_fill].iter().any(|v| *v > 0.0)
+    }
+
+    pub fn face_shape(&self) -> bool {
         [self.body_auto, self.slim_left, self.slim_right, self.temples_left, self.temples_right, self.cheek_left, self.cheek_right, self.chin_left, self.chin_right, self.face_smooth].iter().any(|v| *v > 0.0)
     }
 
@@ -275,12 +333,17 @@ impl Settings {
         [self.body_auto, self.slim_neck, self.slim_arms, self.slim_waist, self.slim_legs, self.height, self.long_legs].iter().any(|v| *v > 0.0)
     }
 
+    /// Whether the face or the body is pushed or squeezed (taller and longer legs only stretch).
+    pub fn moves_shape(&self) -> bool {
+        self.face_shape() || [self.slim_neck, self.slim_arms, self.slim_waist, self.slim_legs].iter().any(|v| *v > 0.0)
+    }
+
     pub fn needs_hair(&self) -> bool {
         self.hair_smooth > 0.0 || self.hair_flyaway > 0.0
     }
 
     pub fn needs_faces(&self) -> bool {
-        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.face_shape() || self.needs_body() || self.needs_hair() || self.fabric > 0.0
+        self.skin_work() || self.lips > 0.0 || self.eyes > 0.0 || self.teeth > 0.0 || self.teeth_yellow || self.sharpen > 0.0 || self.red_veins > 0.0 || self.glasses_glare > 0.0 || self.makeup() || self.face_shape() || self.needs_body() || self.needs_hair() || self.fabric > 0.0
     }
 
     pub fn needs_mask(&self) -> bool {
@@ -594,6 +657,10 @@ struct FaceGeo {
     mesh: Option<MeshGeo>,
     /// Which pixels are face skin, body skin, hair, clothes around this face.
     parse: Option<std::sync::Arc<Parse>>,
+    /// The close look at the eyes, for glasses (`FaceExtra::glasses`).
+    glasses: Option<std::sync::Arc<Parse>>,
+    /// Its place among the faces given to the render (for its own settings).
+    fi: usize,
 }
 
 /// What a face knows beyond the detector: its mesh and the skin / hair / clothes map around it.
@@ -605,13 +672,16 @@ pub struct FaceExtra {
     /// The clothes over the whole body (`FaceParser::parse_body`), for «Là phẳng quần áo»;
     /// only made when that slider is used.
     pub clothes: Option<std::sync::Arc<Parse>>,
+    /// A close look at the eyes (`FaceParser::parse_eyes`), where a glasses frame shows clearly,
+    /// for «Khử lóa kính»; only made when that slider is used.
+    pub glasses: Option<std::sync::Arc<Parse>>,
 }
 
 impl FaceExtra {
     /// The same on the picture scaled by `f`.
     pub fn scaled(&self, f: f32) -> FaceExtra {
         let sc = |p: &Option<std::sync::Arc<Parse>>| p.as_ref().map(|p| std::sync::Arc::new(p.scaled(f)));
-        FaceExtra { mesh: self.mesh.iter().map(|(x, y)| (x * f, y * f)).collect(), parse: sc(&self.parse), clothes: sc(&self.clothes) }
+        FaceExtra { mesh: self.mesh.iter().map(|(x, y)| (x * f, y * f)).collect(), parse: sc(&self.parse), clothes: sc(&self.clothes), glasses: sc(&self.glasses) }
     }
 }
 
@@ -881,15 +951,44 @@ impl FaceParser {
         self.parse_square(img, f, 9.0, 0.2)
     }
 
+    /// The eyes and brows close up, from the 478-point `mesh`: a square 2.6 eye distances wide
+    /// around the eyes (a bit below them, for big lenses). At that size a glasses frame comes out
+    /// as its own class (5, accessories) along its whole rim, where the face-wide `parse` only
+    /// sees bits of it. None without the mesh or on a face too small for glasses to matter.
+    pub fn parse_eyes(&self, img: &RgbImage, mesh: &[(f32, f32)]) -> Option<Parse> {
+        if mesh.len() < 478 {
+            return None;
+        }
+        let (r, l) = (mesh[468], mesh[473]);
+        let ed = ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt();
+        if ed < 16.0 {
+            return None;
+        }
+        // Down the face: across the eye line, toward the mouth.
+        let (ux, uy) = ((l.0 - r.0) / ed, (l.1 - r.1) / ed);
+        let mut down = (-uy, ux);
+        let mid = ((r.0 + l.0) / 2.0, (r.1 + l.1) / 2.0);
+        if (mesh[13].0 - mid.0) * down.0 + (mesh[13].1 - mid.1) * down.1 < 0.0 {
+            down = (uy, -ux);
+        }
+        let side = 2.6 * ed;
+        let c = (mid.0 + down.0 * 0.15 * ed, mid.1 + down.1 * 0.15 * ed);
+        self.parse_box(img, c.0 - side / 2.0, c.1 - side / 2.0, side)
+    }
+
     /// A square `mul` faces wide, its top `up` of the side above the face's centre.
     fn parse_square(&self, img: &RgbImage, f: &RawFace, mul: f32, up: f32) -> Option<Parse> {
-        use tract_onnx::prelude::*;
         let s = f.w.max(f.h);
         if s < 24.0 {
             return None;
         }
         let side = s * mul;
-        let (x0, y0) = (f.x + f.w / 2.0 - side / 2.0, f.y + f.h / 2.0 - side * up);
+        self.parse_box(img, f.x + f.w / 2.0 - side / 2.0, f.y + f.h / 2.0 - side * up, side)
+    }
+
+    /// The square of `side` picture pixels from (`x0`, `y0`), read at the model's 256².
+    fn parse_box(&self, img: &RgbImage, x0: f32, y0: f32, side: f32) -> Option<Parse> {
+        use tract_onnx::prelude::*;
         let k = side / P_SIDE as f32;
         let (iw, ih) = (img.width() as f32, img.height() as f32);
         // Average the picture over each cell (area sampling), black outside it.
@@ -940,7 +1039,10 @@ struct Poly {
 
 impl Poly {
     fn of(m: &[(f32, f32)], idx: &[usize]) -> Self {
-        let pts: Vec<(f32, f32)> = idx.iter().map(|&i| m[i]).collect();
+        Poly::from_pts(idx.iter().map(|&i| m[i]).collect())
+    }
+
+    fn from_pts(pts: Vec<(f32, f32)>) -> Self {
         let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for p in &pts {
             bb = [bb[0].min(p.0), bb[1].min(p.1), bb[2].max(p.0), bb[3].max(p.1)];
@@ -1006,6 +1108,13 @@ struct MeshGeo {
     alae: [(f32, f32); 2],
     nose_tip: (f32, f32),
     subnasale: (f32, f32),
+    /// The apples of the cheeks (subject's right, left), where blush goes: the middle of the
+    /// cheek below the eye, between the nose and the cheekbone.
+    cheeks: [(f32, f32); 2],
+    /// The inner corners of the eyes (by the nose), where the pink caruncle is.
+    inner: [(f32, f32); 2],
+    /// The top of the nose between the eyes, where a glasses frame's bridge sits.
+    bridge: (f32, f32),
 }
 
 impl MeshGeo {
@@ -1015,6 +1124,10 @@ impl MeshGeo {
         }
         let d = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
         let iris = |c: usize| (m[c], (1..5).map(|k| d(m[c], m[c + k])).sum::<f32>() / 4.0);
+        let avg = |ix: &[usize]| {
+            let n = ix.len() as f32;
+            (ix.iter().map(|&i| m[i].0).sum::<f32>() / n, ix.iter().map(|&i| m[i].1).sum::<f32>() / n)
+        };
         Some(MeshGeo {
             oval: Poly::of(m, &OVAL),
             eyes: [Poly::of(m, &EYE_R), Poly::of(m, &EYE_L)],
@@ -1025,6 +1138,9 @@ impl MeshGeo {
             alae: [m[64], m[294]],
             nose_tip: m[1],
             subnasale: m[2],
+            cheeks: [avg(&[50, 101, 118]), avg(&[280, 330, 347])],
+            inner: [m[133], m[362]],
+            bridge: m[168],
         })
     }
 }
@@ -1057,7 +1173,7 @@ impl FaceGeo {
         if (mm.0 - mid.0) * uy.0 + (mm.1 - mid.1) * uy.1 > 0.0 {
             uy = (-uy.0, -uy.1);
         }
-        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None, parse: None })
+        Some(FaceGeo { eyes: [re, le], nose, mouth: [rm, lm], ed, ux, uy, face: *f, mesh: None, parse: None, glasses: None, fi: 0 })
     }
 
     fn eye_mid(&self) -> (f32, f32) {
@@ -1793,43 +1909,29 @@ pub trait Inpainter: Sync {
 const INPAINT_SIDE: u32 = 512;
 const INPAINT_MARGIN: u32 = 48;
 
-/// The square the skin models look at: 1.5 × the face box around its centre, cut to the picture
-/// (as in ModelScope's pipeline). Left, top, width, height.
-fn face_square(g: &FaceGeo, iw: u32, ih: u32) -> Option<(u32, u32, u32, u32)> {
-    let f = &g.face;
-    let side = 1.5 * f.w.max(f.h);
-    let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
-    let l = (cx - side / 2.0).max(0.0).floor() as u32;
-    let t = (cy - side / 2.0).max(0.0).floor() as u32;
-    let r = ((cx + side / 2.0).ceil().max(0.0) as u32).min(iw);
-    let b = ((cy + side / 2.0).ceil().max(0.0) as u32).min(ih);
-    (r >= l + 32 && b >= t + 32).then_some((l, t, r - l, b - t))
-}
-
-/// Bilinear sample of channel `c` of an n × n plane stack at picture point (x, y) of a w × h area.
-fn layer_at(layer: &[f32], n: usize, c: usize, x: f32, y: f32, w: u32, h: u32) -> f32 {
-    let fx = ((x + 0.5) * n as f32 / w as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-    let fy = ((y + 0.5) * n as f32 / h as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-    let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-    let (x1, y1) = ((x0 + 1).min(n - 1), (y0 + 1).min(n - 1));
-    let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
-    let p = |xx: usize, yy: usize| layer[(c * n + yy) * n + xx];
-    (p(x0, y0) * (1.0 - ax) + p(x1, y0) * ax) * (1.0 - ay) + (p(x0, y1) * (1.0 - ax) + p(x1, y1) * ax) * ay
-}
-
-/// The skin model's light-and-shade layer over one face: a soft-light blend, faded at the square's
-/// edges, kept to skin where the face parser saw some. `k` = 1 is the model's own strength.
+/// The skin model's light-and-shade layer over one face, by Crop-Delta-Blend (`cdb`): the model
+/// sees the face square at 512, its soft-light change is worked out there and brought back to
+/// the photo's pixels (Catmull-Rom), faded at the square's edges, kept to skin where the face
+/// parser saw some. `k` = 1 is the model's own strength.
 fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool {
-    let Some((l, t, w, h)) = face_square(g, img.width(), img.height()) else { return false };
-    let crop = image::imageops::crop_imm(img, l, t, w, h).to_image();
-    let small = crate::metrics::resize(&crop, GEN_SIDE as u32, GEN_SIDE as u32);
+    // 1.5 times the face box, as the model was tuned on; square even at the photo's edge.
+    let Some(crop) = FaceCrop::around(&g.face, 0.25) else { return false };
+    let small = crop.to_model(img, GEN_SIDE as u32);
     let Some(layer) = ai.skin_layer(&small) else { return false };
-    // ModelScope's fade: over 20 of 500 at each edge.
-    let fade = |v: u32, len: u32| ((v as f32 + 0.5) / (len as f32 * 0.04)).min(((len - v) as f32 - 0.5) / (len as f32 * 0.04)).clamp(0.0, 1.0);
+    // What the layer does to the model's picture: soft light, out − in = 2 (L − ½) v (1 − v).
+    let n = GEN_SIDE;
+    let delta = Delta::from_fn(crop, n as u32, |c, i| {
+        let v = small.as_raw()[i * 3 + c] as f32 / 255.0;
+        2.0 * (layer[c * n * n + i] - 0.5) * v * (1.0 - v)
+    });
+    let Some(((l, t, w, h), up)) = delta.up(img.width(), img.height()) else { return false };
+    if w < 8 || h < 8 {
+        return false;
+    }
     // The layer evens skin out: it lightens what is darker than the skin around it and darkens
     // what is lighter. Pushed past that (a strong slider, a layer a little wider than the spot)
     // a mole turns into a white dot: never past the colour around, plus a hair.
-    let r = ((w.max(h) as f32) * 0.03).round().max(2.0) as usize;
+    let r = ((crop.side as f32) * 0.03).round().max(2.0) as usize;
     let around = planes_of(img, l, t, w, h).map(|p| box_blur(&p, r));
     const PAST: f32 = 0.03;
     let parse = g.parse.as_deref();
@@ -1843,11 +1945,11 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
     let rows: Vec<Vec<Option<[f32; 3]>>> = (0..h)
         .into_par_iter()
         .map(|y| {
-            let fy = fade(y, h) * k;
             (0..w)
                 .map(|x| {
                     let (px, py) = (l + x, t + y);
-                    let mut wgt = fy * fade(x, w);
+                    // ModelScope's fade: over 4% of the square at each edge.
+                    let mut wgt = k * crop.feather(px, py, 0.04);
                     if let Some(p) = parse {
                         wgt *= p.at((px as f32 + 0.5, py as f32 + 0.5)).map(|c| (c[P_FACE] + c[P_BODY]).min(1.0)).unwrap_or(0.0);
                     }
@@ -1860,9 +1962,8 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
                     }
                     let i = (y * w + x) as usize;
                     for (ch, dv) in d.iter_mut().enumerate() {
-                        let m = (0.5 + (layer_at(&layer, GEN_SIDE, ch, x as f32, y as f32, w, h) - 0.5) * wgt).clamp(0.0, 1.0);
                         let v = src[ch].d[i];
-                        let mut out = (1.0 - 2.0 * m) * v * v + 2.0 * m * v;
+                        let mut out = (v + up[ch].d[i] * wgt).clamp(0.0, 1.0);
                         let near = around[ch].d[i];
                         out = if out > v { out.min(v.max(near + PAST)) } else { out.max(v.min(near - PAST)) };
                         *dv = out - v;
@@ -1903,11 +2004,10 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
 }
 
 /// Where the AI blemish finder sees marks on one face: its square and the probability map (768²).
-fn ai_spots(img: &RgbImage, g: &FaceGeo, ai: &dyn Inpainter) -> Option<((u32, u32, u32, u32), std::sync::Arc<Vec<f32>>)> {
-    let sq = face_square(g, img.width(), img.height())?;
-    let crop = image::imageops::crop_imm(img, sq.0, sq.1, sq.2, sq.3).to_image();
-    let small = crate::metrics::resize(&crop, DET_SIDE as u32, DET_SIDE as u32);
-    Some((sq, ai.spots(&small)?))
+fn ai_spots(img: &RgbImage, g: &FaceGeo, ai: &dyn Inpainter) -> Option<(FaceCrop, std::sync::Arc<Vec<f32>>)> {
+    let crop = FaceCrop::around(&g.face, 0.25)?;
+    let small = crop.to_model(img, DET_SIDE as u32);
+    Some((crop, ai.spots(&small)?))
 }
 
 /// Blemishes and moles filled by the AI on the untouched picture (before any colour work), at the
@@ -1963,14 +2063,10 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 let dark = ((around.d[i] - lum.d[i]) / t * 120.0).clamp(0.0, 255.0) as u8;
                 d.put_pixel(x, y, image::Rgb([dark, (spot_k[i] * 120.0) as u8, 0]));
             }
-            let by_ai = found.as_ref().is_some_and(|((fl, ft, fw, fh), p)| {
+            let by_ai = found.as_ref().is_some_and(|(sq, p)| {
                 let (px, py) = (x0 + x, y0 + y);
-                if px < *fl || py < *ft || px >= fl + fw || py >= ft + fh || z.skin.d[i] < 0.25 {
-                    return false;
-                }
-                let gx = (((px - fl) as f32 + 0.5) * DET_SIDE as f32 / *fw as f32) as usize;
-                let gy = (((py - ft) as f32 + 0.5) * DET_SIDE as f32 / *fh as f32) as usize;
-                p[gy.min(DET_SIDE - 1) * DET_SIDE + gx.min(DET_SIDE - 1)] >= found_thr
+                let inside = px as i64 >= sq.x && py as i64 >= sq.y && (px as i64) < sq.x + sq.side as i64 && (py as i64) < sq.y + sq.side as i64;
+                inside && z.skin.d[i] >= 0.25 && p[sq.cell(px, py, DET_SIDE as u32)] >= found_thr
             });
             if !by_ai && (spot_k[i].max(skin_near.d[i]) <= 0.3 || around.d[i] - lum.d[i] < th(i)) {
                 continue;
@@ -2040,6 +2136,19 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // How much of the AI fill each pixel takes: the hole, soft at its rim, as strong as the slider.
     let blend = soft_blur(&hole, 1);
     let strength: Vec<f32> = blend.d.iter().zip(&k).map(|(b, kk)| b * (0.75 + 0.25 * kk.max(*b))).collect();
+    fill_ai(img, reg, &hole, &blend, &strength, &z.skin, face_w, ai);
+    true
+}
+
+/// Fills `hole` (1 where to fill, over the region `reg` of `img`) with the inpainter, in
+/// windows of 512 at the picture's own resolution. `blend` is the hole softened at its rim and
+/// `strength` how much of the fill each pixel takes. The fill keeps its light and colour; its
+/// fine detail is swapped for the grain of `skin` a little way off (a healing brush), so a filled
+/// patch does not show as a waxy one.
+#[allow(clippy::too_many_arguments)]
+fn fill_ai(img: &mut RgbImage, reg: (u32, u32, u32, u32), hole: &Plane, blend: &Plane, strength: &[f32], skin: &Plane, face_w: f32, ai: &dyn Inpainter) {
+    let (x0, y0, w, h) = reg;
+    let ch = planes_of(img, x0, y0, w, h);
     // Windows of 512 at full resolution over the holes, each pasting back its middle part; the
     // windows run side by side on the CPU cores.
     let step = INPAINT_SIDE - 2 * INPAINT_MARGIN;
@@ -2067,7 +2176,7 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
     // for the grain of clear skin nearby (a healing brush), so a filled mark does not show as a
     // waxy patch.
     let r_h = texture_radius(face_w) * 2;
-    let src = heal_sources(&blend, &z.skin, face_w);
+    let src = heal_sources(blend, skin, face_w);
     let low_orig: Vec<Plane> = ch.iter().map(|p| box_blur(p, r_h)).collect();
     let orig = img.clone();
     let fills: Vec<Option<RgbImage>> = jobs
@@ -2122,7 +2231,6 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
             }
         }
     }
-    true
 }
 
 /// Dodge & burn as a retoucher paints it over a frequency-separated face. The brightness under
@@ -2757,48 +2865,6 @@ pub fn push(img: &mut RgbImage, c: (f32, f32), m: (f32, f32), rr: f32) {
     }
 }
 
-/// Face shape: thinner jaw, fuller temples, narrower cheekbones and chin, smoother jaw line.
-/// Left / right are as seen in the picture.
-fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
-    let mm = g.mouth_mid();
-    let a = |v: f32| (v / 100.0).clamp(0.0, 1.0);
-    // side −1 is toward eyes[0]; which side of the picture that is depends on the pose.
-    let e0_left = g.eyes[0].0 <= g.eyes[1].0;
-    let pick = |l: f32, r: f32, side: f32| if (side < 0.0) == e0_left { a(l) } else { a(r) };
-    let ed = g.ed;
-    for side in [-1.0f32, 1.0] {
-        let eye = if side < 0.0 { g.eyes[0] } else { g.eyes[1] };
-        let inward = (-g.ux.0 * side, -g.ux.1 * side);
-        // A face turned away shows less of one side: push that side less.
-        let seen = (((eye.0 - g.nose.0).powi(2) + (eye.1 - g.nose.1).powi(2)).sqrt() / (0.55 * ed)).clamp(0.3, 1.0);
-        let mv = |k: f32, push_ed: f32| (inward.0 * push_ed * ed * k * seen, inward.1 * push_ed * ed * k * seen);
-        // «Tự nắn dáng» gives a little of the slimming and the smoother jaw line by itself.
-        let auto = a(s.body_auto);
-        let slim = pick(s.slim_left, s.slim_right, side).max(0.85 * auto);
-        if slim > 0.0 {
-            push(img, g.at(mm, side * 0.98, -0.05), mv(slim, 0.09), 0.8 * ed);
-            push(img, g.at(mm, side * 0.72, -0.62), mv(slim, 0.07), 0.62 * ed);
-        }
-        let tp = pick(s.temples_left, s.temples_right, side);
-        if tp > 0.0 {
-            push(img, g.at(eye, side * 0.55, 0.55), mv(tp, -0.045), 0.5 * ed);
-        }
-        let ck = pick(s.cheek_left, s.cheek_right, side);
-        if ck > 0.0 {
-            push(img, g.at(eye, side * 0.62, -0.38), mv(ck, 0.05), 0.5 * ed);
-        }
-        let cn = pick(s.chin_left, s.chin_right, side);
-        if cn > 0.0 {
-            push(img, g.at(mm, side * 0.32, -0.78), mv(cn, 0.05), 0.45 * ed);
-        }
-        let fs = a(s.face_smooth).max(0.65 * auto);
-        if fs > 0.0 {
-            push(img, g.at(mm, side * 0.9, -0.35), mv(fs, 0.05), 0.55 * ed);
-            push(img, g.at(mm, side * 0.55, -0.75), mv(fs, 0.05), 0.5 * ed);
-        }
-    }
-}
-
 fn sample(img: &RgbImage, x: f32, y: f32) -> image::Rgb<u8> {
     let (w, h) = (img.width() as f32, img.height() as f32);
     let x = x.clamp(0.0, w - 1.0);
@@ -2902,6 +2968,11 @@ impl Squeeze {
         (self.n.0 * m, self.n.1 * m)
     }
 
+    /// The most it moves anything: d · (1 − (d/rr)²)² peaks at 0.286 rr.
+    fn reach(&self) -> f32 {
+        0.3 * self.k * self.rr
+    }
+
     /// The box it can move, in picture pixels: [x0, y0, x1, y1].
     fn bounds(&self) -> [f32; 4] {
         let b = (self.a.0 + self.u.0 * self.len, self.a.1 + self.u.1 * self.len);
@@ -2916,6 +2987,7 @@ impl Squeeze {
 /// over a band five times as wide as the two differ, so what lies around the limb (the
 /// background beside an arm, the gap to the waist) is drawn out gently, never smeared (a
 /// narrow band left a smeared shelf beside a forearm).
+#[derive(Clone)]
 struct Keep {
     a: (f32, f32),
     b: (f32, f32),
@@ -2953,36 +3025,6 @@ fn squeeze_off(sq: &Squeeze, keep: &[Keep], q: (f32, f32)) -> (f32, f32) {
     o
 }
 
-fn squeeze(img: &mut RgbImage, sq: &Squeeze, keep: &[Keep]) {
-    let (w, h) = (img.width() as f32, img.height() as f32);
-    let mut bx = sq.bounds();
-    for kp in keep {
-        // A kept limb moves with the squeeze wherever it is, inside the box or not. The most a
-        // squeeze moves anything is under 0.3·k·rr (outside its box it moves nothing).
-        let pad = kp.r + kp.band(0.3 * sq.k * sq.rr) + 2.0;
-        bx = [bx[0].min(kp.a.0.min(kp.b.0) - pad), bx[1].min(kp.a.1.min(kp.b.1) - pad), bx[2].max(kp.a.0.max(kp.b.0) + pad), bx[3].max(kp.a.1.max(kp.b.1) + pad)];
-    }
-    let (x0, y0) = (bx[0].max(0.0) as u32, bx[1].max(0.0) as u32);
-    let (x1, y1) = ((bx[2] + 1.0).min(w).max(0.0) as u32, (bx[3] + 1.0).min(h).max(0.0) as u32);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let cur = image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
-    let stride = img.width() as usize * 3;
-    let buf: &mut [u8] = img;
-    buf.par_chunks_mut(stride).enumerate().skip(y0 as usize).take((y1 - y0) as usize).for_each(|(y, row)| {
-        for x in x0..x1 {
-            let q = (x as f32 + 0.5, y as f32 + 0.5);
-            let o = squeeze_off(sq, keep, q);
-            if o.0.abs() < 1e-3 && o.1.abs() < 1e-3 {
-                continue;
-            }
-            let p = sample(&cur, q.0 + o.0 - 0.5 - x0 as f32, q.1 + o.1 - 0.5 - y0 as f32);
-            row[x as usize * 3..x as usize * 3 + 3].copy_from_slice(&p.0);
-        }
-    });
-}
-
 /// Stretch everything below `top` taller by `f` (the bottom edge goes out of the frame).
 fn stretch_down(img: &mut RgbImage, top: f32, f: f32) {
     if f <= 1.0 {
@@ -2999,126 +3041,13 @@ fn stretch_down(img: &mut RgbImage, top: f32, f: f32) {
     }
 }
 
-/// Body shape from the pose landmarks: neck, arms, waist, legs thinner; taller, longer legs.
+/// Body shape from the pose landmarks, applied at once (the render keeps it with the face's
+/// moves in one `Reshape`).
+#[cfg(test)]
 fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
-    use crate::pose::*;
-    let (w, h) = (img.width() as f32, img.height() as f32);
-    let p = |i: usize| sk.pts.get(i).copied().filter(|q| q.vis > 0.5 && q.x >= 0.0 && q.y >= 0.0 && q.x < w && q.y < h).map(|q| (q.x, q.y));
-    let a = |v: f32| (v / 100.0).clamp(0.0, 1.0);
-    let auto = a(s.body_auto);
-    let amt = |v: f32, share: f32| (a(v) + auto * share).min(1.0);
-    let (Some(ls), Some(rs)) = (p(L_SHOULDER), p(R_SHOULDER)) else { return };
-    let sw = ((ls.0 - rs.0).powi(2) + (ls.1 - rs.1).powi(2)).sqrt();
-    if sw < 20.0 {
-        return;
-    }
-    let mid = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-    let sm = mid(ls, rs, 0.5);
-    let hips = (p(L_HIP), p(R_HIP));
-    let hm = match hips {
-        (Some(lh), Some(rh)) => Some(mid(lh, rh, 0.5)),
-        _ => None,
-    };
-    // The arms as the pose has them: shoulder, elbow, wrist (each as far as it is seen).
-    let mut arms: Vec<[Option<(f32, f32)>; 3]> = [(L_SHOULDER, L_ELBOW, L_WRIST), (R_SHOULDER, R_ELBOW, R_WRIST)].iter().map(|&(a1, b1, c1)| [p(a1), p(b1), p(c1)]).collect();
-    // An arm kept whole: upper arm and forearm, as thick as an arm is for these shoulders.
-    let kept = |arms: &Vec<[Option<(f32, f32)>; 3]>| -> Vec<Keep> {
-        let mut v = vec![];
-        for arm in arms {
-            if let (Some(a1), Some(b1)) = (arm[0], arm[1]) {
-                v.push(Keep { a: mid(a1, b1, 0.15), b: b1, r: 0.2 * sw });
-                if let Some(c1) = arm[2] {
-                    v.push(Keep { a: b1, b: c1, r: 0.17 * sw });
-                }
-            }
-        }
-        v
-    };
-    // At 100 an arm or the waist comes out about a fifth thinner at its edge, the neck and
-    // legs a little less; «Tự nắn dáng» at 100 gives that everywhere at once, from the legs to
-    // the face (the face in `reshape_face`). The background beside the body bends smoothly.
-    let k = amt(s.slim_neck, 0.75);
-    if k > 0.0 {
-        if let Some(nose) = p(NOSE) {
-            if let Some(sq) = Squeeze::new(mid(sm, nose, 0.05), mid(sm, nose, 0.6), 0.36 * sw, 0.42 * k, 0.0) {
-                squeeze(img, &sq, &[]);
-            }
-        }
-    }
-    // The waist first, both sides, with the arms carried along whole: a squeeze stretches what
-    // lies just beyond the contour it pulls in, and an arm hanging there came out wider (the
-    // waist slimmer, the arm «forgotten»).
-    let k = amt(s.slim_waist, 1.0);
-    if let (true, (Some(lh), Some(rh)), Some(hm)) = (k > 0.0, hips, hm) {
-        let hw = ((lh.0 - rh.0).powi(2) + (lh.1 - rh.1).powi(2)).sqrt();
-        if let Some(sq) = Squeeze::new(mid(sm, hm, 0.35), mid(sm, hm, 1.05), 0.95 * sw.max(hw), 0.42 * k, 0.0) {
-            squeeze(img, &sq, &kept(&arms));
-            // The arms are where the squeeze carried them.
-            for arm in arms.iter_mut() {
-                for q in arm.iter_mut().flatten() {
-                    let o = sq.off(*q);
-                    *q = (q.0 - o.0, q.1 - o.1);
-                }
-            }
-        }
-    }
-    // Then each arm from its outer side (the side away from the body), upper arm and forearm.
-    let k = amt(s.slim_arms, 1.0);
-    if k > 0.0 {
-        for arm in &arms {
-            if let (Some(a1), Some(b1)) = (arm[0], arm[1]) {
-                let (ua, ub) = (mid(a1, b1, 0.1), b1);
-                if let Some(sq) = Squeeze::new(ua, ub, 0.36 * sw, 0.62 * k, Squeeze::away_from(ua, ub, hm.map_or(sm, |h| mid(sm, h, 0.5)))) {
-                    squeeze(img, &sq, &[]);
-                }
-                if let Some(c1) = arm[2] {
-                    let (fa, fb) = (b1, mid(b1, c1, 0.85));
-                    if let Some(sq) = Squeeze::new(fa, fb, 0.28 * sw, 0.5 * k, Squeeze::away_from(fa, fb, hm.map_or(sm, |h| mid(sm, h, 0.5)))) {
-                        squeeze(img, &sq, &[]);
-                    }
-                }
-            }
-        }
-    }
-    // The legs from their outer side too (the other leg is not pushed out), the arms and hands
-    // beside them kept whole.
-    let k = amt(s.slim_legs, 1.0);
-    if let (true, Some(hm)) = (k > 0.0, hm) {
-        let keep = kept(&arms);
-        for (hp, kn, an) in [(L_HIP, L_KNEE, L_ANKLE), (R_HIP, R_KNEE, R_ANKLE)] {
-            if let (Some(a1), Some(b1)) = (p(hp), p(kn)) {
-                if let Some(sq) = Squeeze::new(a1, b1, 0.4 * sw, 0.5 * k, Squeeze::away_from(a1, b1, hm)) {
-                    squeeze(img, &sq, &keep);
-                }
-                if let Some(c1) = p(an) {
-                    if let Some(sq) = Squeeze::new(b1, c1, 0.3 * sw, 0.4 * k, Squeeze::away_from(b1, c1, hm)) {
-                        squeeze(img, &sq, &keep);
-                    }
-                }
-            }
-        }
-    }
-    // Taller and longer legs stretch the picture below a line, so its bottom goes out of the
-    // frame. With the feet in the picture, never so far that they leave it; «Tự nắn dáng» only
-    // stretches when they are (on a half-length shot it would only make a longer body).
-    let feet = [L_ANKLE, R_ANKLE, L_FOOT, R_FOOT].iter().filter_map(|&i| p(i)).map(|q| q.1).reduce(f32::max);
-    let feet = feet.map(|y| y + 0.015 * h);
-    let share = |v: f32, sh: f32| (a(v) + if feet.is_some() { auto * sh } else { 0.0 }).min(1.0);
-    let room = |top: f32, feet: Option<f32>| feet.map_or(f32::MAX, |fy| ((h - 2.0 - top) / (fy - top).max(1.0)).max(1.0));
-    let mut feet = feet;
-    let mut f1 = 1.0;
-    let k = share(s.height, 0.5);
-    if k > 0.0 {
-        f1 = (1.0 + 0.08 * k).min(room(sm.1, feet));
-        stretch_down(img, sm.1, f1);
-        feet = feet.map(|y| sm.1 + (y - sm.1) * f1);
-    }
-    let k = share(s.long_legs, 0.6);
-    if let (true, (Some(lh), Some(rh))) = (k > 0.0, hips) {
-        // The hips came down with the stretch above.
-        let top = sm.1 + ((lh.1 + rh.1) / 2.0 - sm.1) * f1;
-        stretch_down(img, top, (1.0 + 0.12 * k).min(room(top, feet)));
-    }
+    let mut r = Reshape::default();
+    reshape::body_moves(&mut r, sk, s, img.width() as f32, img.height() as f32);
+    r.apply(img, None, None);
 }
 
 /// Hair around one face: smoother, and stray strands against the background taken away.
@@ -3254,11 +3183,13 @@ fn face_geos(faces: &[RawFace], extras: &[FaceExtra]) -> Vec<FaceGeo> {
         .enumerate()
         .filter_map(|(fi, f)| {
             let mut g = FaceGeo::new(f)?;
+            g.fi = fi;
             if let Some(x) = extras.get(fi) {
                 if !x.mesh.is_empty() {
                     g = g.with_mesh(&x.mesh);
                 }
                 g.parse = x.parse.clone().filter(|p| parse_sees_face(p, &g));
+                g.glasses = x.glasses.clone();
             }
             Some(g)
         })
@@ -3288,6 +3219,16 @@ fn parse_sees_face(p: &Parse, g: &FaceGeo) -> bool {
     m > 0.35
 }
 
+/// Which of `faces` is the head of body `sk`: the one around its nose, else the nearest.
+fn body_face(sk: &crate::pose::Skeleton, faces: &[RawFace]) -> Option<usize> {
+    let nose = sk.pts.first()?;
+    let d = |f: &RawFace| {
+        let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
+        ((nose.x - cx) / f.w.max(1.0)).hypot((nose.y - cy) / f.h.max(1.0))
+    };
+    faces.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).filter(|(_, f)| d(f) < 1.5).map(|(i, _)| i)
+}
+
 /// The skin models take a second or two a face: the biggest few faces only.
 fn big_faces(geos: &[FaceGeo]) -> Vec<usize> {
     let mut v: Vec<usize> = (0..geos.len()).filter(|k| geos[*k].ed > 16.0).collect();
@@ -3300,18 +3241,24 @@ fn person_at<'a>(img: &RgbImage, person: Option<&'a Plane>) -> Option<&'a Plane>
     person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize)
 }
 
-/// The first part of an edit, the slow one: the AI fills blemishes and moles, on the untouched
-/// colours. It depends on the picture, the person mask, `blemish` and `blemish_body` only, so the
-/// app keeps it while the other sliders move (see `render_staged`).
+/// The first part of an edit, the slow one: the AI fills blemishes and moles, and takes the glare
+/// off glasses, on the untouched colours. It depends on the picture, the person mask, `blemish`,
+/// `blemish_body` and `glasses_glare` only, so the app keeps it while the other sliders move
+/// (see `render_staged`).
 pub fn ai_fill_pass(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], person: Option<&Plane>, s: &Settings, ai: &dyn Inpainter) -> RgbImage {
     let person = person_at(img, person);
     let mut out = img.clone();
-    if s.needs_faces() && (s.blemish > 0.0 || s.blemish_body > 0.0) {
+    if s.any(|x| x.blemish > 0.0 || x.blemish_body > 0.0 || x.glasses_glare > 0.0) {
         let geos = face_geos(faces, extras);
         let big = big_faces(&geos);
         for (k, g) in geos.iter().enumerate() {
-            if g.ed > 14.0 {
-                ai_blemishes(&mut out, g, s, person, ai, big.contains(&k));
+            let fs = s.face(g.fi);
+            // Glasses first: a glare spot is gone before the skin is searched for marks.
+            if g.ed > 14.0 && fs.glasses_glare > 0.0 {
+                glare::glare(&mut out, g, fs.glasses_glare / 100.0, Some(ai));
+            }
+            if g.ed > 14.0 && (fs.blemish > 0.0 || fs.blemish_body > 0.0) {
+                ai_blemishes(&mut out, g, fs, person, ai, big.contains(&k));
             }
         }
     }
@@ -3324,19 +3271,53 @@ pub fn ai_skin_pass(filled: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], 
     let mut out = filled.clone();
     // The model's own layer is mild: the slider's 70 (the presets) is about twice it, which
     // stayed clean on every test face; 100 is three times, where a jaw shadow starts to flatten.
-    if s.skin_ai > 0.0 {
+    if s.any(|x| x.skin_ai > 0.0) {
         let geos = face_geos(faces, extras);
         for k in big_faces(&geos) {
-            ai_skin(&mut out, &geos[k], s.skin_ai * 0.03, ai);
+            let amount = s.face(geos[k].fi).skin_ai;
+            if amount > 0.0 {
+                ai_skin(&mut out, &geos[k], amount * 0.03, ai);
+            }
         }
     }
     out
 }
 
+/// Whether reshaping `s` asks for keeps the background as shot: the person mask and the
+/// inpainter's background plate are needed for it (see `plate`).
+pub fn keeps_background(s: &Settings) -> bool {
+    s.keep_bg && s.background == Background::Keep && s.any(|x| x.moves_shape())
+}
+
+/// Every face and body move of `s` on a picture of `w` × `h` (faces first, in their order, then
+/// the body of the surest skeleton, with the settings of the face it carries).
+pub fn reshape_of(w: u32, h: u32, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], s: &Settings) -> Reshape {
+    let mut r = Reshape::default();
+    if s.any(|x| x.face_shape()) {
+        for g in face_geos(faces, extras) {
+            let fs = s.face(g.fi);
+            if fs.face_shape() {
+                reshape::face_moves(&mut r, &g, fs);
+            }
+        }
+    }
+    if s.any(|x| x.needs_body()) {
+        if let Some(sk) = bodies.iter().max_by(|a, b| a.conf.partial_cmp(&b.conf).unwrap_or(std::cmp::Ordering::Equal)) {
+            // The body gets the settings of the face it carries.
+            let bs = body_face(sk, faces).map(|i| s.face(i)).unwrap_or(s);
+            if bs.needs_body() {
+                reshape::body_moves(&mut r, sk, bs, w as f32, h as f32);
+            }
+        }
+    }
+    r
+}
+
 /// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
 /// (only needed for a background change).
 /// `extras[i]` is what else is known about `faces[i]` (mesh, skin map); may be shorter.
-/// `ai` fills blemishes and moles when given (else they are blended away from the skin around).
+/// `ai` fills blemishes and moles when given (else they are blended away from the skin around),
+/// and with `person` the background behind a reshaped person.
 pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, ai: Option<&dyn Inpainter>) -> Rendered {
     let staged = match ai {
         Some(ai) => {
@@ -3345,19 +3326,28 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
         }
         None => img.clone(),
     };
-    render_staged(img, staged, faces, extras, bodies, person, s)
+    let bg = match (ai, person) {
+        (Some(ai), Some(pm)) if keeps_background(s) => {
+            let moves = reshape_of(img.width(), img.height(), faces, extras, bodies, s);
+            plate(img, pm, &moves, ai, &mut PlateTiles::default(), false)
+        }
+        _ => None,
+    };
+    render_staged(img, staged, faces, extras, bodies, person, bg.as_ref(), s)
 }
 
 /// The rest of an edit, after the AI parts: `staged` is what `ai_skin_pass` gave (or `img`
-/// itself without the AI), `img` the untouched picture.
-pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
-    render_staged_or_stop(img, staged, faces, extras, bodies, person, s, &|| false).expect("never stopped")
+/// itself without the AI), `img` the untouched picture. `plate`: the background behind the
+/// people (made from `img`), for reshaping that keeps the background as shot.
+#[allow(clippy::too_many_arguments)]
+pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, plate: Option<&Plate>, s: &Settings) -> Rendered {
+    render_staged_or_stop(img, staged, faces, extras, bodies, person, plate, s, &|| false).expect("never stopped")
 }
 
 /// [`render_staged`] that gives up between its steps (None) once `stop` says so: a big render
 /// nobody waits for any more frees the processor for the next one.
 #[allow(clippy::too_many_arguments)]
-pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, stop: &dyn Fn() -> bool) -> Option<Rendered> {
+pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, plate: Option<&Plate>, s: &Settings, stop: &dyn Fn() -> bool) -> Option<Rendered> {
     let person = person_at(img, person);
     let mut out = staged;
     if stop() {
@@ -3365,13 +3355,14 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
     }
     // Noise first, before any curve or skin step makes it stronger or smears it.
     crate::denoise::denoise(&mut out, s.denoise, s.denoise_color);
-    // Clothes next, on the colours as shot (the faces find them).
-    if s.fabric > 0.0 {
+    // Clothes next, on the colours as shot (the faces find them), each person's as much as
+    // their own settings say.
+    if s.any(|x| x.fabric > 0.0) {
         if stop() {
             return None;
         }
-        let parts: Vec<(&RawFace, &Parse)> = faces.iter().zip(extras).filter_map(|(f, x)| Some((f, x.clothes.as_deref()?))).collect();
-        crate::fabric::iron(&mut out, &parts, person, s.fabric / 100.0);
+        let parts: Vec<(&RawFace, &Parse, f32)> = faces.iter().zip(extras).enumerate().filter_map(|(i, (f, x))| Some((f, x.clothes.as_deref()?, s.face(i).fabric / 100.0))).collect();
+        crate::fabric::iron_each(&mut out, &parts, person);
     }
     if stop() {
         return None;
@@ -3389,6 +3380,7 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
     }
     // A colour match from one sample photo: worked out from this photo's own colours, then skin
     // moved on its own toward the sample's skin.
+    let mut matched = None;
     if let Some(style) = &s.style {
         let amount = (s.look_amount / 100.0).clamp(0.0, 1.0);
         let cover = SkinCover::new(geos.iter().filter_map(|g| g.parse.as_deref()));
@@ -3421,9 +3413,10 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
                 crate::develop::pull_skin(&mut out, style, now, amount, |x, y| c.at(x, y));
             }
         }
+        matched = Some(d);
     }
-    if !s.tone_is_identity() {
-        let lut = tone_luts(img, s);
+    let tone = (!s.tone_is_identity()).then(|| tone_luts(img, s));
+    if let Some(lut) = &tone {
         for p in out.pixels_mut() {
             for c in 0..3 {
                 p[c] = lut[c][p[c] as usize];
@@ -3432,11 +3425,13 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
     }
     colour_pass(&mut out, s);
     crate::develop::apply_colour(&mut out, &s.dev);
-    if s.needs_faces() {
+    if s.any(|x| x.needs_faces()) {
         for g in geos.iter() {
             if stop() {
                 return None;
             }
+            // Each face with its own settings (a person marked in the album), else the photo's.
+            let s = s.face(g.fi);
             // What the AI left (spots right by the eyes, lips, nose) the skin step still softens.
             if s.skin_work() {
                 retouch_skin(&mut out, g, s, person);
@@ -3448,37 +3443,60 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
                 if s.eyes > 0.0 {
                     retouch_eyes(&mut out, &g, s.eyes);
                 }
+                if s.red_veins > 0.0 {
+                    makeup::red_veins(&mut out, &g, s.red_veins);
+                }
                 if s.teeth > 0.0 || s.teeth_yellow {
                     retouch_teeth(&mut out, &g, s.teeth, s.teeth_yellow);
                 }
                 if s.sharpen > 0.0 {
                     sharpen_face(&mut out, &g, s.sharpen);
                 }
+                // Make-up last, over the finished skin, eyes and lips.
+                if s.makeup() {
+                    makeup::makeup(&mut out, &g, s);
+                }
             }
             if let (true, Some(pm)) = (s.needs_hair(), person) {
                 retouch_hair(&mut out, &g, pm, s);
-            }
-            if s.face_shape() {
-                reshape_face(&mut out, &g, s);
             }
         }
     }
     if stop() {
         return None;
     }
-    // Body last: it moves pixels, the person mask no longer fits after it, so the background
-    // goes first when both are asked.
-    let alpha = match person {
+    // The background before the moves: they carry the person (and a cut-out's edge) along.
+    let mut alpha = match person {
         Some(a) if s.needs_mask() => apply_background(&mut out, a, s),
         _ => None,
     };
-    if s.needs_body() {
-        if let Some(sk) = bodies.iter().max_by(|a, b| a.conf.partial_cmp(&b.conf).unwrap_or(std::cmp::Ordering::Equal)) {
-            if stop() {
-                return None;
-            }
-            reshape_body(&mut out, sk, s);
+    // Face and body moves last, all at once. With the background kept, the plate behind the
+    // people goes through the same colour steps first (not the skin ones: it is background).
+    let moves = reshape_of(img.width(), img.height(), faces, extras, bodies, s);
+    if !moves.is_empty() {
+        if stop() {
+            return None;
         }
+        let bg = plate.filter(|p| keeps_background(s) && moves.moves() && p.x0 + p.mask.width() <= img.width() && p.y0 + p.mask.height() <= img.height()).map(|p| {
+            let mut p = p.clone();
+            if let Some(l) = &s.lut {
+                l.apply(&mut p.fill, s.look_amount / 100.0);
+            }
+            if let Some(d) = &matched {
+                crate::develop::apply(&mut p.fill, d);
+            }
+            if let Some(lut) = &tone {
+                for px in p.fill.pixels_mut() {
+                    for c in 0..3 {
+                        px[c] = lut[c][px[c] as usize];
+                    }
+                }
+            }
+            colour_pass(&mut p.fill, s);
+            crate::develop::apply_colour(&mut p.fill, &s.dev);
+            p
+        });
+        moves.apply(&mut out, alpha.as_mut(), bg.as_ref());
     }
     crate::develop::effects(&mut out, &s.dev);
     Some(Rendered { rgb: out, alpha })
@@ -4090,6 +4108,30 @@ mod tests {
     }
 
     #[test]
+    fn each_face_gets_its_own_settings() {
+        // Two faces of the same patchy skin side by side: the photo asks for strong skin work,
+        // the left face (a person left alone) gets none, the right one the photo's.
+        let (one, _) = patchy_face();
+        let mut img = RgbImage::new(800, 400);
+        image::imageops::overlay(&mut img, &one, 0, 0);
+        image::imageops::overlay(&mut img, &one, 400, 0);
+        let face = |dx: f32| RawFace { x: 140.0 + dx, y: 130.0, w: 120.0, h: 140.0, score: 0.9, lm: [(170.0 + dx, 180.0), (230.0 + dx, 180.0), (200.0 + dx, 210.0), (175.0 + dx, 240.0), (225.0 + dx, 240.0)] };
+        let faces = [face(0.0), face(400.0)];
+        let mut s = Settings { smooth: 100.0, dodge_burn: 100.0, skin_light: 60.0, ..Default::default() };
+        let alike = render(&img, &faces, &[], &[], None, &s, None).rgb;
+        s.per_face = Some(std::sync::Arc::new(vec![Settings::default(), s.clone()]));
+        let r = render(&img, &faces, &[], &[], None, &s, None).rgb;
+        let changed = |a: &RgbImage, x0: u32| (x0..x0 + 400).flat_map(|x| (0..400).map(move |y| (x, y))).filter(|&(x, y)| a.get_pixel(x, y) != img.get_pixel(x, y)).count();
+        assert_eq!(changed(&r, 0), 0, "the face left alone is untouched");
+        assert!(changed(&r, 400) > 5000, "the other face is retouched: {}", changed(&r, 400));
+        // The right face comes out as it does when every face has the photo's settings.
+        assert!((400..800).all(|x| (0..400).all(|y| r.get_pixel(x, y) == alike.get_pixel(x, y))));
+        // A face past the end of the list keeps the photo's settings.
+        assert!(std::ptr::eq(s.face(5), &s));
+        assert!(s.any(|x| x.smooth == 0.0) && !s.any(|x| x.glow > 0.0));
+    }
+
+    #[test]
     fn push_leaves_no_tear_at_its_rim() {
         // A ramp of 1 level per pixel: a push that stopped dead at its rim would show as a jump
         // of about the push (6 levels) between two neighbours.
@@ -4105,5 +4147,127 @@ mod tests {
         assert!(worst <= 2, "neighbours differ by {worst}");
         // And it does move things: the middle now shows what was 6 px to its left.
         assert!((img.get_pixel(100, 100)[0] as i32 - (30 + 94)).abs() <= 1);
+    }
+
+    /// A person (a warm torso 48 px wide, soft at its edges) in front of thin vertical stripes
+    /// (door frames, tiles): the background a squeeze used to bend. Returns the photo, the
+    /// person mask and the moves: the waist squeezed from both sides.
+    fn striped_scene() -> (RgbImage, Plane, Reshape) {
+        let stripe = |x: u32| if (x / 6) % 2 == 0 { 70.0 } else { 190.0 };
+        let m = |x: u32, y: u32| {
+            let fx = x as f32 + 0.5;
+            let across = smoothstep(274.0, 278.0, fx) * (1.0 - smoothstep(322.0, 326.0, fx));
+            if (150..600).contains(&y) { across } else { 0.0 }
+        };
+        let mask = Plane { w: 600, h: 700, d: (0..700u32).flat_map(|y| (0..600u32).map(move |x| m(x, y))).collect() };
+        let img = RgbImage::from_fn(600, 700, |x, y| {
+            let a = m(x, y);
+            let b = stripe(x);
+            image::Rgb([200.0, 120.0, 90.0].map(|p| (p * a + b * (1.0 - a)).round() as u8))
+        });
+        let mut r = Reshape::default();
+        r.handles.push(reshape::Handle::Squeeze(Squeeze::new((300.0, 250.0), (300.0, 450.0), 57.0, 0.42, 0.0).unwrap(), vec![]));
+        r.anchors.push((300.0, 350.0));
+        (img, mask, r)
+    }
+
+    /// Fills every hole with green and counts its runs.
+    struct Green(std::sync::atomic::AtomicUsize);
+    impl Inpainter for Green {
+        fn fill(&self, rgb: &RgbImage, hole: &GrayImage) -> Option<RgbImage> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(RgbImage::from_fn(rgb.width(), rgb.height(), |x, y| if hole.get_pixel(x, y)[0] > 120 { image::Rgb([0, 255, 0]) } else { *rgb.get_pixel(x, y) }))
+        }
+    }
+
+    #[test]
+    fn only_the_person_moves_when_the_background_is_kept() {
+        let (img, mask, moves) = striped_scene();
+        let ai = Green(Default::default());
+        let pl = plate(&img, &mask, &moves, &ai, &mut PlateTiles::default(), false).expect("a plate");
+        let mut kept = img.clone();
+        moves.apply(&mut kept, None, Some(&pl));
+        let mut bent = img.clone();
+        moves.apply(&mut bent, None, None);
+        // Every pixel of pure background is exactly as shot; moved as a whole, the stripes bend.
+        let background = |x: u32, y: u32| mask.d[(y * 600 + x) as usize] == 0.0;
+        let moved = |a: &RgbImage| (0..700u32).flat_map(|y| (0..600u32).map(move |x| (x, y))).filter(|&(x, y)| background(x, y) && a.get_pixel(x, y) != img.get_pixel(x, y)).count();
+        assert_eq!(moved(&kept), 0);
+        assert!(moved(&bent) > 2000, "the stripes beside the waist bend: {}", moved(&bent));
+        // The waist is as much thinner either way, and where it was shows the plate (green).
+        let person = |a: &RgbImage| (0..600).filter(|&x| a.get_pixel(x, 350)[0] > 150 && a.get_pixel(x, 350)[1] < 150).count();
+        let (was, now, other) = (person(&img), person(&kept), person(&bent));
+        assert!(now + 8 < was && (now as i32 - other as i32).abs() <= 1, "{was} -> {now} (bent {other})");
+        let green = (0..600).filter(|&x| kept.get_pixel(x, 350).0 == [0, 255, 0]).count();
+        assert!(green >= was - now - 2 && green <= was - now + 2, "uncovered {green} of {}", was - now);
+        // Away from the squeeze nothing changed at all.
+        assert_eq!(kept.get_pixel(300, 620), img.get_pixel(300, 620));
+        assert_eq!(kept.get_pixel(300, 170), img.get_pixel(300, 170));
+    }
+
+    #[test]
+    fn the_inpainter_runs_once_per_tile_and_not_while_dragging() {
+        let (img, mask, moves) = striped_scene();
+        let ai = Green(Default::default());
+        let runs = || ai.0.load(std::sync::atomic::Ordering::SeqCst);
+        let mut tiles = PlateTiles::default();
+        // While a slider is dragged, a plate not made yet is not waited for.
+        assert!(plate(&img, &mask, &moves, &ai, &mut tiles, true).is_none());
+        assert_eq!(runs(), 0);
+        assert!(plate(&img, &mask, &moves, &ai, &mut tiles, false).is_some());
+        let made = runs();
+        assert!((1..=4).contains(&made), "{made} tiles");
+        // Then it is there at once, for a stronger squeeze too.
+        assert!(plate(&img, &mask, &moves, &ai, &mut tiles, true).is_some());
+        assert_eq!(runs(), made);
+        // Nothing moves sideways (only taller): no plate at all.
+        let tall = Reshape { stretch: vec![(200.0, 1.05)], ..Default::default() };
+        assert!(plate(&img, &mask, &tall, &ai, &mut tiles, false).is_none());
+        // A face or body the person mask missed: the whole picture moves, as it did before.
+        let (img2, _, mut moves2) = striped_scene();
+        moves2.anchors.push((20.0, 20.0));
+        let mut a = img2.clone();
+        moves2.apply(&mut a, None, plate(&img2, &mask, &moves2, &ai, &mut tiles, false).as_ref());
+        let mut b = img2.clone();
+        moves2.apply(&mut b, None, None);
+        assert!(a == b);
+    }
+
+    #[test]
+    fn a_cut_out_moves_with_the_person() {
+        let (img, mask, moves) = striped_scene();
+        let mut rgb = img.clone();
+        let mut alpha = GrayImage::from_fn(600, 700, |x, y| image::Luma([to_u8(mask.d[(y * 600 + x) as usize])]));
+        moves.apply(&mut rgb, Some(&mut alpha), None);
+        let opaque = (0..600).filter(|&x| alpha.get_pixel(x, 350)[0] > 128).count();
+        let person = (0..600).filter(|&x| rgb.get_pixel(x, 350)[0] > 150 && rgb.get_pixel(x, 350)[1] < 150).count();
+        assert!(opaque < 42 && (opaque as i32 - person as i32).abs() <= 2, "transparency {opaque}, person {person}");
+    }
+
+    #[test]
+    fn moves_made_together_match_moves_made_one_after_another() {
+        // A smooth picture, two overlapping squeezes and a push: sampled once, it comes out as
+        // the steps one after another did (they only blurred it a little more each time).
+        let img = RgbImage::from_fn(400, 400, |x, y| {
+            let v = 128.0 + 60.0 * ((x as f32) / 23.0).sin() * ((y as f32) / 31.0).cos();
+            image::Rgb([v as u8, (v * 0.8) as u8, 255 - v as u8])
+        });
+        let make = || {
+            vec![
+                reshape::Handle::Squeeze(Squeeze::new((200.0, 100.0), (200.0, 300.0), 90.0, 0.42, 0.0).unwrap(), vec![]),
+                reshape::Handle::Squeeze(Squeeze::new((150.0, 150.0), (250.0, 250.0), 60.0, 0.6, 1.0).unwrap(), vec![]),
+                reshape::Handle::Push { c: (220.0, 200.0), m: (-6.0, 3.0), rr: 70.0 },
+            ]
+        };
+        let mut together = img.clone();
+        Reshape { handles: make(), ..Default::default() }.apply(&mut together, None, None);
+        let mut steps = img.clone();
+        for h in make() {
+            Reshape { handles: vec![h], ..Default::default() }.apply(&mut steps, None, None);
+        }
+        let diff: Vec<i32> = together.as_raw().iter().zip(steps.as_raw()).map(|(a, b)| (*a as i32 - *b as i32).abs()).collect();
+        let mean = diff.iter().sum::<i32>() as f32 / diff.len() as f32;
+        assert!(mean < 0.3 && *diff.iter().max().unwrap() <= 6, "mean {mean}, max {}", diff.iter().max().unwrap());
+        assert!(together != img);
     }
 }

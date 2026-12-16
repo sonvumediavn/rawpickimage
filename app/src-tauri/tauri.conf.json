@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "SonVu Raw Pick",
+  "productName": "Son Vu Media",
   "version": "0.1.0",
   "identifier": "vn.sonvumedia.rawpick",
   "build": {
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "SonVu Raw Pick — Lọc ảnh sự kiện",
+        "title": "Son Vu Media — Lọc ảnh sự kiện",
         "width": 1360,
         "height": 860,
         "minWidth": 960,

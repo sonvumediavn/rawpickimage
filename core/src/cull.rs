@@ -3,7 +3,7 @@
 use crate::analyze::{Analysis, CRITERIA};
 use crate::learn::{self, Profile};
 use crate::metrics;
-use crate::options::{Options, StarMode};
+use crate::options::{Options, ShootMode, StarMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -351,8 +351,185 @@ pub fn cull(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profile>
     cull_with(items, s, profile, &Learned::new(items, on))
 }
 
+/// Studio portrait: a frame this soft (best region) is rejected, under [`STUDIO_SOFT`] reviewed.
+pub const STUDIO_BLUR: f32 = 3.5;
+pub const STUDIO_SOFT: f32 = 5.0;
+/// Product: rejected under [`PRODUCT_BLUR`], reviewed under [`PRODUCT_SOFT`], and rejected when
+/// this much softer than the sharpest frame of the same angle (a slight shake).
+pub const PRODUCT_BLUR: f32 = 5.5;
+pub const PRODUCT_SOFT: f32 = 6.5;
+pub const PRODUCT_SHAKE_GAP: f32 = 1.5;
+
+impl Settings {
+    /// The settings as the kind of shoot needs them (the user's own switches stay for events).
+    pub fn for_mode(&self) -> Settings {
+        let mut s = self.clone();
+        let o = &mut s.options;
+        match o.mode {
+            ShootMode::Event => {}
+            ShootMode::Studio => {
+                // Pose and expression variants are the point: keep several of each series.
+                s.keep_per_series = s.keep_per_series.max(3);
+                o.reject_closed_eyes = false;
+                o.review_open_mouth = false;
+                o.mouth_mid_word = false;
+                o.speaker_head_up = false;
+                o.centre_facing = false;
+                o.for_post = false;
+                o.per_subject = false;
+                o.story = false;
+                o.moments = false;
+                o.cover_everyone = false;
+                // Studio light is controlled: no excuse for soft frames.
+                o.show_relative = false;
+            }
+            ShootMode::Product => {
+                s.weights = [20.0, 40.0, 20.0, 10.0, 10.0, 0.0];
+                // Same angle shot again minutes later is still the same angle.
+                s.dedupe_seconds = s.dedupe_seconds.max(300.0);
+                s.keep_per_series = s.keep_per_series.max(2);
+                o.reject_closed_eyes = false;
+                o.review_open_mouth = false;
+                o.mouth_mid_word = false;
+                o.speaker_head_up = false;
+                o.centre_facing = false;
+                o.for_post = false;
+                o.per_subject = false;
+                o.story = false;
+                o.moments = false;
+                o.key_people = false;
+                o.cover_everyone = false;
+                o.show_relative = false;
+            }
+        }
+        s
+    }
+}
+
+/// What the rules see of a photo in the given mode.
+fn mode_view(a: &Analysis, mode: ShootMode) -> Analysis {
+    let mut a = a.clone();
+    match mode {
+        ShootMode::Event => {}
+        // Closed eyes are only warned about afterwards (no cap, no reject).
+        ShootMode::Studio => a.people.closed_eyes = false,
+        // No faces at all: nothing about people counts.
+        ShootMode::Product => {
+            a.people = Default::default();
+            a.key_faces.clear();
+        }
+    }
+    a
+}
+
+/// The mode's own rules, after the common ones.
+fn mode_after(items: &[Option<&Analysis>], out: &mut [Verdict], mode: ShootMode) {
+    let demote = |v: &mut Verdict, note: String| {
+        if v.decision == Decision::Selected {
+            v.decision = Decision::Review;
+        }
+        v.notes.push(note);
+    };
+    match mode {
+        ShootMode::Event => {}
+        ShootMode::Studio => {
+            for v in out.iter_mut() {
+                let Some(a) = items[v.idx] else { continue };
+                if a.people.closed_eyes {
+                    v.notes.push("Có người nhắm mắt: chế độ Studio chỉ cảnh báo, không tự loại (có thể cố ý theo concept)".into());
+                }
+                if !v.decision.keep() {
+                    continue;
+                }
+                let sharp = a.scores.sharp;
+                if sharp < STUDIO_BLUR {
+                    v.decision = Decision::Rejected(Reason::Blurry);
+                    v.notes.push("Studio cần nét: ảnh mềm, chi tiết tóc và trang phục không rõ".into());
+                } else if a.people.faces.iter().any(|f| f.main && f.soft_eyes()) {
+                    demote(v, "Mắt chưa nét (nét rơi vào tóc, tai hoặc phía sau): Studio cần nét ở mắt, để bạn xem lại".into());
+                } else if sharp < STUDIO_SOFT {
+                    demote(v, "Độ nét chưa đủ cho ảnh studio (tóc, chất liệu trang phục): để bạn xem lại".into());
+                }
+            }
+        }
+        ShootMode::Product => {
+            // The sharpest frame of each angle sets the bar for the others.
+            let mut best: HashMap<usize, f32> = HashMap::new();
+            for v in out.iter() {
+                if let (Some(sr), Some(a)) = (v.series, items[v.idx]) {
+                    let e = best.entry(sr).or_insert(0.0);
+                    *e = e.max(a.scores.sharp);
+                }
+            }
+            for v in out.iter_mut() {
+                let Some(a) = items[v.idx] else { continue };
+                if v.decision == Decision::Rejected(Reason::Broken) {
+                    continue;
+                }
+                let sharp = a.scores.sharp;
+                let top = v.series.and_then(|sr| best.get(&sr)).copied().unwrap_or(sharp);
+                if sharp < PRODUCT_BLUR {
+                    v.decision = Decision::Rejected(Reason::Blurry);
+                    v.notes.push("Sản phẩm cần nét toàn bề mặt: ảnh rung hoặc lệch nét".into());
+                } else if sharp + PRODUCT_SHAKE_GAP < top {
+                    v.decision = Decision::Rejected(Reason::Blurry);
+                    v.notes.push(format!("Kém nét hơn hẳn tấm cùng góc ({sharp:.1} so với {top:.1}): có thể rung nhẹ"));
+                } else if sharp < PRODUCT_SOFT && v.decision.keep() {
+                    demote(v, "Độ nét chưa đạt chuẩn ảnh sản phẩm: để bạn xem lại".into());
+                }
+            }
+        }
+    }
+}
+
 /// [`cull`] with the profile's opinions worked out beforehand.
 pub fn cull_with(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profile>, learned: &Learned) -> Vec<Verdict> {
+    let mode = s.options.mode;
+    if mode == ShootMode::Event {
+        return cull_rules(items, s, profile, learned);
+    }
+    let mut adj = s.for_mode();
+    // The mode's rules judge the AI's own picks; «AI tự chọn» off is applied after them.
+    let ai_pick = adj.options.ai_pick;
+    adj.options.ai_pick = true;
+    let owned: Vec<Option<Analysis>> = items.iter().map(|a| a.map(|a| mode_view(a, mode))).collect();
+    let refs: Vec<Option<&Analysis>> = owned.iter().map(Option::as_ref).collect();
+    let mut out = cull_rules(&refs, &adj, profile, learned);
+    // Sơn's camera stars decided these: the mode's rules leave them alone.
+    let mine = camera_decided(items, &adj.options);
+    let kept: Vec<Decision> = out.iter().map(|v| v.decision).collect();
+    mode_after(items, &mut out, mode);
+    for v in &mut out {
+        if mine[v.idx] {
+            v.decision = kept[v.idx];
+        }
+        v.ai_decision = v.decision;
+        if !ai_pick && !mine[v.idx] && v.decision != Decision::Rejected(Reason::Broken) {
+            v.decision = Decision::Review;
+        }
+    }
+    out
+}
+
+/// Whether the camera stars alone decide each photo (as in [`cull_rules`]): not starred while
+/// only starred photos count, or starred while stars pick.
+fn camera_decided(items: &[Option<&Analysis>], o: &Options) -> Vec<bool> {
+    let ok: Vec<&Analysis> = items.iter().flatten().copied().collect();
+    let all_locked = ok.len() >= 5 && ok.iter().all(|a| a.protected);
+    let min_stars = o.min_stars.max(1);
+    items
+        .iter()
+        .map(|a| match a {
+            Some(a) if o.stars != StarMode::Off => {
+                let starred = a.stars >= min_stars || (a.protected && !all_locked);
+                !starred || o.stars == StarMode::Pick
+            }
+            _ => false,
+        })
+        .collect()
+}
+
+fn cull_rules(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profile>, learned: &Learned) -> Vec<Verdict> {
     let o = &s.options;
     let fix = o.fix_instead_of_reject;
     let ranker = profile.filter(|_| o.use_learned);
@@ -1428,6 +1605,58 @@ mod tests {
         a.exposure.mean = 118.0;
         a.signature = Signature { bits, colors: vec![100; 192], aspect: 1.5 };
         a
+    }
+
+    #[test]
+    fn shoot_modes_judge_their_own_way() {
+        let good = photo("a", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 1);
+        let mut eyes = photo("c", 200.0, [9.0, 9.0, 8.0, 8.0, 9.0], 3);
+        eyes.people.closed_eyes = true;
+        eyes.scores.people = Some(3.0);
+        let soft = photo("d", 400.0, [9.0, 5.2, 8.0, 8.0, 9.0], 4);
+        let items = vec![Some(&good), Some(&eyes), Some(&soft)];
+        let mut s = classic();
+        // Events: closed eyes out.
+        assert_eq!(cull(&items, &s, None)[1].decision, Decision::Rejected(Reason::ClosedEyes));
+        // Studio: closed eyes only warned, never rejected for them.
+        s.options.mode = ShootMode::Studio;
+        let v = cull(&items, &s, None);
+        assert_ne!(v[1].decision, Decision::Rejected(Reason::ClosedEyes));
+        assert!(v[1].notes.iter().any(|n| n.contains("chỉ cảnh báo")), "{:?}", v[1].notes);
+        assert_eq!(v[0].decision, Decision::Selected);
+        // Product: faces ignored, a frame softer than product sharpness rejected.
+        s.options.mode = ShootMode::Product;
+        let v = cull(&items, &s, None);
+        assert_eq!(v[0].decision, Decision::Selected);
+        assert_ne!(v[1].decision, Decision::Rejected(Reason::ClosedEyes));
+        assert_eq!(v[2].decision, Decision::Rejected(Reason::Blurry));
+        // Same angle shot twice: the clearly softer frame is a shake.
+        let a = photo("p1", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 7);
+        let b = photo("p2", 60.0, [9.0, 7.0, 8.0, 8.0, 9.0], 7);
+        let v = cull(&[Some(&a), Some(&b)], &s, None);
+        assert_eq!(v[0].series, v[1].series, "same angle");
+        assert_eq!(v[1].decision, Decision::Rejected(Reason::Blurry), "{:?}", v[1].notes);
+    }
+
+    #[test]
+    fn shoot_modes_keep_camera_stars_and_ai_opinion() {
+        // A soft product shot Sơn starred on the camera, with stars picking: still chosen.
+        let mut soft = photo("p", 0.0, [9.0, 4.0, 8.0, 8.0, 9.0], 1);
+        soft.stars = 3;
+        let good = photo("q", 400.0, [9.0, 9.0, 8.0, 8.0, 9.0], 0xF0F0);
+        let mut s = classic();
+        s.options.mode = ShootMode::Product;
+        s.options.stars = StarMode::Pick;
+        let v = cull(&[Some(&soft), Some(&good)], &s, None);
+        assert_eq!(v[0].decision, Decision::Selected, "{:?}", v[0].notes);
+        // «AI tự chọn» off: everything waits for Sơn, but the AI's opinion is still shown.
+        s.options.stars = StarMode::Off;
+        s.options.ai_pick = false;
+        let v = cull(&[Some(&soft), Some(&good)], &s, None);
+        assert_eq!(v[0].decision, Decision::Review);
+        assert_eq!(v[0].ai_decision, Decision::Rejected(Reason::Blurry));
+        assert_eq!(v[1].decision, Decision::Review);
+        assert_eq!(v[1].ai_decision, Decision::Selected);
     }
 
     #[test]
