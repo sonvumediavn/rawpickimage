@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
         let mut s2 = s.clone();
         s2.smooth = (s.smooth + 20.0).min(100.0);
         let t = Instant::now();
-        let _ = retouch::render_staged(&img, staged.clone(), &faces, &extras, &bodies, person.as_ref(), &s2);
+        let _ = retouch::render_staged(&img, staged.clone(), &faces, &extras, &bodies, person.as_ref(), None, &s2);
         eprintln!("other slider, full size {:?}", t.elapsed());
         let small = rawpick_core::metrics::resize_long(&img, 800);
         let f = small.width() as f32 / img.width() as f32;
@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
         let sb: Vec<_> = bodies.iter().map(|b| b.scaled(f)).collect();
         let t = Instant::now();
         let st = rawpick_core::metrics::resize(&staged, small.width(), small.height());
-        let d = retouch::render_staged(&small, st, &sf, &sx, &sb, sp.as_ref(), &s2);
+        let d = retouch::render_staged(&small, st, &sf, &sx, &sb, sp.as_ref(), None, &s2);
         eprintln!("other slider, quick preview {:?}", t.elapsed());
         d.rgb.save(format!("{}.draft.png", a[2]))?;
     }

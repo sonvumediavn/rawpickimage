@@ -18,6 +18,11 @@ use image::{GrayImage, RgbImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+mod plate;
+mod reshape;
+pub use plate::{plate, Plate, PlateTiles};
+pub use reshape::Reshape;
+
 /// What to do with the background.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -105,6 +110,9 @@ pub struct Settings {
     pub slim_legs: f32,
     pub height: f32,
     pub long_legs: f32,
+    /// Giữ phông nền khi nắn: only the person moves, the background stays as shot (the person
+    /// mask and the inpainter's background plate); off, the background beside them bends along.
+    pub keep_bg: bool,
     /// Chỉnh tóc (needs the person mask).
     pub hair_smooth: f32,
     pub hair_flyaway: f32,
@@ -195,6 +203,7 @@ impl Default for Settings {
             slim_legs: 0.0,
             height: 0.0,
             long_legs: 0.0,
+            keep_bg: true,
             hair_smooth: 0.0,
             hair_flyaway: 0.0,
             denoise: 0.0,
@@ -283,12 +292,17 @@ impl Settings {
             || self.skin_texture != 0.0
     }
 
-    fn face_shape(&self) -> bool {
+    pub fn face_shape(&self) -> bool {
         [self.body_auto, self.slim_left, self.slim_right, self.temples_left, self.temples_right, self.cheek_left, self.cheek_right, self.chin_left, self.chin_right, self.face_smooth].iter().any(|v| *v > 0.0)
     }
 
     pub fn needs_body(&self) -> bool {
         [self.body_auto, self.slim_neck, self.slim_arms, self.slim_waist, self.slim_legs, self.height, self.long_legs].iter().any(|v| *v > 0.0)
+    }
+
+    /// Whether the face or the body is pushed or squeezed (taller and longer legs only stretch).
+    pub fn moves_shape(&self) -> bool {
+        self.face_shape() || [self.slim_neck, self.slim_arms, self.slim_waist, self.slim_legs].iter().any(|v| *v > 0.0)
     }
 
     pub fn needs_hair(&self) -> bool {
@@ -2775,48 +2789,6 @@ pub fn push(img: &mut RgbImage, c: (f32, f32), m: (f32, f32), rr: f32) {
     }
 }
 
-/// Face shape: thinner jaw, fuller temples, narrower cheekbones and chin, smoother jaw line.
-/// Left / right are as seen in the picture.
-fn reshape_face(img: &mut RgbImage, g: &FaceGeo, s: &Settings) {
-    let mm = g.mouth_mid();
-    let a = |v: f32| (v / 100.0).clamp(0.0, 1.0);
-    // side −1 is toward eyes[0]; which side of the picture that is depends on the pose.
-    let e0_left = g.eyes[0].0 <= g.eyes[1].0;
-    let pick = |l: f32, r: f32, side: f32| if (side < 0.0) == e0_left { a(l) } else { a(r) };
-    let ed = g.ed;
-    for side in [-1.0f32, 1.0] {
-        let eye = if side < 0.0 { g.eyes[0] } else { g.eyes[1] };
-        let inward = (-g.ux.0 * side, -g.ux.1 * side);
-        // A face turned away shows less of one side: push that side less.
-        let seen = (((eye.0 - g.nose.0).powi(2) + (eye.1 - g.nose.1).powi(2)).sqrt() / (0.55 * ed)).clamp(0.3, 1.0);
-        let mv = |k: f32, push_ed: f32| (inward.0 * push_ed * ed * k * seen, inward.1 * push_ed * ed * k * seen);
-        // «Tự nắn dáng» gives a little of the slimming and the smoother jaw line by itself.
-        let auto = a(s.body_auto);
-        let slim = pick(s.slim_left, s.slim_right, side).max(0.85 * auto);
-        if slim > 0.0 {
-            push(img, g.at(mm, side * 0.98, -0.05), mv(slim, 0.09), 0.8 * ed);
-            push(img, g.at(mm, side * 0.72, -0.62), mv(slim, 0.07), 0.62 * ed);
-        }
-        let tp = pick(s.temples_left, s.temples_right, side);
-        if tp > 0.0 {
-            push(img, g.at(eye, side * 0.55, 0.55), mv(tp, -0.045), 0.5 * ed);
-        }
-        let ck = pick(s.cheek_left, s.cheek_right, side);
-        if ck > 0.0 {
-            push(img, g.at(eye, side * 0.62, -0.38), mv(ck, 0.05), 0.5 * ed);
-        }
-        let cn = pick(s.chin_left, s.chin_right, side);
-        if cn > 0.0 {
-            push(img, g.at(mm, side * 0.32, -0.78), mv(cn, 0.05), 0.45 * ed);
-        }
-        let fs = a(s.face_smooth).max(0.65 * auto);
-        if fs > 0.0 {
-            push(img, g.at(mm, side * 0.9, -0.35), mv(fs, 0.05), 0.55 * ed);
-            push(img, g.at(mm, side * 0.55, -0.75), mv(fs, 0.05), 0.5 * ed);
-        }
-    }
-}
-
 fn sample(img: &RgbImage, x: f32, y: f32) -> image::Rgb<u8> {
     let (w, h) = (img.width() as f32, img.height() as f32);
     let x = x.clamp(0.0, w - 1.0);
@@ -2920,6 +2892,11 @@ impl Squeeze {
         (self.n.0 * m, self.n.1 * m)
     }
 
+    /// The most it moves anything: d · (1 − (d/rr)²)² peaks at 0.286 rr.
+    fn reach(&self) -> f32 {
+        0.3 * self.k * self.rr
+    }
+
     /// The box it can move, in picture pixels: [x0, y0, x1, y1].
     fn bounds(&self) -> [f32; 4] {
         let b = (self.a.0 + self.u.0 * self.len, self.a.1 + self.u.1 * self.len);
@@ -2934,6 +2911,7 @@ impl Squeeze {
 /// over a band five times as wide as the two differ, so what lies around the limb (the
 /// background beside an arm, the gap to the waist) is drawn out gently, never smeared (a
 /// narrow band left a smeared shelf beside a forearm).
+#[derive(Clone)]
 struct Keep {
     a: (f32, f32),
     b: (f32, f32),
@@ -2971,36 +2949,6 @@ fn squeeze_off(sq: &Squeeze, keep: &[Keep], q: (f32, f32)) -> (f32, f32) {
     o
 }
 
-fn squeeze(img: &mut RgbImage, sq: &Squeeze, keep: &[Keep]) {
-    let (w, h) = (img.width() as f32, img.height() as f32);
-    let mut bx = sq.bounds();
-    for kp in keep {
-        // A kept limb moves with the squeeze wherever it is, inside the box or not. The most a
-        // squeeze moves anything is under 0.3·k·rr (outside its box it moves nothing).
-        let pad = kp.r + kp.band(0.3 * sq.k * sq.rr) + 2.0;
-        bx = [bx[0].min(kp.a.0.min(kp.b.0) - pad), bx[1].min(kp.a.1.min(kp.b.1) - pad), bx[2].max(kp.a.0.max(kp.b.0) + pad), bx[3].max(kp.a.1.max(kp.b.1) + pad)];
-    }
-    let (x0, y0) = (bx[0].max(0.0) as u32, bx[1].max(0.0) as u32);
-    let (x1, y1) = ((bx[2] + 1.0).min(w).max(0.0) as u32, (bx[3] + 1.0).min(h).max(0.0) as u32);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let cur = image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
-    let stride = img.width() as usize * 3;
-    let buf: &mut [u8] = img;
-    buf.par_chunks_mut(stride).enumerate().skip(y0 as usize).take((y1 - y0) as usize).for_each(|(y, row)| {
-        for x in x0..x1 {
-            let q = (x as f32 + 0.5, y as f32 + 0.5);
-            let o = squeeze_off(sq, keep, q);
-            if o.0.abs() < 1e-3 && o.1.abs() < 1e-3 {
-                continue;
-            }
-            let p = sample(&cur, q.0 + o.0 - 0.5 - x0 as f32, q.1 + o.1 - 0.5 - y0 as f32);
-            row[x as usize * 3..x as usize * 3 + 3].copy_from_slice(&p.0);
-        }
-    });
-}
-
 /// Stretch everything below `top` taller by `f` (the bottom edge goes out of the frame).
 fn stretch_down(img: &mut RgbImage, top: f32, f: f32) {
     if f <= 1.0 {
@@ -3017,126 +2965,13 @@ fn stretch_down(img: &mut RgbImage, top: f32, f: f32) {
     }
 }
 
-/// Body shape from the pose landmarks: neck, arms, waist, legs thinner; taller, longer legs.
+/// Body shape from the pose landmarks, applied at once (the render keeps it with the face's
+/// moves in one `Reshape`).
+#[cfg(test)]
 fn reshape_body(img: &mut RgbImage, sk: &crate::pose::Skeleton, s: &Settings) {
-    use crate::pose::*;
-    let (w, h) = (img.width() as f32, img.height() as f32);
-    let p = |i: usize| sk.pts.get(i).copied().filter(|q| q.vis > 0.5 && q.x >= 0.0 && q.y >= 0.0 && q.x < w && q.y < h).map(|q| (q.x, q.y));
-    let a = |v: f32| (v / 100.0).clamp(0.0, 1.0);
-    let auto = a(s.body_auto);
-    let amt = |v: f32, share: f32| (a(v) + auto * share).min(1.0);
-    let (Some(ls), Some(rs)) = (p(L_SHOULDER), p(R_SHOULDER)) else { return };
-    let sw = ((ls.0 - rs.0).powi(2) + (ls.1 - rs.1).powi(2)).sqrt();
-    if sw < 20.0 {
-        return;
-    }
-    let mid = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-    let sm = mid(ls, rs, 0.5);
-    let hips = (p(L_HIP), p(R_HIP));
-    let hm = match hips {
-        (Some(lh), Some(rh)) => Some(mid(lh, rh, 0.5)),
-        _ => None,
-    };
-    // The arms as the pose has them: shoulder, elbow, wrist (each as far as it is seen).
-    let mut arms: Vec<[Option<(f32, f32)>; 3]> = [(L_SHOULDER, L_ELBOW, L_WRIST), (R_SHOULDER, R_ELBOW, R_WRIST)].iter().map(|&(a1, b1, c1)| [p(a1), p(b1), p(c1)]).collect();
-    // An arm kept whole: upper arm and forearm, as thick as an arm is for these shoulders.
-    let kept = |arms: &Vec<[Option<(f32, f32)>; 3]>| -> Vec<Keep> {
-        let mut v = vec![];
-        for arm in arms {
-            if let (Some(a1), Some(b1)) = (arm[0], arm[1]) {
-                v.push(Keep { a: mid(a1, b1, 0.15), b: b1, r: 0.2 * sw });
-                if let Some(c1) = arm[2] {
-                    v.push(Keep { a: b1, b: c1, r: 0.17 * sw });
-                }
-            }
-        }
-        v
-    };
-    // At 100 an arm or the waist comes out about a fifth thinner at its edge, the neck and
-    // legs a little less; «Tự nắn dáng» at 100 gives that everywhere at once, from the legs to
-    // the face (the face in `reshape_face`). The background beside the body bends smoothly.
-    let k = amt(s.slim_neck, 0.75);
-    if k > 0.0 {
-        if let Some(nose) = p(NOSE) {
-            if let Some(sq) = Squeeze::new(mid(sm, nose, 0.05), mid(sm, nose, 0.6), 0.36 * sw, 0.42 * k, 0.0) {
-                squeeze(img, &sq, &[]);
-            }
-        }
-    }
-    // The waist first, both sides, with the arms carried along whole: a squeeze stretches what
-    // lies just beyond the contour it pulls in, and an arm hanging there came out wider (the
-    // waist slimmer, the arm «forgotten»).
-    let k = amt(s.slim_waist, 1.0);
-    if let (true, (Some(lh), Some(rh)), Some(hm)) = (k > 0.0, hips, hm) {
-        let hw = ((lh.0 - rh.0).powi(2) + (lh.1 - rh.1).powi(2)).sqrt();
-        if let Some(sq) = Squeeze::new(mid(sm, hm, 0.35), mid(sm, hm, 1.05), 0.95 * sw.max(hw), 0.42 * k, 0.0) {
-            squeeze(img, &sq, &kept(&arms));
-            // The arms are where the squeeze carried them.
-            for arm in arms.iter_mut() {
-                for q in arm.iter_mut().flatten() {
-                    let o = sq.off(*q);
-                    *q = (q.0 - o.0, q.1 - o.1);
-                }
-            }
-        }
-    }
-    // Then each arm from its outer side (the side away from the body), upper arm and forearm.
-    let k = amt(s.slim_arms, 1.0);
-    if k > 0.0 {
-        for arm in &arms {
-            if let (Some(a1), Some(b1)) = (arm[0], arm[1]) {
-                let (ua, ub) = (mid(a1, b1, 0.1), b1);
-                if let Some(sq) = Squeeze::new(ua, ub, 0.36 * sw, 0.62 * k, Squeeze::away_from(ua, ub, hm.map_or(sm, |h| mid(sm, h, 0.5)))) {
-                    squeeze(img, &sq, &[]);
-                }
-                if let Some(c1) = arm[2] {
-                    let (fa, fb) = (b1, mid(b1, c1, 0.85));
-                    if let Some(sq) = Squeeze::new(fa, fb, 0.28 * sw, 0.5 * k, Squeeze::away_from(fa, fb, hm.map_or(sm, |h| mid(sm, h, 0.5)))) {
-                        squeeze(img, &sq, &[]);
-                    }
-                }
-            }
-        }
-    }
-    // The legs from their outer side too (the other leg is not pushed out), the arms and hands
-    // beside them kept whole.
-    let k = amt(s.slim_legs, 1.0);
-    if let (true, Some(hm)) = (k > 0.0, hm) {
-        let keep = kept(&arms);
-        for (hp, kn, an) in [(L_HIP, L_KNEE, L_ANKLE), (R_HIP, R_KNEE, R_ANKLE)] {
-            if let (Some(a1), Some(b1)) = (p(hp), p(kn)) {
-                if let Some(sq) = Squeeze::new(a1, b1, 0.4 * sw, 0.5 * k, Squeeze::away_from(a1, b1, hm)) {
-                    squeeze(img, &sq, &keep);
-                }
-                if let Some(c1) = p(an) {
-                    if let Some(sq) = Squeeze::new(b1, c1, 0.3 * sw, 0.4 * k, Squeeze::away_from(b1, c1, hm)) {
-                        squeeze(img, &sq, &keep);
-                    }
-                }
-            }
-        }
-    }
-    // Taller and longer legs stretch the picture below a line, so its bottom goes out of the
-    // frame. With the feet in the picture, never so far that they leave it; «Tự nắn dáng» only
-    // stretches when they are (on a half-length shot it would only make a longer body).
-    let feet = [L_ANKLE, R_ANKLE, L_FOOT, R_FOOT].iter().filter_map(|&i| p(i)).map(|q| q.1).reduce(f32::max);
-    let feet = feet.map(|y| y + 0.015 * h);
-    let share = |v: f32, sh: f32| (a(v) + if feet.is_some() { auto * sh } else { 0.0 }).min(1.0);
-    let room = |top: f32, feet: Option<f32>| feet.map_or(f32::MAX, |fy| ((h - 2.0 - top) / (fy - top).max(1.0)).max(1.0));
-    let mut feet = feet;
-    let mut f1 = 1.0;
-    let k = share(s.height, 0.5);
-    if k > 0.0 {
-        f1 = (1.0 + 0.08 * k).min(room(sm.1, feet));
-        stretch_down(img, sm.1, f1);
-        feet = feet.map(|y| sm.1 + (y - sm.1) * f1);
-    }
-    let k = share(s.long_legs, 0.6);
-    if let (true, (Some(lh), Some(rh))) = (k > 0.0, hips) {
-        // The hips came down with the stretch above.
-        let top = sm.1 + ((lh.1 + rh.1) / 2.0 - sm.1) * f1;
-        stretch_down(img, top, (1.0 + 0.12 * k).min(room(top, feet)));
-    }
+    let mut r = Reshape::default();
+    reshape::body_moves(&mut r, sk, s, img.width() as f32, img.height() as f32);
+    r.apply(img, None, None);
 }
 
 /// Hair around one face: smoother, and stray strands against the background taken away.
@@ -3366,10 +3201,41 @@ pub fn ai_skin_pass(filled: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], 
     out
 }
 
+/// Whether reshaping `s` asks for keeps the background as shot: the person mask and the
+/// inpainter's background plate are needed for it (see `plate`).
+pub fn keeps_background(s: &Settings) -> bool {
+    s.keep_bg && s.background == Background::Keep && s.any(|x| x.moves_shape())
+}
+
+/// Every face and body move of `s` on a picture of `w` × `h` (faces first, in their order, then
+/// the body of the surest skeleton, with the settings of the face it carries).
+pub fn reshape_of(w: u32, h: u32, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], s: &Settings) -> Reshape {
+    let mut r = Reshape::default();
+    if s.any(|x| x.face_shape()) {
+        for g in face_geos(faces, extras) {
+            let fs = s.face(g.fi);
+            if fs.face_shape() {
+                reshape::face_moves(&mut r, &g, fs);
+            }
+        }
+    }
+    if s.any(|x| x.needs_body()) {
+        if let Some(sk) = bodies.iter().max_by(|a, b| a.conf.partial_cmp(&b.conf).unwrap_or(std::cmp::Ordering::Equal)) {
+            // The body gets the settings of the face it carries.
+            let bs = body_face(sk, faces).map(|i| s.face(i)).unwrap_or(s);
+            if bs.needs_body() {
+                reshape::body_moves(&mut r, sk, bs, w as f32, h as f32);
+            }
+        }
+    }
+    r
+}
+
 /// Apply `s` to `img`. `faces` are in `img` pixels; `person` is the person mask at `img` size
 /// (only needed for a background change).
 /// `extras[i]` is what else is known about `faces[i]` (mesh, skin map); may be shorter.
-/// `ai` fills blemishes and moles when given (else they are blended away from the skin around).
+/// `ai` fills blemishes and moles when given (else they are blended away from the skin around),
+/// and with `person` the background behind a reshaped person.
 pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, ai: Option<&dyn Inpainter>) -> Rendered {
     let staged = match ai {
         Some(ai) => {
@@ -3378,19 +3244,28 @@ pub fn render(img: &RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &
         }
         None => img.clone(),
     };
-    render_staged(img, staged, faces, extras, bodies, person, s)
+    let bg = match (ai, person) {
+        (Some(ai), Some(pm)) if keeps_background(s) => {
+            let moves = reshape_of(img.width(), img.height(), faces, extras, bodies, s);
+            plate(img, pm, &moves, ai, &mut PlateTiles::default(), false)
+        }
+        _ => None,
+    };
+    render_staged(img, staged, faces, extras, bodies, person, bg.as_ref(), s)
 }
 
 /// The rest of an edit, after the AI parts: `staged` is what `ai_skin_pass` gave (or `img`
-/// itself without the AI), `img` the untouched picture.
-pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings) -> Rendered {
-    render_staged_or_stop(img, staged, faces, extras, bodies, person, s, &|| false).expect("never stopped")
+/// itself without the AI), `img` the untouched picture. `plate`: the background behind the
+/// people (made from `img`), for reshaping that keeps the background as shot.
+#[allow(clippy::too_many_arguments)]
+pub fn render_staged(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, plate: Option<&Plate>, s: &Settings) -> Rendered {
+    render_staged_or_stop(img, staged, faces, extras, bodies, person, plate, s, &|| false).expect("never stopped")
 }
 
 /// [`render_staged`] that gives up between its steps (None) once `stop` says so: a big render
 /// nobody waits for any more frees the processor for the next one.
 #[allow(clippy::too_many_arguments)]
-pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, s: &Settings, stop: &dyn Fn() -> bool) -> Option<Rendered> {
+pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace], extras: &[FaceExtra], bodies: &[crate::pose::Skeleton], person: Option<&Plane>, plate: Option<&Plate>, s: &Settings, stop: &dyn Fn() -> bool) -> Option<Rendered> {
     let person = person_at(img, person);
     let mut out = staged;
     if stop() {
@@ -3423,6 +3298,7 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
     }
     // A colour match from one sample photo: worked out from this photo's own colours, then skin
     // moved on its own toward the sample's skin.
+    let mut matched = None;
     if let Some(style) = &s.style {
         let amount = (s.look_amount / 100.0).clamp(0.0, 1.0);
         let cover = SkinCover::new(geos.iter().filter_map(|g| g.parse.as_deref()));
@@ -3455,9 +3331,10 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
                 crate::develop::pull_skin(&mut out, style, now, amount, |x, y| c.at(x, y));
             }
         }
+        matched = Some(d);
     }
-    if !s.tone_is_identity() {
-        let lut = tone_luts(img, s);
+    let tone = (!s.tone_is_identity()).then(|| tone_luts(img, s));
+    if let Some(lut) = &tone {
         for p in out.pixels_mut() {
             for c in 0..3 {
                 p[c] = lut[c][p[c] as usize];
@@ -3494,31 +3371,43 @@ pub fn render_staged_or_stop(img: &RgbImage, staged: RgbImage, faces: &[RawFace]
             if let (true, Some(pm)) = (s.needs_hair(), person) {
                 retouch_hair(&mut out, &g, pm, s);
             }
-            if s.face_shape() {
-                reshape_face(&mut out, &g, s);
-            }
         }
     }
     if stop() {
         return None;
     }
-    // Body last: it moves pixels, the person mask no longer fits after it, so the background
-    // goes first when both are asked.
-    let alpha = match person {
+    // The background before the moves: they carry the person (and a cut-out's edge) along.
+    let mut alpha = match person {
         Some(a) if s.needs_mask() => apply_background(&mut out, a, s),
         _ => None,
     };
-    if s.any(|x| x.needs_body()) {
-        if let Some(sk) = bodies.iter().max_by(|a, b| a.conf.partial_cmp(&b.conf).unwrap_or(std::cmp::Ordering::Equal)) {
-            if stop() {
-                return None;
-            }
-            // The body gets the settings of the face it carries.
-            let bs = body_face(sk, faces).map(|i| s.face(i)).unwrap_or(s);
-            if bs.needs_body() {
-                reshape_body(&mut out, sk, bs);
-            }
+    // Face and body moves last, all at once. With the background kept, the plate behind the
+    // people goes through the same colour steps first (not the skin ones: it is background).
+    let moves = reshape_of(img.width(), img.height(), faces, extras, bodies, s);
+    if !moves.is_empty() {
+        if stop() {
+            return None;
         }
+        let bg = plate.filter(|p| keeps_background(s) && moves.moves() && p.x0 + p.mask.width() <= img.width() && p.y0 + p.mask.height() <= img.height()).map(|p| {
+            let mut p = p.clone();
+            if let Some(l) = &s.lut {
+                l.apply(&mut p.fill, s.look_amount / 100.0);
+            }
+            if let Some(d) = &matched {
+                crate::develop::apply(&mut p.fill, d);
+            }
+            if let Some(lut) = &tone {
+                for px in p.fill.pixels_mut() {
+                    for c in 0..3 {
+                        px[c] = lut[c][px[c] as usize];
+                    }
+                }
+            }
+            colour_pass(&mut p.fill, s);
+            crate::develop::apply_colour(&mut p.fill, &s.dev);
+            p
+        });
+        moves.apply(&mut out, alpha.as_mut(), bg.as_ref());
     }
     crate::develop::effects(&mut out, &s.dev);
     Some(Rendered { rgb: out, alpha })
@@ -4169,5 +4058,127 @@ mod tests {
         assert!(worst <= 2, "neighbours differ by {worst}");
         // And it does move things: the middle now shows what was 6 px to its left.
         assert!((img.get_pixel(100, 100)[0] as i32 - (30 + 94)).abs() <= 1);
+    }
+
+    /// A person (a warm torso 48 px wide, soft at its edges) in front of thin vertical stripes
+    /// (door frames, tiles): the background a squeeze used to bend. Returns the photo, the
+    /// person mask and the moves: the waist squeezed from both sides.
+    fn striped_scene() -> (RgbImage, Plane, Reshape) {
+        let stripe = |x: u32| if (x / 6) % 2 == 0 { 70.0 } else { 190.0 };
+        let m = |x: u32, y: u32| {
+            let fx = x as f32 + 0.5;
+            let across = smoothstep(274.0, 278.0, fx) * (1.0 - smoothstep(322.0, 326.0, fx));
+            if (150..600).contains(&y) { across } else { 0.0 }
+        };
+        let mask = Plane { w: 600, h: 700, d: (0..700u32).flat_map(|y| (0..600u32).map(move |x| m(x, y))).collect() };
+        let img = RgbImage::from_fn(600, 700, |x, y| {
+            let a = m(x, y);
+            let b = stripe(x);
+            image::Rgb([200.0, 120.0, 90.0].map(|p| (p * a + b * (1.0 - a)).round() as u8))
+        });
+        let mut r = Reshape::default();
+        r.handles.push(reshape::Handle::Squeeze(Squeeze::new((300.0, 250.0), (300.0, 450.0), 57.0, 0.42, 0.0).unwrap(), vec![]));
+        r.anchors.push((300.0, 350.0));
+        (img, mask, r)
+    }
+
+    /// Fills every hole with green and counts its runs.
+    struct Green(std::sync::atomic::AtomicUsize);
+    impl Inpainter for Green {
+        fn fill(&self, rgb: &RgbImage, hole: &GrayImage) -> Option<RgbImage> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(RgbImage::from_fn(rgb.width(), rgb.height(), |x, y| if hole.get_pixel(x, y)[0] > 120 { image::Rgb([0, 255, 0]) } else { *rgb.get_pixel(x, y) }))
+        }
+    }
+
+    #[test]
+    fn only_the_person_moves_when_the_background_is_kept() {
+        let (img, mask, moves) = striped_scene();
+        let ai = Green(Default::default());
+        let pl = plate(&img, &mask, &moves, &ai, &mut PlateTiles::default(), false).expect("a plate");
+        let mut kept = img.clone();
+        moves.apply(&mut kept, None, Some(&pl));
+        let mut bent = img.clone();
+        moves.apply(&mut bent, None, None);
+        // Every pixel of pure background is exactly as shot; moved as a whole, the stripes bend.
+        let background = |x: u32, y: u32| mask.d[(y * 600 + x) as usize] == 0.0;
+        let moved = |a: &RgbImage| (0..700u32).flat_map(|y| (0..600u32).map(move |x| (x, y))).filter(|&(x, y)| background(x, y) && a.get_pixel(x, y) != img.get_pixel(x, y)).count();
+        assert_eq!(moved(&kept), 0);
+        assert!(moved(&bent) > 2000, "the stripes beside the waist bend: {}", moved(&bent));
+        // The waist is as much thinner either way, and where it was shows the plate (green).
+        let person = |a: &RgbImage| (0..600).filter(|&x| a.get_pixel(x, 350)[0] > 150 && a.get_pixel(x, 350)[1] < 150).count();
+        let (was, now, other) = (person(&img), person(&kept), person(&bent));
+        assert!(now + 8 < was && (now as i32 - other as i32).abs() <= 1, "{was} -> {now} (bent {other})");
+        let green = (0..600).filter(|&x| kept.get_pixel(x, 350).0 == [0, 255, 0]).count();
+        assert!(green >= was - now - 2 && green <= was - now + 2, "uncovered {green} of {}", was - now);
+        // Away from the squeeze nothing changed at all.
+        assert_eq!(kept.get_pixel(300, 620), img.get_pixel(300, 620));
+        assert_eq!(kept.get_pixel(300, 170), img.get_pixel(300, 170));
+    }
+
+    #[test]
+    fn the_inpainter_runs_once_per_tile_and_not_while_dragging() {
+        let (img, mask, moves) = striped_scene();
+        let ai = Green(Default::default());
+        let runs = || ai.0.load(std::sync::atomic::Ordering::SeqCst);
+        let mut tiles = PlateTiles::default();
+        // While a slider is dragged, a plate not made yet is not waited for.
+        assert!(plate(&img, &mask, &moves, &ai, &mut tiles, true).is_none());
+        assert_eq!(runs(), 0);
+        assert!(plate(&img, &mask, &moves, &ai, &mut tiles, false).is_some());
+        let made = runs();
+        assert!((1..=4).contains(&made), "{made} tiles");
+        // Then it is there at once, for a stronger squeeze too.
+        assert!(plate(&img, &mask, &moves, &ai, &mut tiles, true).is_some());
+        assert_eq!(runs(), made);
+        // Nothing moves sideways (only taller): no plate at all.
+        let tall = Reshape { stretch: vec![(200.0, 1.05)], ..Default::default() };
+        assert!(plate(&img, &mask, &tall, &ai, &mut tiles, false).is_none());
+        // A face or body the person mask missed: the whole picture moves, as it did before.
+        let (img2, _, mut moves2) = striped_scene();
+        moves2.anchors.push((20.0, 20.0));
+        let mut a = img2.clone();
+        moves2.apply(&mut a, None, plate(&img2, &mask, &moves2, &ai, &mut tiles, false).as_ref());
+        let mut b = img2.clone();
+        moves2.apply(&mut b, None, None);
+        assert!(a == b);
+    }
+
+    #[test]
+    fn a_cut_out_moves_with_the_person() {
+        let (img, mask, moves) = striped_scene();
+        let mut rgb = img.clone();
+        let mut alpha = GrayImage::from_fn(600, 700, |x, y| image::Luma([to_u8(mask.d[(y * 600 + x) as usize])]));
+        moves.apply(&mut rgb, Some(&mut alpha), None);
+        let opaque = (0..600).filter(|&x| alpha.get_pixel(x, 350)[0] > 128).count();
+        let person = (0..600).filter(|&x| rgb.get_pixel(x, 350)[0] > 150 && rgb.get_pixel(x, 350)[1] < 150).count();
+        assert!(opaque < 42 && (opaque as i32 - person as i32).abs() <= 2, "transparency {opaque}, person {person}");
+    }
+
+    #[test]
+    fn moves_made_together_match_moves_made_one_after_another() {
+        // A smooth picture, two overlapping squeezes and a push: sampled once, it comes out as
+        // the steps one after another did (they only blurred it a little more each time).
+        let img = RgbImage::from_fn(400, 400, |x, y| {
+            let v = 128.0 + 60.0 * ((x as f32) / 23.0).sin() * ((y as f32) / 31.0).cos();
+            image::Rgb([v as u8, (v * 0.8) as u8, 255 - v as u8])
+        });
+        let make = || {
+            vec![
+                reshape::Handle::Squeeze(Squeeze::new((200.0, 100.0), (200.0, 300.0), 90.0, 0.42, 0.0).unwrap(), vec![]),
+                reshape::Handle::Squeeze(Squeeze::new((150.0, 150.0), (250.0, 250.0), 60.0, 0.6, 1.0).unwrap(), vec![]),
+                reshape::Handle::Push { c: (220.0, 200.0), m: (-6.0, 3.0), rr: 70.0 },
+            ]
+        };
+        let mut together = img.clone();
+        Reshape { handles: make(), ..Default::default() }.apply(&mut together, None, None);
+        let mut steps = img.clone();
+        for h in make() {
+            Reshape { handles: vec![h], ..Default::default() }.apply(&mut steps, None, None);
+        }
+        let diff: Vec<i32> = together.as_raw().iter().zip(steps.as_raw()).map(|(a, b)| (*a as i32 - *b as i32).abs()).collect();
+        let mean = diff.iter().sum::<i32>() as f32 / diff.len() as f32;
+        assert!(mean < 0.3 && *diff.iter().max().unwrap() <= 6, "mean {mean}, max {}", diff.iter().max().unwrap());
+        assert!(together != img);
     }
 }

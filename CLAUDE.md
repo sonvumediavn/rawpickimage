@@ -43,7 +43,9 @@ rawpickimage/
 │       ├── export.rs         xuất ảnh chọn, kiểm tra CRC32
 │       ├── rawdev.rs develop.rs lut.rs                 giải mã RAW thật (rawler), chỉnh màu, LUT
 │       ├── rawcolor.rs recipe.rs                      nhiệt độ màu K theo ma trận máy ảnh, thông số riêng từng ảnh
-│       └── retouch.rs denoise.rs fabric.rs crop.rs     chỉnh da, khử nhiễu, ủi nếp vải, crop
+│       ├── people.rs         nhóm Nữ/Nam/Trẻ em/Người lớn tuổi, người trong album (Phase 5)
+│       ├── retouch.rs denoise.rs fabric.rs crop.rs     chỉnh da, khử nhiễu, ủi nếp vải, crop
+│       └── retouch/reshape.rs plate.rs                nắn mặt/dáng một lần, phông nền AI vá sau lưng người
 ├── app/
 │   ├── src-tauri/src/        main.rs (lệnh Tauri, phiên, bộ đệm), web.rs (truy cập từ xa), retouch_ui.rs
 │   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), gpu.js (xem trước GPU), style.css
@@ -152,4 +154,18 @@ Thêm 2026-12-16 (bước 1 của thiết kế: nhóm và người):
 - Giao diện: khung «Người trong ảnh» (tab Làm đẹp, Tạo dáng): bấm mặt trên ảnh để chọn, gán nhóm, đặt tên,
   «Không phải người này», «Không chỉnh mặt này», phạm vi thanh trượt 4 mức. Lệnh `retouch_people`,
   `retouch_people_view`.
-Chưa có: nắn dáng bảo vệ phông nền, Crop-Delta-Blend, tia máu mắt, trang điểm AI, khử lóa kính, `wgpu`.
+Thêm 2026-12-16 (bước 2: nắn mặt/dáng giữ phông nền thẳng, công tắc «Giữ phông nền thẳng», `keepBg`, mặc định bật):
+- `retouch/reshape.rs`: mọi phép nắn mặt và dáng (đẩy, bóp eo/tay/chân, kéo cao) ghi thành một `Reshape`, ghép
+  thành một trường dịch chuyển, lấy mẫu ảnh một lần. Có phông nền thì `out(p) = S(q) + (1 − M(q))·(B(p) − B(q))`:
+  S ảnh, q điểm lấy mẫu, M mặt nạ người, B phông nền (ảnh thật, sau lưng người là phần AI vá). Chỉ dùng khi nền
+  «Giữ nguyên» và mọi điểm neo (mũi, ngực, hông) nằm trong người (M ≥ 0,5); không thì cả ảnh cong như trước.
+  Nền trong suốt: alpha nắn theo người. Nắn chạy sau bước đổi nền, trước hiệu ứng.
+- `retouch/plate.rs`: phông nền sau lưng người. MI-GAN vá một dải dọc viền người (rộng theo chỗ dịch xa nhất,
+  ít nhất 28 px), phần người còn lại được tô bằng màu nền quanh đó (pull-push nội suy song tuyến, không thành
+  khối, nếu không MI-GAN vẽ thêm hộp, cửa không có thật). Làm ở cạnh dài 800 px (cỡ ảnh Places2 mà MI-GAN học;
+  1600 px thì vệt vá bị nhoè, chậm gấp 3), ô 512 nhớ theo ảnh nên kéo thanh không chạy lại model; phóng to thì
+  thêm hạt nhiễu bằng độ nhiễu của nền quanh đó. Màu của phần vá đi qua cùng các bước màu với ảnh.
+- Cần mô hình tách người `u2net_human_seg.onnx` (176 MB, tải trong app, nút ở nhóm «Mô hình toàn thân»). Lần đầu
+  mỗi ảnh ~9 giây trong máy thử 4 nhân (mặt nạ ~5,5 s, vá ~2,5 s); lúc kéo thanh không đợi mặt nạ (nền cong
+  tạm), nhả chuột mới giữ phông.
+Chưa có: Crop-Delta-Blend, tia máu mắt, trang điểm AI, khử lóa kính, `wgpu`.

@@ -38,7 +38,7 @@ const RT_TABS = [
     { id: "makeup", title: "Trang điểm (chỉ dành cho nữ)", note: "Mẫu trang điểm (lông mày, mắt, má hồng, son) sẽ có ở bản sau.", items: [] },
   ] },
   { id: "shape", icon: "⛹", title: "Dáng người, mặt & quần áo", groups: [
-    { id: "body", title: "Mô hình toàn thân thông minh", note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân). «Tự nắn dáng» là một thanh làm thon mặt, cổ, tay, eo, chân; thấy cả bàn chân thì kéo dài chân, không bao giờ đẩy chân ra khỏi ảnh.", items: [
+    { id: "body", title: "Mô hình toàn thân thông minh", seg: true, note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân). «Tự nắn dáng» là một thanh làm thon mặt, cổ, tay, eo, chân; thấy cả bàn chân thì kéo dài chân, không bao giờ đẩy chân ra khỏi ảnh. «Giữ phông nền thẳng»: chỉ người được nắn, khung cửa, gạch, đường chân trời cạnh người không bị cong; chỗ eo, tay thon lại do AI vá phông nền (lần đầu mất vài giây).", items: [
       ["bodyAuto", "Tự nắn dáng (auto liquify)"],
       ["slimNeck", "Thon cổ"],
       ["slimArms", "Thon tay"],
@@ -46,6 +46,7 @@ const RT_TABS = [
       ["slimLegs", "Thon chân"],
       ["height", "Tăng chiều cao"],
       ["longLegs", "Chân dài"],
+      ["keepBg", "Giữ phông nền thẳng khi nắn (AI vá phông)", "sw"],
     ] },
     { id: "hair", title: "Chỉnh tóc thông minh", seg: true, items: [
       ["hairSmooth", "Tóc mượt"],

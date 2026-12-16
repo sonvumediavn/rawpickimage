@@ -90,6 +90,9 @@ struct Cached {
     raw: Option<Arc<Linear>>,
     /// The photo developed with recent edits' white balance and exposure, newest first.
     bases: Vec<(RawKey, Arc<image::RgbImage>)>,
+    /// Phase 5: the background the inpainter made behind the person, tile by tile, for reshaping
+    /// that keeps the background as shot (made from `img`).
+    plate_tiles: retouch::PlateTiles,
 }
 
 /// What developing a RAW file depends on: the white balance and exposure sliders (as bits).
@@ -488,6 +491,23 @@ fn wants_person(s: &Settings) -> bool {
     s.needs_mask() || s.any(|s| s.needs_hair() || s.skin_light > 0.0 || s.even_tone > 0.0 || s.body_even > 0.0 || s.blemish_body > 0.0 || s.fabric > 0.0)
 }
 
+/// Whether the person mask is made at all: for the steps above, or for reshaping that keeps the
+/// background as shot (then only the background plate uses it).
+fn mask_needed(s: &Settings) -> bool {
+    wants_person(s) || retouch::keeps_background(s)
+}
+
+/// The background behind the people of `c` for the moves of `s`, made from `c.img` (`quick`:
+/// only when its tiles are made already). None when the background is not kept.
+fn plate_for(c: &mut Cached, s: &Settings, bodies: &[rawpick_core::pose::Skeleton], ai: Option<&dyn retouch::Inpainter>, quick: bool) -> Option<retouch::Plate> {
+    let (Some(pm), Some(ai)) = (c.person.as_ref(), ai) else { return None };
+    if !retouch::keeps_background(s) {
+        return None;
+    }
+    let moves = retouch::reshape_of(c.img.width(), c.img.height(), &c.faces, &c.extras, bodies, s);
+    retouch::plate(&c.img, pm, &moves, ai, &mut c.plate_tiles, quick)
+}
+
 /// Person mask at the size of `img`.
 fn person_mask(app: &App, img: &image::RgbImage) -> Option<Plane> {
     let seg = segmenter(app)?;
@@ -812,12 +832,14 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
             write_atomic(&before, &metrics::encode_jpeg(&img, 90).map_err(|e| format!("{e:#}"))?)?;
         }
         *st().seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), seen_of(&faces, &prints, img.width(), img.height())));
-        *cache = Some(Cached { path: path.clone(), img, faces, extras, prints, person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] });
+        *cache = Some(Cached { path: path.clone(), img, faces, extras, prints, person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![], plate_tiles: Default::default() });
     }
     let c = cache.as_mut().unwrap();
     // Phase 5: each face with the settings of who it is, for the people marked in the album.
     let (s, people) = with_people(&work, &path, &s, &seen_of(&c.faces, &c.prints, c.img.width(), c.img.height()));
-    if wants_person(&s) && c.person.is_none() {
+    // While a slider is dragged, a mask only the kept background needs is not waited for (it
+    // takes seconds): that quick picture bends the background, the one on release keeps it.
+    if c.person.is_none() && (wants_person(&s) || (!draft && retouch::keeps_background(&s))) {
         c.person = person_mask(app, &c.img);
         c.draft = None;
     }
@@ -841,8 +863,16 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     // over; the colour panels then skip those two.
     let s_run = if c.raw.is_some() { without_raw_parts(&s) } else { s.clone() };
     let base = c.base(&s);
+    // The background behind a reshaped person (the inpainter's tiles are kept for the photo;
+    // while a slider is dragged they are not waited for, the background then bends for a moment).
+    let plate = {
+        let bodies = if needs_body { c.bodies.clone().unwrap_or_default() } else { vec![] };
+        plate_for(c, &s, &bodies, ai.as_deref().map(|m| m as &dyn retouch::Inpainter), draft)
+    };
     let r = if draft && c.img.width().max(c.img.height()) > DRAFT_LONG {
+        let cw = c.img.width();
         let d = c.draft();
+        let plate = plate.map(|p| p.scaled(d.img.width() as f32 / cw as f32, d.img.width(), d.img.height()));
         if d.staged.as_ref().map(|(k, _)| *k != skey).unwrap_or(true) {
             d.staged = Some((skey, metrics::resize(&staged, d.img.width(), d.img.height())));
         }
@@ -857,17 +887,21 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
         if let Some(b) = &small_base {
             small = rawdev::rebase(&small, &d.img, b);
         }
+        let plate = match (&small_base, plate) {
+            (Some(b), Some(p)) => Some(p.rebased(&d.img, b)),
+            (_, p) => p,
+        };
         let person = if use_person { d.person.as_ref() } else { None };
         let bodies = if needs_body { d.bodies.clone().unwrap_or_default() } else { vec![] };
-        retouch::render_staged(small_base.as_deref().unwrap_or(&d.img), small, &d.faces, &d.extras, &bodies, person, &s_run)
+        retouch::render_staged(small_base.as_deref().unwrap_or(&d.img), small, &d.faces, &d.extras, &bodies, person, plate.as_ref(), &s_run)
     } else {
         let person = if use_person { c.person.as_ref() } else { None };
         let bodies = if needs_body { c.bodies.clone().unwrap_or_default() } else { vec![] };
-        let staged = match &base {
-            Some(b) => rawdev::rebase(&staged, &c.img, b),
-            None => (*staged).clone(),
+        let (staged, plate) = match &base {
+            Some(b) => (rawdev::rebase(&staged, &c.img, b), plate.map(|p| p.rebased(&c.img, b))),
+            None => ((*staged).clone(), plate),
         };
-        retouch::render_staged(base.as_deref().unwrap_or(&c.img), staged, &c.faces, &c.extras, &bodies, person, &s_run)
+        retouch::render_staged(base.as_deref().unwrap_or(&c.img), staged, &c.faces, &c.extras, &bodies, person, plate.as_ref(), &s_run)
     };
     let (bytes, ext) = match r.to_rgba() {
         Some(rgba) => {
@@ -946,7 +980,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
     if zoom.as_ref().map(|z| z.c.path != path).unwrap_or(true) {
         *zoom = None;
         let Loaded { img, full, raw } = load_retouch(&path, DETAIL_LONG)?;
-        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], prints: vec![], person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![] };
+        let c = Cached { path: path.clone(), img, faces: vec![], extras: vec![], prints: vec![], person: None, bodies: None, body_of: None, clothes: false, filled: vec![], staged: vec![], draft: None, full, raw, bases: vec![], plate_tiles: Default::default() };
         *zoom = Some(Zoom { c, synced: false, shown: None });
     }
     let z = zoom.as_mut().unwrap();
@@ -980,7 +1014,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
     }
     // The person's outline is found again at this size, as saving does: the preview's, blown
     // up, would show softer hair edges than the saved photo has.
-    if !before && wants_person(&s) && z.c.person.is_none() {
+    if !before && mask_needed(&s) && z.c.person.is_none() {
         if newer() {
             return none();
         }
@@ -1010,13 +1044,17 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
                 }
                 let base = z.c.base(&s);
                 z.c.bases.truncate(1);
-                let staged = match &base {
-                    Some(b) => rawdev::rebase(&staged, &z.c.img, b),
-                    None => (*staged).clone(),
+                let bodies = if s.any(|x| x.needs_body()) { z.c.bodies.clone().unwrap_or_default() } else { vec![] };
+                let plate = plate_for(&mut z.c, &s, &bodies, ai.as_deref().map(|m| m as &dyn retouch::Inpainter), false);
+                if newer() {
+                    return none();
+                }
+                let (staged, plate) = match &base {
+                    Some(b) => (rawdev::rebase(&staged, &z.c.img, b), plate.map(|p| p.rebased(&z.c.img, b))),
+                    None => ((*staged).clone(), plate),
                 };
                 let person = if use_person { z.c.person.as_ref() } else { None };
-                let bodies = if s.any(|x| x.needs_body()) { z.c.bodies.clone().unwrap_or_default() } else { vec![] };
-                let Some(r) = retouch::render_staged_or_stop(base.as_deref().unwrap_or(&z.c.img), staged, &z.c.faces, &z.c.extras, &bodies, person, &s_run, &newer) else {
+                let Some(r) = retouch::render_staged_or_stop(base.as_deref().unwrap_or(&z.c.img), staged, &z.c.faces, &z.c.extras, &bodies, person, plate.as_ref(), &s_run, &newer) else {
                     return none();
                 };
                 let r = Arc::new(r);
@@ -1168,24 +1206,34 @@ pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, given: Settings, quali
             if s.any(|x| x.fabric > 0.0) {
                 add_clothes(app, &img, &faces, &mut extras);
             }
-            let person = if wants_person(&s) { person_mask(app, &img) } else { None };
+            let mask = if mask_needed(&s) { person_mask(app, &img) } else { None };
+            let person = if wants_person(&s) { mask.as_ref() } else { None };
             let bodies = bodies_of(app, &img, &faces, body_face_for(&s, &faces));
             let ai = inpainter(app);
+            let staged = match ai.as_deref() {
+                Some(ai) => {
+                    let filled = retouch::ai_fill_pass(&img, &faces, &extras, person, &s, ai);
+                    retouch::ai_skin_pass(&filled, &faces, &extras, &s, ai)
+                }
+                None => img.clone(),
+            };
+            // The background behind a reshaped person, made on the photo as shot.
+            let plate = match (&mask, ai.as_deref()) {
+                (Some(pm), Some(ai)) if retouch::keeps_background(&s) => {
+                    let moves = retouch::reshape_of(img.width(), img.height(), &faces, &extras, &bodies, &s);
+                    retouch::plate(&img, pm, &moves, ai, &mut retouch::PlateTiles::default(), false)
+                }
+                _ => None,
+            };
             let r = match &base {
-                None => retouch::render(&img, &faces, &extras, &bodies, person.as_ref(), &s_run, ai.as_deref().map(|m| m as &dyn retouch::Inpainter)),
+                None => retouch::render_staged(&img, staged, &faces, &extras, &bodies, person, plate.as_ref(), &s_run),
                 Some(b) => {
-                    let staged = match ai.as_deref() {
-                        Some(ai) => {
-                            let filled = retouch::ai_fill_pass(&img, &faces, &extras, person.as_ref(), &s, ai);
-                            retouch::ai_skin_pass(&filled, &faces, &extras, &s, ai)
-                        }
-                        None => img.clone(),
-                    };
                     let staged = rawdev::rebase(&staged, &img, b);
-                    retouch::render_staged(b, staged, &faces, &extras, &bodies, person.as_ref(), &s_run)
+                    let plate = plate.map(|p| p.rebased(&img, b));
+                    retouch::render_staged(b, staged, &faces, &extras, &bodies, person, plate.as_ref(), &s_run)
                 }
             };
-            drop(person);
+            drop(mask);
             let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "anh".into());
             let (bytes, ext) = match r.to_rgba() {
                 Some(rgba) => {
