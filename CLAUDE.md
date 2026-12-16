@@ -208,4 +208,8 @@ Thêm 2026-12-16 (bước 5: «Khử lóa kính», `glassesGlare`, nhóm Đẹp 
 - Kết quả: kính sạch đổi trung bình ~1/255 trong tròng, tối đa 8/255 trên ảnh thật; vệt flash trên da vá gần sạch;
   ánh màu trong khoảng màu da của chính mặt đó (xanh nhẹ trên da xám) và phản chiếu có hình sắc nét (cửa sổ) chỉ nhạt
   bớt; chỗ lóa đè lên chính con mắt không vẽ lại. Kiểm thử: `core/tests/glare_model.rs` (kính vẽ lên ảnh NASA).
+Bước 6 (GPU cho nắn dáng và Crop-Delta-Blend), đo 2026-12-16: chưa cần. Nắn mặt + dáng trên CPU ~20 ms ở ảnh 1,8 MP
+(cỡ xem trước), ~0,75 s ở ảnh 24 MP khi xuất; phần chậm là các model AI (mặt nạ người ~5,5 s, vá phông nền ~2,5 s lần đầu
+mỗi ảnh, máy thử 4 nhân), GPU cho phép nắn không làm nhanh hơn thấy được. Bước 7 (`ort`): mọi model vẫn chạy được bằng
+`tract` nên chưa cần; chỉ thêm `ort` + DirectML nếu cần tăng tốc model AI bằng card đồ hoạ (bản cài nặng thêm ~50 MB).
 Chưa có: `wgpu`.
