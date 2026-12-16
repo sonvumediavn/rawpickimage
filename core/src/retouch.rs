@@ -18,8 +18,10 @@ use image::{GrayImage, RgbImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+mod cdb;
 mod plate;
 mod reshape;
+pub use cdb::{blend as blend_delta, Delta, FaceCrop};
 pub use plate::{plate, Plate, PlateTiles};
 pub use reshape::Reshape;
 
@@ -1825,43 +1827,29 @@ pub trait Inpainter: Sync {
 const INPAINT_SIDE: u32 = 512;
 const INPAINT_MARGIN: u32 = 48;
 
-/// The square the skin models look at: 1.5 × the face box around its centre, cut to the picture
-/// (as in ModelScope's pipeline). Left, top, width, height.
-fn face_square(g: &FaceGeo, iw: u32, ih: u32) -> Option<(u32, u32, u32, u32)> {
-    let f = &g.face;
-    let side = 1.5 * f.w.max(f.h);
-    let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
-    let l = (cx - side / 2.0).max(0.0).floor() as u32;
-    let t = (cy - side / 2.0).max(0.0).floor() as u32;
-    let r = ((cx + side / 2.0).ceil().max(0.0) as u32).min(iw);
-    let b = ((cy + side / 2.0).ceil().max(0.0) as u32).min(ih);
-    (r >= l + 32 && b >= t + 32).then_some((l, t, r - l, b - t))
-}
-
-/// Bilinear sample of channel `c` of an n × n plane stack at picture point (x, y) of a w × h area.
-fn layer_at(layer: &[f32], n: usize, c: usize, x: f32, y: f32, w: u32, h: u32) -> f32 {
-    let fx = ((x + 0.5) * n as f32 / w as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-    let fy = ((y + 0.5) * n as f32 / h as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-    let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-    let (x1, y1) = ((x0 + 1).min(n - 1), (y0 + 1).min(n - 1));
-    let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
-    let p = |xx: usize, yy: usize| layer[(c * n + yy) * n + xx];
-    (p(x0, y0) * (1.0 - ax) + p(x1, y0) * ax) * (1.0 - ay) + (p(x0, y1) * (1.0 - ax) + p(x1, y1) * ax) * ay
-}
-
-/// The skin model's light-and-shade layer over one face: a soft-light blend, faded at the square's
-/// edges, kept to skin where the face parser saw some. `k` = 1 is the model's own strength.
+/// The skin model's light-and-shade layer over one face, by Crop-Delta-Blend (`cdb`): the model
+/// sees the face square at 512, its soft-light change is worked out there and brought back to
+/// the photo's pixels (Catmull-Rom), faded at the square's edges, kept to skin where the face
+/// parser saw some. `k` = 1 is the model's own strength.
 fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool {
-    let Some((l, t, w, h)) = face_square(g, img.width(), img.height()) else { return false };
-    let crop = image::imageops::crop_imm(img, l, t, w, h).to_image();
-    let small = crate::metrics::resize(&crop, GEN_SIDE as u32, GEN_SIDE as u32);
+    // 1.5 times the face box, as the model was tuned on; square even at the photo's edge.
+    let Some(crop) = FaceCrop::around(&g.face, 0.25) else { return false };
+    let small = crop.to_model(img, GEN_SIDE as u32);
     let Some(layer) = ai.skin_layer(&small) else { return false };
-    // ModelScope's fade: over 20 of 500 at each edge.
-    let fade = |v: u32, len: u32| ((v as f32 + 0.5) / (len as f32 * 0.04)).min(((len - v) as f32 - 0.5) / (len as f32 * 0.04)).clamp(0.0, 1.0);
+    // What the layer does to the model's picture: soft light, out − in = 2 (L − ½) v (1 − v).
+    let n = GEN_SIDE;
+    let delta = Delta::from_fn(crop, n as u32, |c, i| {
+        let v = small.as_raw()[i * 3 + c] as f32 / 255.0;
+        2.0 * (layer[c * n * n + i] - 0.5) * v * (1.0 - v)
+    });
+    let Some(((l, t, w, h), up)) = delta.up(img.width(), img.height()) else { return false };
+    if w < 8 || h < 8 {
+        return false;
+    }
     // The layer evens skin out: it lightens what is darker than the skin around it and darkens
     // what is lighter. Pushed past that (a strong slider, a layer a little wider than the spot)
     // a mole turns into a white dot: never past the colour around, plus a hair.
-    let r = ((w.max(h) as f32) * 0.03).round().max(2.0) as usize;
+    let r = ((crop.side as f32) * 0.03).round().max(2.0) as usize;
     let around = planes_of(img, l, t, w, h).map(|p| box_blur(&p, r));
     const PAST: f32 = 0.03;
     let parse = g.parse.as_deref();
@@ -1875,11 +1863,11 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
     let rows: Vec<Vec<Option<[f32; 3]>>> = (0..h)
         .into_par_iter()
         .map(|y| {
-            let fy = fade(y, h) * k;
             (0..w)
                 .map(|x| {
                     let (px, py) = (l + x, t + y);
-                    let mut wgt = fy * fade(x, w);
+                    // ModelScope's fade: over 4% of the square at each edge.
+                    let mut wgt = k * crop.feather(px, py, 0.04);
                     if let Some(p) = parse {
                         wgt *= p.at((px as f32 + 0.5, py as f32 + 0.5)).map(|c| (c[P_FACE] + c[P_BODY]).min(1.0)).unwrap_or(0.0);
                     }
@@ -1892,9 +1880,8 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
                     }
                     let i = (y * w + x) as usize;
                     for (ch, dv) in d.iter_mut().enumerate() {
-                        let m = (0.5 + (layer_at(&layer, GEN_SIDE, ch, x as f32, y as f32, w, h) - 0.5) * wgt).clamp(0.0, 1.0);
                         let v = src[ch].d[i];
-                        let mut out = (1.0 - 2.0 * m) * v * v + 2.0 * m * v;
+                        let mut out = (v + up[ch].d[i] * wgt).clamp(0.0, 1.0);
                         let near = around[ch].d[i];
                         out = if out > v { out.min(v.max(near + PAST)) } else { out.max(v.min(near - PAST)) };
                         *dv = out - v;
@@ -1935,11 +1922,10 @@ fn ai_skin(img: &mut RgbImage, g: &FaceGeo, k: f32, ai: &dyn Inpainter) -> bool 
 }
 
 /// Where the AI blemish finder sees marks on one face: its square and the probability map (768²).
-fn ai_spots(img: &RgbImage, g: &FaceGeo, ai: &dyn Inpainter) -> Option<((u32, u32, u32, u32), std::sync::Arc<Vec<f32>>)> {
-    let sq = face_square(g, img.width(), img.height())?;
-    let crop = image::imageops::crop_imm(img, sq.0, sq.1, sq.2, sq.3).to_image();
-    let small = crate::metrics::resize(&crop, DET_SIDE as u32, DET_SIDE as u32);
-    Some((sq, ai.spots(&small)?))
+fn ai_spots(img: &RgbImage, g: &FaceGeo, ai: &dyn Inpainter) -> Option<(FaceCrop, std::sync::Arc<Vec<f32>>)> {
+    let crop = FaceCrop::around(&g.face, 0.25)?;
+    let small = crop.to_model(img, DET_SIDE as u32);
+    Some((crop, ai.spots(&small)?))
 }
 
 /// Blemishes and moles filled by the AI on the untouched picture (before any colour work), at the
@@ -1995,14 +1981,10 @@ fn ai_blemishes(img: &mut RgbImage, g: &FaceGeo, s: &Settings, person: Option<&P
                 let dark = ((around.d[i] - lum.d[i]) / t * 120.0).clamp(0.0, 255.0) as u8;
                 d.put_pixel(x, y, image::Rgb([dark, (spot_k[i] * 120.0) as u8, 0]));
             }
-            let by_ai = found.as_ref().is_some_and(|((fl, ft, fw, fh), p)| {
+            let by_ai = found.as_ref().is_some_and(|(sq, p)| {
                 let (px, py) = (x0 + x, y0 + y);
-                if px < *fl || py < *ft || px >= fl + fw || py >= ft + fh || z.skin.d[i] < 0.25 {
-                    return false;
-                }
-                let gx = (((px - fl) as f32 + 0.5) * DET_SIDE as f32 / *fw as f32) as usize;
-                let gy = (((py - ft) as f32 + 0.5) * DET_SIDE as f32 / *fh as f32) as usize;
-                p[gy.min(DET_SIDE - 1) * DET_SIDE + gx.min(DET_SIDE - 1)] >= found_thr
+                let inside = px as i64 >= sq.x && py as i64 >= sq.y && (px as i64) < sq.x + sq.side as i64 && (py as i64) < sq.y + sq.side as i64;
+                inside && z.skin.d[i] >= 0.25 && p[sq.cell(px, py, DET_SIDE as u32)] >= found_thr
             });
             if !by_ai && (spot_k[i].max(skin_near.d[i]) <= 0.3 || around.d[i] - lum.d[i] < th(i)) {
                 continue;

@@ -45,7 +45,7 @@ rawpickimage/
 │       ├── rawcolor.rs recipe.rs                      nhiệt độ màu K theo ma trận máy ảnh, thông số riêng từng ảnh
 │       ├── people.rs         nhóm Nữ/Nam/Trẻ em/Người lớn tuổi, người trong album (Phase 5)
 │       ├── retouch.rs denoise.rs fabric.rs crop.rs     chỉnh da, khử nhiễu, ủi nếp vải, crop
-│       └── retouch/reshape.rs plate.rs                nắn mặt/dáng một lần, phông nền AI vá sau lưng người
+│       └── retouch/reshape.rs plate.rs cdb.rs         nắn mặt/dáng một lần, phông nền AI vá, Crop-Delta-Blend
 ├── app/
 │   ├── src-tauri/src/        main.rs (lệnh Tauri, phiên, bộ đệm), web.rs (truy cập từ xa), retouch_ui.rs
 │   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), gpu.js (xem trước GPU), style.css
@@ -168,4 +168,12 @@ Thêm 2026-12-16 (bước 2: nắn mặt/dáng giữ phông nền thẳng, công
 - Cần mô hình tách người `u2net_human_seg.onnx` (176 MB, tải trong app, nút ở nhóm «Mô hình toàn thân»). Lần đầu
   mỗi ảnh ~9 giây trong máy thử 4 nhân (mặt nạ ~5,5 s, vá ~2,5 s); lúc kéo thanh không đợi mặt nạ (nền cong
   tạm), nhả chuột mới giữ phông.
-Chưa có: Crop-Delta-Blend, tia máu mắt, trang điểm AI, khử lóa kính, `wgpu`.
+Thêm 2026-12-16 (bước 3: Crop-Delta-Blend):
+- `retouch/cdb.rs`: module chung cho model mặt: `FaceCrop::around` (hộp mặt + lề, vuông, vượt mép ảnh thì lặp điểm
+  mép, model không bao giờ thấy mặt bị kéo méo), `to_model` (Lanczos-3), `Delta` (đầu ra trừ đầu vào ở cỡ model),
+  `Delta::up` (Catmull-Rom 16 điểm về điểm ảnh gốc), `blend_delta` (cộng trong sRGB, mờ mép 4%).
+- AI làm đều da (`ai_skin`, 512) và AI tìm mụn (`ai_spots`, 768) đã chuyển sang: kết quả như cũ với mặt giữa ảnh
+  (lệch trung bình 0,05/255), mặt bị mép ảnh cắt hết vệt tối lớn do model thấy mặt bị kéo dẹt.
+- Ảnh trong pipeline sau develop là sRGB 8 bit nên delta tính bằng số thực rồi cộng vào ảnh 8 bit (chưa có ảnh f16
+  xuyên suốt); phần AI vẫn làm trên ảnh «như lúc chụp» rồi `rawdev::rebase` cho RAW.
+Chưa có: tia máu mắt, trang điểm AI, khử lóa kính, `wgpu`.
