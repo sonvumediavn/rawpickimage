@@ -1499,18 +1499,37 @@ async function rtApply(which) {
   const cur = rt.list[rt.at];
   const ownCount = which === "one" ? 0 : idxs.filter((i) => i !== cur && rt.own.has(i)).length;
   const ppl = rt.album && rt.album.people.length ? ` ${rt.album.people.length} người đã gán nhóm được chỉnh theo nhóm của họ ở mọi ảnh.` : "";
-  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${rt.s.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}${ppl}`, { title: "Áp dụng chỉnh ảnh", ownCount });
+  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh và lưu bản đã chỉnh. Ảnh gốc giữ nguyên.${ppl}`, { title: "Áp dụng chỉnh ảnh", ownCount, folder: (m && m.name) || "…", alpha: rt.s.background === "transparent" });
   if (!how) return;
   void P;
   await rtSaveMany(idxs, rt.s, how);
 }
 
-/** The save dialog: what to save each photo with, and the .xmp for Lightroom. Resolves to
- *  { own, xmp } or null. `ownCount`: photos among them edited on their own. */
-function rtAskSave(text, { title, ok = "Chỉnh và lưu", ownCount = 0 }) {
+/** How photos are saved (format, JPG quality, size, folder, EXIF), as chosen last time. */
+const RT_SAVE_AS = "rtSaveAs";
+const RT_LONGS = [[0, "Đủ kích thước gốc"], [6000, "Cạnh dài 6000 px"], [4096, "Cạnh dài 4096 px"], [3000, "Cạnh dài 3000 px"], [2048, "Cạnh dài 2048 px (Facebook)"], [1600, "Cạnh dài 1600 px"]];
+
+function rtSaveAs() {
+  let o = {};
+  try { o = JSON.parse(localStorage.getItem(RT_SAVE_AS) || "{}") || {}; } catch (_) { o = {}; }
+  return {
+    format: ["jpeg", "tiff", "png"].includes(o.format) ? o.format : "jpeg",
+    quality: [100, 95, 90, 85, 80].includes(o.quality) ? o.quality : 95,
+    longSide: RT_LONGS.some(([v]) => v === o.longSide) ? o.longSide : 0,
+    dest: typeof o.dest === "string" && !T.web ? o.dest : "",
+    exif: o.exif !== false,
+  };
+}
+
+/** The save dialog: what to save each photo with, how (format, size, folder, EXIF), and the
+ *  .xmp for Lightroom. Resolves to { own, xmp, saveAs } or null. `ownCount`: photos among them
+ *  edited on their own; `folder`: the show's folder name; `alpha`: a transparent background. */
+function rtAskSave(text, { title, ok = "Chỉnh và lưu", ownCount = 0, folder = "…", alpha = false }) {
   return new Promise((resolve) => {
     let xmp = true;
     try { xmp = localStorage.getItem("rtXmp") !== "0"; } catch (_) { /* storage off */ }
+    const so = rtSaveAs();
+    const opt = (v, label, cur) => `<option value="${v}" ${v === cur ? "selected" : ""}>${esc(label)}</option>`;
     const wrap = document.createElement("div");
     wrap.className = "modal ask";
     wrap.innerHTML = `<form class="box">
@@ -1519,17 +1538,50 @@ function rtAskSave(text, { title, ok = "Chỉnh và lưu", ownCount = 0 }) {
       ${ownCount ? `<fieldset class="rtown"><legend>${ownCount} ảnh trong số này đã được chỉnh riêng</legend>
         <label><input type="radio" name="rtown" value="1" checked> Ảnh đã chỉnh riêng giữ cách chỉnh của nó, ảnh còn lại dùng cài đặt đang xem</label>
         <label><input type="radio" name="rtown" value="0"> Dùng cài đặt đang xem cho tất cả (bỏ cách chỉnh riêng)</label></fieldset>` : ""}
+      <fieldset class="rtown rtsaveas"><legend>Lưu thành</legend>
+        <div class="rtsa">
+          <label>Định dạng <select id="rtFmt">${opt("jpeg", "JPG", so.format)}${opt("tiff", "TIFF (không nén, để chỉnh tiếp)", so.format)}${opt("png", "PNG", so.format)}</select></label>
+          <label id="rtQWrap">Chất lượng <select id="rtQ">${[100, 95, 90, 85, 80].map((q) => opt(q, String(q), so.quality)).join("")}</select></label>
+          <label>Cỡ ảnh <select id="rtLong">${RT_LONGS.map(([v, l]) => opt(v, l, so.longSide)).join("")}</select></label>
+        </div>
+        <div class="rtsa"><span id="rtDestTxt"></span>${T.web ? "" : `<span><button type="button" class="btn sm" id="rtDestPick">Chọn thư mục khác…</button> <button type="button" class="btn sm" id="rtDestReset">Thư mục mặc định</button></span>`}</div>
+        <p class="hint" id="rtAlphaNote" hidden>Ảnh tách nền giữ nền trong suốt: chọn JPG thì lưu thành PNG.</p>
+        <label class="check"><input type="checkbox" id="rtExif" ${so.exif ? "checked" : ""}> Giữ thông tin chụp của ảnh gốc (EXIF: ngày giờ chụp, máy, ống kính, thông số, GPS, tác giả). Ảnh luôn nhúng hồ sơ màu sRGB để máy khác hiện đúng màu.</label>
+      </fieldset>
       <label class="check"><input type="checkbox" id="rtXmpOn" ${xmp ? "checked" : ""}> Ghi thông số màu vào file .xmp cạnh ảnh RAW, để mở bằng Lightroom / Camera Raw thấy đúng màu đã chỉnh (ảnh đã chỉnh trong Lightroom thì giữ nguyên)</label>
       <div class="row2 end"><button type="button" class="btn" data-no>Huỷ</button><button type="submit" class="btn primary">${esc(ok)}</button></div>
     </form>`;
+    let dest = so.dest;
+    const q = (sel) => wrap.querySelector(sel);
+    const sync = () => {
+      const fmt = q("#rtFmt").value;
+      q("#rtQWrap").hidden = fmt !== "jpeg";
+      q("#rtAlphaNote").hidden = !(alpha && fmt === "jpeg");
+      q("#rtDestTxt").innerHTML = dest ? `Thư mục: <b>${esc(dest)}</b> (file trùng tên đã có thì lưu thêm _2, không ghi đè)` : `Thư mục: «<b>${esc(folder)} anh chinh</b>» bên cạnh thư mục ảnh gốc`;
+      const reset = q("#rtDestReset");
+      if (reset) reset.hidden = !dest;
+    };
+    q("#rtFmt").onchange = sync;
+    const pick = q("#rtDestPick");
+    if (pick) pick.onclick = async () => {
+      const d = await pickFolder("Chọn thư mục để lưu ảnh đã chỉnh");
+      if (d) { dest = String(d); sync(); }
+    };
+    const reset = q("#rtDestReset");
+    if (reset) reset.onclick = () => { dest = ""; sync(); };
+    sync();
     const done = (v) => { wrap.remove(); document.removeEventListener("keydown", onKey, true); resolve(v); };
     const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
     wrap.querySelector("form").onsubmit = (e) => {
       e.preventDefault();
-      const x = wrap.querySelector("#rtXmpOn").checked;
-      try { localStorage.setItem("rtXmp", x ? "1" : "0"); } catch (_) { /* storage off */ }
+      const x = q("#rtXmpOn").checked;
+      const saveAs = { format: q("#rtFmt").value, quality: Number(q("#rtQ").value), longSide: Number(q("#rtLong").value), dest, exif: q("#rtExif").checked };
+      try {
+        localStorage.setItem("rtXmp", x ? "1" : "0");
+        localStorage.setItem(RT_SAVE_AS, JSON.stringify(saveAs));
+      } catch (_) { /* storage off */ }
       const o = wrap.querySelector("input[name=rtown]:checked");
-      done({ own: !!o && o.value === "1", xmp: x });
+      done({ own: !!o && o.value === "1", xmp: x, saveAs });
     };
     wrap.querySelector("[data-no]").onclick = () => done(null);
     wrap.onclick = (e) => { if (e.target === wrap) done(null); };
@@ -1539,15 +1591,17 @@ function rtAskSave(text, { title, ok = "Chỉnh và lưu", ownCount = 0 }) {
   });
 }
 
-/** Retouch photos `idxs` with `settings` into «… anh chinh» (`own`: photos edited on their own
- *  keep their edit; `xmp`: RAW colour settings into .xmp for Lightroom). */
-async function rtSaveMany(idxs, settings, { own = false, xmp = false } = {}) {
+/** Retouch photos `idxs` with `settings` and save them (`own`: photos edited on their own keep
+ *  their edit; `xmp`: RAW colour settings into .xmp for Lightroom; `saveAs`: format, quality,
+ *  size, folder and EXIF, as the dialog gave them). */
+async function rtSaveMany(idxs, settings, { own = false, xmp = false, saveAs = rtSaveAs() } = {}) {
   busy(true, `Đang chỉnh ${idxs.length} ảnh…`);
   try {
-    const r = await invoke("retouch_save", { id: st.sid, idxs, settings, quality: 95, own, xmp });
+    const r = await invoke("retouch_save", { id: st.sid, idxs, settings, own, xmp, format: saveAs.format, quality: saveAs.quality, longSide: saveAs.longSide, dest: saveAs.dest || null, exif: saveAs.exif });
     busy(false);
     const lr = r.xmp || r.xmp_lightroom ? ` · .xmp cho Lightroom: ${r.xmp} ảnh RAW${r.xmp_lightroom ? `, ${r.xmp_lightroom} ảnh đã chỉnh trong Lightroom nên giữ nguyên` : ""}` : "";
-    toast(`Đã lưu ${r.saved} ảnh đã chỉnh${lr}${r.errors.length ? `, <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""} · <a id="openRt">Mở thư mục</a>`, 15000);
+    const png = r.png_for_alpha ? ` · ${r.png_for_alpha} ảnh tách nền lưu thành PNG để giữ nền trong suốt` : "";
+    toast(`Đã lưu ${r.saved} ảnh đã chỉnh${lr}${png}${r.errors.length ? `, <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""} · <a id="openRt">Mở thư mục</a>`, 15000);
     const a = document.getElementById("openRt");
     if (a) a.onclick = () => T.opener.openPath(r.out_dir);
   } catch (e) {
@@ -1603,7 +1657,7 @@ async function rtPasteSel() {
   if (!idxs.length) { toast("Tích các ảnh cần chỉnh trước (Ctrl+bấm từng ảnh, Shift+bấm cả dải), rồi bấm Ctrl+V."); return; }
   const m = meta();
   const look = c.look && c.look !== "Gốc" ? ` (màu «${c.look}»)` : "";
-  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh đang tích bằng cài đặt đã sao chép${look} và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${c.settings.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Dán chỉnh ảnh" });
+  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh đang tích bằng cài đặt đã sao chép${look} và lưu bản đã chỉnh. Ảnh gốc giữ nguyên.`, { title: "Dán chỉnh ảnh", folder: (m && m.name) || "…", alpha: c.settings.background === "transparent" });
   if (!how) return;
   await rtSaveMany(idxs, c.settings, how);
 }

@@ -188,6 +188,10 @@ fn raw_preview_bytes(path: &Path) -> Result<(Vec<u8>, Exif)> {
             let len = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as u64;
             ranges.push(JpegRange { offset: off, len });
         }
+    } else if exif::is_cr3(&head) {
+        // CR3: the camera's EXIF is in boxes of its own (its JPEGs carry none); the JPEGs are
+        // found by the scan below.
+        exif = exif::cr3_exif(&mut src).unwrap_or_default();
     } else if let Some(info) = exif::parse_tiff(&mut src, 0) {
         exif = info.exif;
         ranges = info.jpegs;

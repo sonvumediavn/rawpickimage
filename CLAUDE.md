@@ -41,6 +41,7 @@ rawpickimage/
 │       ├── rating.rs         đọc sao trên máy ảnh (EXIF/XMP nhúng/sidecar)
 │       ├── xmp.rs            đọc/ghi sidecar .xmp: xmp:Rating, xmp:Label, lr:hierarchicalSubject
 │       ├── export.rs         xuất ảnh chọn, kiểm tra CRC32
+│       ├── meta.rs           EXIF gốc + hồ sơ màu sRGB cho mọi ảnh xuất (JPG/TIFF/PNG/WebP)
 │       ├── rawdev.rs develop.rs lut.rs                 giải mã RAW thật (rawler), chỉnh màu, LUT
 │       ├── rawcolor.rs recipe.rs                      nhiệt độ màu K theo ma trận máy ảnh, thông số riêng từng ảnh
 │       ├── people.rs         nhóm Nữ/Nam/Trẻ em/Người lớn tuổi, người trong album (Phase 5)
@@ -65,6 +66,8 @@ Hiện trạng:
 - Thêm 2026-12-12: `xmp.rs`; sao 1–5 và nhãn màu trong app; tự chuyển ảnh; tải trước 10/5; ghi XMP khi xuất.
 - Quyết định: **giữ giao diện JS hiện có** thay vì viết lại React/Tailwind, **giữ bộ đệm JSON** thay vì SQLite
   (đủ nhanh cho show 3.000+ ảnh; chỉ chuyển SQLite khi cần truy vấn chéo nhiều show).
+- Thêm 2026-12-22: CR3 đọc EXIF từ hộp CMT1/CMT2 trong `moov` (trước đó CR3 không có giờ chụp, hướng xoay vì JPEG
+  nhúng của CR3 không mang EXIF); bộ đệm ảnh lớn của trình xem là LRU 80 ảnh (dùng lại thì thành mới nhất).
 
 ## Phase 2: Basic AI & Instant 1:1 Loupe
 
@@ -122,7 +125,18 @@ Thêm 2026-12-13 (bước 1–2 của thiết kế):
   (`retouch_gpu_source`, `file_bytes`); bản web `POST /api/bin/<lệnh>`. Thử trên Linux: Chromium cần
   `--use-angle=vulkan --enable-features=Vulkan --use-vulkan=swiftshader`, thiếu là mất card khi vẽ lên canvas.
 - Xuất ảnh vẫn chạy CPU (giống hệt xem trước).
-Chưa có: xuất bằng `wgpu` theo ô, `lcms2`/ICC, méo ống kính, mặt nạ cục bộ, xoá vật thể, hàng đợi xuất.
+Thêm 2026-12-22 (đối chiếu đặc tả «portrait-retouch-app»):
+- LUT `.cube` nội suy tứ diện (`Lut::at`, như Resolve/Photoshop): màu xám chỉ trộn từ các điểm xám của lưới.
+- Lưu ở «Chỉnh ảnh»: hộp thoại chọn JPG/TIFF/PNG, chất lượng, cạnh dài (Lanczos-3, không phóng to), thư mục, giữ EXIF
+  (nhớ trong `localStorage` `rtSaveAs`). Thư mục mặc định «… anh chinh» là của app: lưu lại thì thay bản cũ; thư mục tự chọn
+  không bao giờ ghi đè (thêm _2); không cho lưu vào thư mục chứa ảnh gốc. Ảnh nền trong suốt chọn JPG thì thành PNG.
+  Hai ảnh cùng lúc khi máy ≥ 4 nhân (`save_workers`, mỗi ảnh 45 MP cần ~1 GB): nhanh ~1,8 lần trên máy thử.
+- Mọi ảnh xuất (Chỉnh ảnh, chuyển định dạng) mang EXIF gốc chép từng thẻ (`meta.rs`: IFD0 chỉ giữ máy, ngày, tác giả,
+  bản quyền; Exif IFD bỏ maker note, Interop, vùng chủ thể, độ phân giải cảm biến; Orientation 1, ColorSpace sRGB, kích thước
+  mới; GPS giữ nguyên; không thumbnail) và hồ sơ sRGB v2 tự tạo (~2,5 KB, đường cong 1024 điểm). Ảnh đăng fanpage chỉ
+  nhúng ICC, không EXIF (không lộ GPS, số máy).
+Chưa có: xuất bằng `wgpu` theo ô, `lcms2` (đọc hồ sơ màu của ảnh vào, ví dụ JPEG Adobe RGB; ảnh ra đã nhúng sRGB), méo
+ống kính, mặt nạ cục bộ, xoá vật thể, hàng đợi xuất.
 
 ## Phase 5: AI Portrait & Commercial Retouch Engine
 
@@ -208,8 +222,19 @@ Thêm 2026-12-16 (bước 5: «Khử lóa kính», `glassesGlare`, nhóm Đẹp 
 - Kết quả: kính sạch đổi trung bình ~1/255 trong tròng, tối đa 8/255 trên ảnh thật; vệt flash trên da vá gần sạch;
   ánh màu trong khoảng màu da của chính mặt đó (xanh nhẹ trên da xám) và phản chiếu có hình sắc nét (cửa sổ) chỉ nhạt
   bớt; chỗ lóa đè lên chính con mắt không vẽ lại. Kiểm thử: `core/tests/glare_model.rs` (kính vẽ lên ảnh NASA).
+Thêm 2026-12-22: mặt nạ người (đầu ra 320×320 của u2net) lưu đĩa ở `<phiên>/retouch/mat-na/<file_key>-<cỡ>-<giờ sửa>-u2net.png`
+(PNG 16 bit): xem trước, phóng to và lưu dùng chung, mỗi ảnh chỉ chạy model một lần (mở lại ảnh 16 s → 0,7 s; lúc lưu không tách lại).
 Bước 6 (GPU cho nắn dáng và Crop-Delta-Blend), đo 2026-12-16: chưa cần. Nắn mặt + dáng trên CPU ~20 ms ở ảnh 1,8 MP
 (cỡ xem trước), ~0,75 s ở ảnh 24 MP khi xuất; phần chậm là các model AI (mặt nạ người ~5,5 s, vá phông nền ~2,5 s lần đầu
 mỗi ảnh, máy thử 4 nhân), GPU cho phép nắn không làm nhanh hơn thấy được. Bước 7 (`ort`): mọi model vẫn chạy được bằng
 `tract` nên chưa cần; chỉ thêm `ort` + DirectML nếu cần tăng tốc model AI bằng card đồ hoạ (bản cài nặng thêm ~50 MB).
 Chưa có: `wgpu`.
+
+## Đặc tả 2026-12-22 («portrait-retouch-app»)
+
+Anh Sơn gửi sơ đồ và đặc tả React + TypeScript + Vite, `ort` + CUDA/CoreML, BiSeNet, `wgpu`, `rayon`, chia 4 Phase; trên thẻ
+chọn anh chọn **nâng cấp app hiện có, chỉ bổ sung phần thiếu**. Đã bổ sung (xem các mục 2026-12-22 ở trên): EXIF + ICC khi
+xuất, xuất TIFF/PNG, chọn cỡ và thư mục, lưu song song, LUT tứ diện, mặt nạ lưu đĩa, LRU. Giữ có chủ ý: giao diện JS thuần;
+`tract` CPU thay `ort` + CUDA (máy văn phòng không có card NVIDIA, bản cài nhẹ); không dùng BiSeNet (trọng số học trên
+CelebAMask-HQ, phi thương mại) mà selfie multiclass + lưới 478 điểm; xuất bằng CPU (giống hệt xem trước, chạy cả máy không
+card); model tải trong app thay vì Git LFS.

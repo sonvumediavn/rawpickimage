@@ -326,27 +326,31 @@ pub fn parse_tiff(src: &mut dyn ByteSource, base: u64) -> Option<TiffInfo> {
         }
     }
     if let Some(off) = exif_ifd {
-        if let Some((entries, _)) = read_ifd(&mut r, off) {
-            for e in &entries {
-                match e.tag {
-                    0x829A => info.exif.exposure_s = e.rational(&mut r),
-                    0x829D => info.exif.fnumber = e.rational(&mut r),
-                    0x8827 => info.exif.iso = e.first_u32(&mut r),
-                    0x9003 => info.exif.datetime = e.string(&mut r),
-                    0x9291 => info.exif.subsec = e.string(&mut r),
-                    0x920A => info.exif.focal_mm = e.rational(&mut r),
-                    0xA431 => info.exif.serial = e.string(&mut r),
-                    0xA434 => info.exif.lens = e.string(&mut r),
-                    _ => {}
-                }
-            }
-        }
+        read_exif_ifd(&mut r, off, &mut info.exif);
     }
     Some(info)
 }
 
-/// EXIF from a JPEG's APP1 segment.
-pub fn jpeg_exif(jpeg: &[u8]) -> Option<Exif> {
+/// The capture settings in the Exif IFD at `off`.
+fn read_exif_ifd(r: &mut Reader, off: u64, x: &mut Exif) {
+    let Some((entries, _)) = read_ifd(r, off) else { return };
+    for e in &entries {
+        match e.tag {
+            0x829A => x.exposure_s = e.rational(r),
+            0x829D => x.fnumber = e.rational(r),
+            0x8827 => x.iso = e.first_u32(r),
+            0x9003 => x.datetime = e.string(r),
+            0x9291 => x.subsec = e.string(r),
+            0x920A => x.focal_mm = e.rational(r),
+            0xA431 => x.serial = e.string(r),
+            0xA434 => x.lens = e.string(r),
+            _ => {}
+        }
+    }
+}
+
+/// Where the TIFF structure of a JPEG's EXIF (APP1) starts.
+pub fn jpeg_exif_at(jpeg: &[u8]) -> Option<usize> {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return None;
     }
@@ -361,12 +365,222 @@ pub fn jpeg_exif(jpeg: &[u8]) -> Option<Exif> {
         }
         let len = u16::from_be_bytes([jpeg[p + 2], jpeg[p + 3]]) as usize;
         if m == 0xE1 && jpeg.get(p + 4..p + 10) == Some(b"Exif\0\0") {
-            let mut s: &[u8] = jpeg;
-            return parse_tiff(&mut s, (p + 10) as u64).map(|i| i.exif);
+            return Some(p + 10);
         }
         p += 2 + len;
     }
     None
+}
+
+/// EXIF from a JPEG's APP1 segment.
+pub fn jpeg_exif(jpeg: &[u8]) -> Option<Exif> {
+    let at = jpeg_exif_at(jpeg)?;
+    let mut s: &[u8] = jpeg;
+    parse_tiff(&mut s, at as u64).map(|i| i.exif)
+}
+
+// ---------------------------------------------------------------- Canon CR3
+
+/// The box of Canon's metadata inside a CR3's `moov`.
+const CR3_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+
+/// Whether a file starting with `head` is a Canon CR3 (an ISO media file of brand "crx ").
+pub fn is_cr3(head: &[u8]) -> bool {
+    head.len() >= 12 && &head[4..8] == b"ftyp" && &head[8..12] == b"crx "
+}
+
+/// The boxes in `start..end` of an ISO media file: (type, content start, content end).
+fn boxes(src: &mut dyn ByteSource, start: u64, end: u64) -> Vec<([u8; 4], u64, u64)> {
+    let mut out = vec![];
+    let mut p = start;
+    while p.saturating_add(8) <= end && out.len() < 256 {
+        let Some(h) = src.read_at(p, 8) else { break };
+        let typ = [h[4], h[5], h[6], h[7]];
+        let (size, head) = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {
+            0 => (end - p, 8),
+            1 => match src.read_at(p + 8, 8) {
+                Some(b) => (u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]), 16),
+                None => break,
+            },
+            s => (s as u64, 8),
+        };
+        if size < head || p.saturating_add(size) > end {
+            break;
+        }
+        out.push((typ, p + head, p + size));
+        p += size;
+    }
+    out
+}
+
+/// Where a CR3 keeps its TIFF structures: CMT1 (IFD0), CMT2 (Exif IFD), CMT4 (GPS IFD).
+fn cr3_tiffs(src: &mut dyn ByteSource) -> Vec<([u8; 4], u64)> {
+    let size = src.size();
+    let Some(moov) = boxes(src, 0, size).into_iter().find(|b| &b.0 == b"moov") else { return vec![] };
+    for (t, s, e) in boxes(src, moov.1, moov.2) {
+        if &t == b"uuid" && src.read_at(s, 16).as_deref() == Some(&CR3_UUID[..]) {
+            return boxes(src, s + 16, e).into_iter().filter(|b| matches!(&b.0, b"CMT1" | b"CMT2" | b"CMT4")).map(|b| (b.0, b.1)).collect();
+        }
+    }
+    vec![]
+}
+
+/// A reader for the TIFF structure at `base`, and where its first IFD is.
+fn tiff_at(src: &mut dyn ByteSource, base: u64) -> Option<(Reader<'_>, u64)> {
+    let hdr = src.read_at(base, 8)?;
+    let le = match &hdr[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let mut r = Reader { src, base, le };
+    let first = r.u32(4)? as u64;
+    Some((r, first))
+}
+
+/// EXIF of a Canon CR3: kept in boxes of their own, not in a TIFF structure at the start.
+pub fn cr3_exif(src: &mut dyn ByteSource) -> Option<Exif> {
+    let mut x = Exif::default();
+    let mut found = false;
+    for (t, base) in cr3_tiffs(src) {
+        if &t == b"CMT1" {
+            if let Some(i) = parse_tiff(src, base) {
+                x.merge_missing(&i.exif);
+                found = true;
+            }
+        } else if &t == b"CMT2" {
+            if let Some((mut r, first)) = tiff_at(src, base) {
+                let mut e = Exif::default();
+                read_exif_ifd(&mut r, first, &mut e);
+                x.merge_missing(&e);
+                found = true;
+            }
+        }
+    }
+    found.then_some(x)
+}
+
+// ---------------------------------------------------------------- tags as stored, to copy
+
+/// Largest value of one tag copied into an export (a few cameras write kilobytes of padding
+/// or private data into ordinary tags).
+const MAX_TAG: usize = 8 * 1024;
+
+/// One IFD entry as stored: its type, count and value bytes, little-endian whatever the
+/// byte order of the file it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawTag {
+    pub id: u16,
+    pub typ: u16,
+    pub count: u32,
+    pub data: Vec<u8>,
+}
+
+/// The tags of a photo's IFD0, Exif IFD and GPS IFD, as stored (without the pointers that
+/// link them).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RawIfds {
+    pub ifd0: Vec<RawTag>,
+    pub exif: Vec<RawTag>,
+    pub gps: Vec<RawTag>,
+}
+
+/// Which IFD the first one of a TIFF structure is: IFD0 for a TIFF file or a JPEG's EXIF; a
+/// CR3 keeps its Exif and GPS IFDs in TIFF structures of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstIfd {
+    Ifd0,
+    Exif,
+    Gps,
+}
+
+/// Bytes that change places together when the byte order changes.
+fn unit_size(t: u16) -> usize {
+    match t {
+        3 | 8 => 2,
+        4 | 5 | 9 | 10 | 11 | 13 => 4,
+        12 => 8,
+        _ => 1,
+    }
+}
+
+impl Entry {
+    fn raw(&self, r: &mut Reader) -> Option<RawTag> {
+        if !(1..=13).contains(&self.typ) {
+            return None;
+        }
+        let size = (type_size(self.typ) as usize).checked_mul(self.count as usize)?;
+        if size == 0 || size > MAX_TAG {
+            return None;
+        }
+        let mut data = r.bytes(self.value_at, size)?;
+        if !r.le {
+            for c in data.chunks_exact_mut(unit_size(self.typ)) {
+                c.reverse();
+            }
+        }
+        Some(RawTag { id: self.tag, typ: self.typ, count: self.count, data })
+    }
+}
+
+/// The tags of the IFD at `off`, and where the Exif and GPS IFDs it points to are.
+fn ifd_tags(r: &mut Reader, off: u64) -> (Vec<RawTag>, Option<u64>, Option<u64>) {
+    let (mut tags, mut exif, mut gps) = (vec![], None, None);
+    if off < 8 {
+        return (tags, exif, gps);
+    }
+    let Some((entries, _)) = read_ifd(r, off) else { return (tags, exif, gps) };
+    for e in &entries {
+        match e.tag {
+            0x8769 => exif = e.first_u32(r).map(u64::from),
+            0x8825 => gps = e.first_u32(r).map(u64::from),
+            _ => tags.extend(e.raw(r)),
+        }
+    }
+    (tags, exif, gps)
+}
+
+/// The tags of the TIFF structure at `base` in `src`, as stored.
+pub fn raw_ifds(src: &mut dyn ByteSource, base: u64, first: FirstIfd) -> Option<RawIfds> {
+    let (mut r, at) = tiff_at(src, base)?;
+    let mut out = RawIfds::default();
+    let (tags, exif, gps) = ifd_tags(&mut r, at);
+    match first {
+        FirstIfd::Exif => out.exif = tags,
+        FirstIfd::Gps => out.gps = tags,
+        FirstIfd::Ifd0 => {
+            out.ifd0 = tags;
+            if let Some(o) = exif.filter(|&o| o != at) {
+                out.exif = ifd_tags(&mut r, o).0;
+            }
+            if let Some(o) = gps.filter(|&o| o != at) {
+                out.gps = ifd_tags(&mut r, o).0;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The tags of a Canon CR3, as stored.
+pub fn cr3_raw_ifds(src: &mut dyn ByteSource) -> Option<RawIfds> {
+    let mut out = RawIfds::default();
+    let mut found = false;
+    for (t, base) in cr3_tiffs(src) {
+        let first = match &t {
+            b"CMT1" => FirstIfd::Ifd0,
+            b"CMT2" => FirstIfd::Exif,
+            _ => FirstIfd::Gps,
+        };
+        if let Some(x) = raw_ifds(src, base, first) {
+            found = true;
+            match first {
+                FirstIfd::Ifd0 => out.ifd0 = x.ifd0,
+                FirstIfd::Exif => out.exif = x.exif,
+                FirstIfd::Gps => out.gps = x.gps,
+            }
+        }
+    }
+    found.then_some(out)
 }
 
 #[cfg(test)]

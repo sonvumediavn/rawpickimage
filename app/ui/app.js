@@ -1747,8 +1747,10 @@ async function renderDetail() {
 const zoom = { idx: -1, s: 1, tx: 0, ty: 0, bw: 1, bh: 1, full: false, fullLoading: null, drag: null, seq: 0 };
 const Z_MAX = 8;
 
-/** Large previews already made (and warmed in the browser), by session and photo. */
+/** Large previews already made (and warmed in the browser), by session and photo, least
+ *  recently used first: past 80, the one looked at longest ago is forgotten. */
 const bigCache = new Map();
+const BIG_KEEP = 80;
 /** Previews being made run two at a time; the photo on screen jumps the queue. */
 const bigQueue = [];
 let bigRunning = 0;
@@ -1777,12 +1779,18 @@ function bigPreview(i, urgent) {
     pr.catch(() => bigCache.delete(key));
     bigCache.set(key, pr);
     if (urgent) bigQueue.unshift(job); else bigQueue.push(job);
-    if (bigCache.size > 80) bigCache.delete(bigCache.keys().next().value);
+    while (bigCache.size > BIG_KEEP) bigCache.delete(bigCache.keys().next().value);
     bigPump();
-  } else if (urgent) {
-    // Already waiting behind prefetches: move it to the front.
-    const at = bigQueue.findIndex((j) => j.key === key);
-    if (at > 0) bigQueue.unshift(bigQueue.splice(at, 1)[0]);
+  } else {
+    // Used again: now the most recent.
+    const pr = bigCache.get(key);
+    bigCache.delete(key);
+    bigCache.set(key, pr);
+    if (urgent) {
+      // Already waiting behind prefetches: move it to the front.
+      const at = bigQueue.findIndex((j) => j.key === key);
+      if (at > 0) bigQueue.unshift(bigQueue.splice(at, 1)[0]);
+    }
   }
   return bigCache.get(key);
 }

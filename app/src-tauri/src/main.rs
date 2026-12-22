@@ -2628,6 +2628,8 @@ struct Args {
     own: bool,
     /// «Chỉnh ảnh» saving: a RAW photo's colour settings also go into its .xmp for Lightroom.
     xmp: bool,
+    /// Saving: the camera's EXIF goes into each saved photo (default yes).
+    exif: Option<bool>,
     /// «Chỉnh ảnh»: a change to the people marked in the album (`retouch_ui::PeopleOp`).
     op: Option<serde_json::Value>,
 }
@@ -2702,7 +2704,16 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "retouch_preview" => json(retouch_ui::op_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), a.draft)?),
         "retouch_detail" => json(retouch_ui::op_detail(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), need(a.crop, "crop")?, a.long_side.unwrap_or(2000), a.before)?),
         "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
-        "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95), a.own, a.xmp)?),
+        "retouch_save" => {
+            let how = retouch_ui::SaveAs {
+                format: a.format.unwrap_or_default(),
+                quality: a.quality.unwrap_or(95).clamp(60, 100),
+                long_side: a.long_side.unwrap_or(0),
+                dest: a.dest.filter(|d| !d.trim().is_empty()).map(PathBuf::from),
+                exif: a.exif.unwrap_or(true),
+            };
+            json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), how, a.own, a.xmp)?)
+        }
         "retouch_recipe_get" => json(retouch_ui::op_recipe_get(app, need(a.id, "id")?, need(a.idx, "idx")?)?),
         "retouch_recipe_set" => json(retouch_ui::op_recipe_set(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.settings, "settings")?)?),
         "retouch_recipes" => json(retouch_ui::op_recipes(app, need(a.id, "id")?)?),

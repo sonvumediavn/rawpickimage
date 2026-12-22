@@ -523,10 +523,40 @@ fn plate_for(c: &mut Cached, s: &Settings, bodies: &[rawpick_core::pose::Skeleto
     retouch::plate(&c.img, pm, &moves, ai, &mut c.plate_tiles, quick)
 }
 
-/// Person mask at the size of `img`.
-fn person_mask(app: &App, img: &image::RgbImage) -> Option<Plane> {
-    let seg = segmenter(app)?;
-    let low = seg.person(img).ok()?;
+/// Where the segmenter's outline of the people in photo `path` is kept: by the file and its
+/// size and time, so a photo replaced under the same name is looked at again.
+fn mask_file(work: &Path, path: &Path) -> Option<PathBuf> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(work.join("retouch").join("mat-na").join(format!("{}-{:x}-{:x}-u2net.png", rawpick_core::analyze::file_key(path), m.len(), t)))
+}
+
+/// The segmenter's outline (its own 320×320 output) of the people in `img`, photo `path`: kept
+/// on disk (16-bit PNG), so the model, seconds per photo, looks at each photo once. The preview,
+/// the zoomed-in view and saving all reuse it (the model sees the photo at 320 px whatever size
+/// it is given).
+fn person_low(app: &App, work: &Path, path: &Path, img: &image::RgbImage) -> Option<Plane> {
+    let file = mask_file(work, path);
+    if let Some(p) = file.as_ref().and_then(|f| image::open(f).ok()).map(|i| i.to_luma16()) {
+        let (w, h) = (p.width() as usize, p.height() as usize);
+        return Some(Plane { w, h, d: p.as_raw().iter().map(|&v| v as f32 / 65535.0).collect() });
+    }
+    let low = segmenter(app)?.person(img).ok()?;
+    if let Some(f) = file {
+        let px: Vec<u16> = low.d.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16).collect();
+        if let Some(g) = image::ImageBuffer::<image::Luma<u16>, _>::from_raw(low.w as u32, low.h as u32, px) {
+            let mut out = vec![];
+            if image::DynamicImage::ImageLuma16(g).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).is_ok() {
+                let _ = write_atomic(&f, &out);
+            }
+        }
+    }
+    Some(low)
+}
+
+/// Person mask at the size of `img` (photo `path` of the session kept in `work`).
+fn person_mask(app: &App, work: &Path, path: &Path, img: &image::RgbImage) -> Option<Plane> {
+    let low = person_low(app, work, path, img)?;
     let (w, h) = (img.width(), img.height());
     if w.max(h) <= MASK_LONG {
         return Some(retouch::refine_mask(img, &low));
@@ -855,7 +885,7 @@ pub fn op_preview(app: &Arc<App>, id: u32, idx: usize, s: Settings, draft: bool)
     // While a slider is dragged, a mask only the kept background needs is not waited for (it
     // takes seconds): that quick picture bends the background, the one on release keeps it.
     if c.person.is_none() && (wants_person(&s) || (!draft && retouch::keeps_background(&s))) {
-        c.person = person_mask(app, &c.img);
+        c.person = person_mask(app, &work, &path, &c.img);
         c.draft = None;
     }
     let who = body_face_for(&s, &c.faces);
@@ -1039,7 +1069,7 @@ pub fn op_detail(app: &Arc<App>, id: u32, idx: usize, s: Settings, crop: [f32; 4
         if newer() {
             return none();
         }
-        z.c.person = person_mask(app, &z.c.img);
+        z.c.person = person_mask(app, &work, &path, &z.c.img);
         z.shown = None;
     }
     let shown = if before {
@@ -1165,6 +1195,8 @@ pub struct SaveReport {
     xmp: usize,
     /// RAW photos already edited in Lightroom: their .xmp was left as it was.
     xmp_lightroom: usize,
+    /// Photos with a transparent background saved as PNG although JPG was asked for.
+    png_for_alpha: usize,
 }
 
 /// «<folder> anh chinh» next to the show's folder.
@@ -1173,134 +1205,258 @@ fn out_dir_for(source: &Path) -> PathBuf {
     source.parent().unwrap_or(source).join(format!("{name} anh chinh"))
 }
 
-/// Save photos `idxs` edited with `given` into «… anh chinh». `own`: a photo with an edit of its
+/// How «Chỉnh ảnh» saves: the file format, size and folder, and whether the camera's EXIF goes
+/// with each photo.
+pub struct SaveAs {
+    /// JPG, TIFF or PNG (Keep: JPG).
+    pub format: rawpick_core::convert::Format,
+    /// JPG quality.
+    pub quality: u8,
+    /// Long side in pixels; 0 keeps the photo's own size (never enlarged).
+    pub long_side: u32,
+    /// The folder to save into; None: «<folder> anh chinh» beside the show's folder.
+    pub dest: Option<PathBuf>,
+    /// The camera's EXIF (when it was taken, camera, lens, GPS, author) goes into each photo.
+    pub exif: bool,
+}
+
+/// Photos saved at once: two when the computer has the cores for it. Each holds a full-size
+/// photo and its AI parts (about a gigabyte at 45 MP), and the models of one photo run partly
+/// on one core, so a second photo uses the others meanwhile.
+fn save_workers(n: usize) -> usize {
+    let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
+    if cores >= 4 { n.min(2) } else { 1 }
+}
+
+/// Size `w`×`h` brought down to a long side of `long` (0: as it is).
+fn fit_long(w: u32, h: u32, long: u32) -> (u32, u32) {
+    let l = w.max(h);
+    if long == 0 || l <= long {
+        return (w, h);
+    }
+    let k = long as f64 / l as f64;
+    (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1))
+}
+
+/// Names of the saved photos, in the order given: a second photo of one name (another camera,
+/// another folder) gets _2, a third _3, whichever is finished first.
+fn save_names(paths: &[PathBuf]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    paths
+        .iter()
+        .map(|p| {
+            let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "anh".into());
+            let k = seen.entry(stem.to_lowercase()).or_insert(0);
+            *k += 1;
+            if *k == 1 { stem } else { format!("{stem}_{k}") }
+        })
+        .collect()
+}
+
+/// What saving one photo did: its .xmp for Lightroom (None: none written, Some(false): an edit
+/// made in Lightroom kept), and whether it went to PNG for its transparency.
+struct SavedOne {
+    xmp: Option<bool>,
+    png_for_alpha: bool,
+}
+
+/// Save photos `idxs` edited with `given` as `how` says. `own`: a photo with an edit of its
 /// own is saved with that edit, the others with `given`. `xmp`: a RAW photo's colour settings
 /// also go into its .xmp, so Lightroom / Camera Raw opens it with the same colours (an edit
 /// made in Lightroom is never overwritten). Each saved photo keeps the edit it was saved with.
-pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, given: Settings, quality: u8, own: bool, xmp: bool) -> Result<SaveReport, String> {
-    let (paths, source) = {
+pub fn op_save(app: &Arc<App>, id: u32, idxs: Vec<usize>, given: Settings, how: SaveAs, own: bool, xmp: bool) -> Result<SaveReport, String> {
+    let (paths, source, src_dirs) = {
         let map = app.sessions.lock().unwrap();
         let sess = map.get(&id).ok_or("Phiên đã đóng")?;
         let paths: Vec<PathBuf> = idxs.iter().filter_map(|i| sess.items.get(*i).map(|x| x.path.clone())).collect();
-        (paths, sess.source.clone().ok_or("Phiên chưa có thư mục")?)
+        let dirs: std::collections::HashSet<PathBuf> = sess.items.iter().filter_map(|x| x.path.parent().map(|d| d.to_path_buf())).collect();
+        (paths, sess.source.clone().ok_or("Phiên chưa có thư mục")?, dirs)
     };
     let work = pipeline::work_dir(&app.data_dir, Path::new(&source));
     let book = own.then(|| recipe_book(&work));
     // People marked in the album: every face is looked at, to give each the settings of who it is.
     let marked = !with_album(&work, |a| a.is_empty());
-    let (mut kept, mut xmp_n, mut xmp_lr) = (vec![], 0usize, 0usize);
     if paths.is_empty() {
         return Err("Chưa có ảnh nào để chỉnh".into());
     }
-    let out_dir = out_dir_for(Path::new(&source));
+    let out_dir = how.dest.clone().unwrap_or_else(|| out_dir_for(Path::new(&source)));
+    // The originals' folders stay as they were: edits beside them would be read as new photos.
+    let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+    if src_dirs.iter().any(|d| same(d, &out_dir)) {
+        return Err("Chọn thư mục khác thư mục chứa ảnh gốc để lưu ảnh đã chỉnh".into());
+    }
     std::fs::create_dir_all(&out_dir).map_err(|e| export_err(&e))?;
+    // «… anh chinh» is the app's own: saving a photo again replaces its earlier edit. In a
+    // folder chosen by hand, a file already there is never replaced (the new one gets _2).
+    let claimed: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(how.dest.is_some().then(Default::default));
     let on_step = emitter(app, None);
     app.card_cancel.store(false, Ordering::SeqCst);
-    let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let (mut saved, mut errors) = (0usize, vec![]);
+    let names = save_names(&paths);
     let n = paths.len();
-    for (k, p) in paths.iter().enumerate() {
-        if app.card_cancel.load(Ordering::SeqCst) {
-            break;
+    let mine_of = |p: &Path| -> Settings { book.as_ref().and_then(|b| b.get(p)).and_then(|r| serde_json::from_value(r.settings.clone()).ok()).unwrap_or_else(|| given.clone()) };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Result<SavedOne, String>)>> = Mutex::new(Vec::with_capacity(n));
+    on_step(0, n, "Đang chỉnh và lưu ảnh");
+    std::thread::scope(|sc| {
+        for _ in 0..save_workers(n) {
+            sc.spawn(|| loop {
+                if app.card_cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                let k = next.fetch_add(1, Ordering::SeqCst);
+                if k >= n {
+                    break;
+                }
+                let p = &paths[k];
+                let r = save_one(app, &work, p, &mine_of(p), marked, &out_dir.join(&names[k]), &how, xmp, &claimed);
+                results.lock().unwrap().push((k, r));
+                on_step(done.fetch_add(1, Ordering::SeqCst) + 1, n, "Đang chỉnh và lưu ảnh");
+            });
         }
-        on_step(k, n, "Đang chỉnh và lưu ảnh");
-        let mine: Settings = book.as_ref().and_then(|b| b.get(p)).and_then(|r| serde_json::from_value(r.settings.clone()).ok()).unwrap_or_else(|| given.clone());
-        let s = with_look(app, mine.clone());
-        let mut one = || -> Result<(), String> {
-            let Loaded { img, raw, .. } = load_retouch(p, u32::MAX)?;
-            // RAW: developed with this edit's white balance and exposure (the AI parts are
-            // made on the photo as shot, then carried over, as in the preview).
-            let base = raw.as_deref().and_then(|r| developed(r, &s));
-            let is_raw = raw.is_some();
-            // Its white balance in Kelvin, for Lightroom (a RAW photo only).
-            let wb = raw.as_deref().and_then(|r| r.color.kelvin(s.dev.temp, s.dev.tint));
-            drop(raw);
-            let faces = if s.needs_faces() || s.style.is_some() || marked { faces_of(app, &img) } else { vec![] };
-            let s = if marked && !faces.is_empty() {
-                let seen = seen_of(&faces, &prints_of(app, &img, &faces), img.width(), img.height());
-                with_people(&work, p, &s, &seen).0
-            } else {
-                s.clone()
-            };
-            let s_run = if is_raw { without_raw_parts(&s) } else { s.clone() };
-            let mut extras = extras_of(app, &img, &faces);
-            if s.any(|x| x.fabric > 0.0) {
-                add_clothes(app, &img, &faces, &mut extras);
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(k, _)| *k);
+    let mut rep = SaveReport { out_dir: out_dir.display().to_string(), saved: 0, errors: vec![], xmp: 0, xmp_lightroom: 0, png_for_alpha: 0 };
+    let mut kept = vec![];
+    for (k, r) in results {
+        let p = &paths[k];
+        match r {
+            Ok(one) => {
+                rep.saved += 1;
+                match one.xmp {
+                    Some(true) => rep.xmp += 1,
+                    Some(false) => rep.xmp_lightroom += 1,
+                    None => {}
+                }
+                rep.png_for_alpha += one.png_for_alpha as usize;
+                kept.push((p.clone(), mine_of(p)));
             }
-            if s.any(|x| x.glasses_glare > 0.0) {
-                add_glasses(app, &img, &faces, &mut extras);
-            }
-            let mask = if mask_needed(&s) { person_mask(app, &img) } else { None };
-            let person = if wants_person(&s) { mask.as_ref() } else { None };
-            let bodies = bodies_of(app, &img, &faces, body_face_for(&s, &faces));
-            let ai = inpainter(app);
-            let staged = match ai.as_deref() {
-                Some(ai) => {
-                    let filled = retouch::ai_fill_pass(&img, &faces, &extras, person, &s, ai);
-                    retouch::ai_skin_pass(&filled, &faces, &extras, &s, ai)
-                }
-                None => img.clone(),
-            };
-            // The background behind a reshaped person, made on the photo as shot.
-            let plate = match (&mask, ai.as_deref()) {
-                (Some(pm), Some(ai)) if retouch::keeps_background(&s) => {
-                    let moves = retouch::reshape_of(img.width(), img.height(), &faces, &extras, &bodies, &s);
-                    retouch::plate(&img, pm, &moves, ai, &mut retouch::PlateTiles::default(), false)
-                }
-                _ => None,
-            };
-            let r = match &base {
-                None => retouch::render_staged(&img, staged, &faces, &extras, &bodies, person, plate.as_ref(), &s_run),
-                Some(b) => {
-                    let staged = rawdev::rebase(&staged, &img, b);
-                    let plate = plate.map(|p| p.rebased(&img, b));
-                    retouch::render_staged(b, staged, &faces, &extras, &bodies, person, plate.as_ref(), &s_run)
-                }
-            };
-            drop(mask);
-            let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "anh".into());
-            let (bytes, ext) = match r.to_rgba() {
-                Some(rgba) => {
-                    let mut out = vec![];
-                    rgba.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-                    (out, "png")
-                }
-                None => (metrics::encode_jpeg(&r.rgb, quality.clamp(60, 100)).map_err(|e| format!("{e:#}"))?, "jpg"),
-            };
-            // Saving the same photo again replaces its earlier edit (this folder is ours);
-            // two files with one name in this batch get _2.
-            let mut dst = out_dir.join(format!("{stem}.{ext}"));
-            let mut k = 2;
-            while used.contains(&dst) {
-                dst = out_dir.join(format!("{stem}_{k}.{ext}"));
+            Err(e) => rep.errors.push(format!("{}: {e}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())),
+        }
+    }
+    if let Err(e) = keep_edits(&work, kept) {
+        rep.errors.push(format!("Không ghi nhớ được chỉnh riêng của từng ảnh: {e}"));
+    }
+    Ok(rep)
+}
+
+/// Edit photo `p` with `mine` and save it as `dst` (no extension yet) the way `how` says.
+/// `claimed`: in a folder chosen by hand, the files this batch has taken (a file already there
+/// is never replaced); None in the app's own folder.
+#[allow(clippy::too_many_arguments)]
+fn save_one(app: &App, work: &Path, p: &Path, mine: &Settings, marked: bool, dst: &Path, how: &SaveAs, xmp: bool, claimed: &Mutex<Option<std::collections::HashSet<PathBuf>>>) -> Result<SavedOne, String> {
+    use rawpick_core::convert::{self, Format};
+    use rawpick_core::meta::Pixels;
+    let s = with_look(app, mine.clone());
+    let Loaded { img, raw, .. } = load_retouch(p, u32::MAX)?;
+    // RAW: developed with this edit's white balance and exposure (the AI parts are
+    // made on the photo as shot, then carried over, as in the preview).
+    let base = raw.as_deref().and_then(|r| developed(r, &s));
+    let is_raw = raw.is_some();
+    // Its white balance in Kelvin, for Lightroom (a RAW photo only).
+    let wb = raw.as_deref().and_then(|r| r.color.kelvin(s.dev.temp, s.dev.tint));
+    drop(raw);
+    let faces = if s.needs_faces() || s.style.is_some() || marked { faces_of(app, &img) } else { vec![] };
+    let s = if marked && !faces.is_empty() {
+        let seen = seen_of(&faces, &prints_of(app, &img, &faces), img.width(), img.height());
+        with_people(work, p, &s, &seen).0
+    } else {
+        s.clone()
+    };
+    let s_run = if is_raw { without_raw_parts(&s) } else { s.clone() };
+    let mut extras = extras_of(app, &img, &faces);
+    if s.any(|x| x.fabric > 0.0) {
+        add_clothes(app, &img, &faces, &mut extras);
+    }
+    if s.any(|x| x.glasses_glare > 0.0) {
+        add_glasses(app, &img, &faces, &mut extras);
+    }
+    let mask = if mask_needed(&s) { person_mask(app, work, p, &img) } else { None };
+    let person = if wants_person(&s) { mask.as_ref() } else { None };
+    let bodies = bodies_of(app, &img, &faces, body_face_for(&s, &faces));
+    let ai = inpainter(app);
+    let staged = match ai.as_deref() {
+        Some(ai) => {
+            let filled = retouch::ai_fill_pass(&img, &faces, &extras, person, &s, ai);
+            retouch::ai_skin_pass(&filled, &faces, &extras, &s, ai)
+        }
+        None => img.clone(),
+    };
+    // The background behind a reshaped person, made on the photo as shot.
+    let plate = match (&mask, ai.as_deref()) {
+        (Some(pm), Some(ai)) if retouch::keeps_background(&s) => {
+            let moves = retouch::reshape_of(img.width(), img.height(), &faces, &extras, &bodies, &s);
+            retouch::plate(&img, pm, &moves, ai, &mut retouch::PlateTiles::default(), false)
+        }
+        _ => None,
+    };
+    let r = match &base {
+        None => retouch::render_staged(&img, staged, &faces, &extras, &bodies, person, plate.as_ref(), &s_run),
+        Some(b) => {
+            let staged = rawdev::rebase(&staged, &img, b);
+            let plate = plate.map(|p| p.rebased(&img, b));
+            retouch::render_staged(b, staged, &faces, &extras, &bodies, person, plate.as_ref(), &s_run)
+        }
+    };
+    drop((mask, img, base));
+    let (w0, h0) = r.rgb.dimensions();
+    let (w, h) = fit_long(w0, h0, how.long_side);
+    let rgba = r.to_rgba();
+    let mut fmt = if how.format == Format::Keep { Format::Jpeg } else { how.format };
+    // A transparent background needs a format that keeps it.
+    let png_for_alpha = rgba.is_some() && fmt == Format::Jpeg;
+    if png_for_alpha {
+        fmt = Format::Png;
+    }
+    let tags = if how.exif { rawpick_core::meta::exported(p, w, h) } else { None };
+    let small = |raw: &[u8], ch: u8| metrics::resize_fine(raw, w0, h0, w, h, ch).ok_or_else(|| "không thu nhỏ được ảnh".to_string());
+    let bytes = match rgba {
+        Some(a) if (w, h) == (w0, h0) => convert::encode_px(Pixels::Rgba(&a), fmt, how.quality, tags.as_ref()),
+        Some(a) => {
+            let a = image::RgbaImage::from_raw(w, h, small(a.as_raw(), 4)?).ok_or("ảnh lỗi")?;
+            convert::encode_px(Pixels::Rgba(&a), fmt, how.quality, tags.as_ref())
+        }
+        None if (w, h) == (w0, h0) => convert::encode_px(Pixels::Rgb(&r.rgb), fmt, how.quality, tags.as_ref()),
+        None => {
+            let c = image::RgbImage::from_raw(w, h, small(r.rgb.as_raw(), 3)?).ok_or("ảnh lỗi")?;
+            convert::encode_px(Pixels::Rgb(&c), fmt, how.quality, tags.as_ref())
+        }
+    }
+    .map_err(|e| format!("{e:#}"))?;
+    drop(r);
+    let named = |k: usize| {
+        let mut f = dst.as_os_str().to_owned();
+        if k > 1 {
+            f.push(format!("_{k}"));
+        }
+        f.push(".");
+        f.push(fmt.ext());
+        PathBuf::from(f)
+    };
+    let file = match claimed.lock().unwrap().as_mut() {
+        // The app's folder: the same photo saved again replaces its earlier edit.
+        None => named(1),
+        Some(taken) => {
+            let mut k = 1;
+            while named(k).exists() || taken.contains(&named(k)) {
                 k += 1;
             }
-            used.insert(dst.clone());
-            write_atomic(&dst, &bytes)?;
-            // Lightroom reads a DNG's settings from inside the file, never from a .xmp beside it.
-            let dng = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"));
-            if xmp && wb.is_some() && !dng {
-                match rawpick_core::xmp::write_develop(p, &rawpick_core::develop::to_crs(&s.dev, wb)) {
-                    Ok(true) => xmp_n += 1,
-                    Ok(false) => xmp_lr += 1,
-                    Err(e) => return Err(format!("đã lưu ảnh nhưng không ghi được .xmp: {e:#}")),
-                }
-            }
-            Ok(())
-        };
-        match one() {
-            Ok(()) => {
-                saved += 1;
-                kept.push((p.clone(), mine));
-            }
-            Err(e) => errors.push(format!("{}: {e}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())),
+            taken.insert(named(k));
+            named(k)
+        }
+    };
+    write_atomic(&file, &bytes)?;
+    // Lightroom reads a DNG's settings from inside the file, never from a .xmp beside it.
+    let dng = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"));
+    let mut xmp_done = None;
+    if xmp && wb.is_some() && !dng {
+        match rawpick_core::xmp::write_develop(p, &rawpick_core::develop::to_crs(&s.dev, wb)) {
+            Ok(v) => xmp_done = Some(v),
+            Err(e) => return Err(format!("đã lưu ảnh nhưng không ghi được .xmp: {e:#}")),
         }
     }
-    on_step(n, n, "Đang chỉnh và lưu ảnh");
-    if let Err(e) = keep_edits(&work, kept) {
-        errors.push(format!("Không ghi nhớ được chỉnh riêng của từng ảnh: {e}"));
-    }
-    Ok(SaveReport { out_dir: out_dir.display().to_string(), saved, errors, xmp: xmp_n, xmp_lightroom: xmp_lr })
+    Ok(SavedOne { xmp: xmp_done, png_for_alpha })
 }
 
 // ------------------------------------------------------------------ each photo's own edit
