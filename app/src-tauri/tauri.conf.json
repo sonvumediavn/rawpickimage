@@ -37,10 +37,11 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../models/": "models/"
+      "../../models/": "models/",
+      "../../ort/": "ort/"
     },
     "category": "Photography",
-    "shortDescription": "Lọc ảnh RAW sự kiện tự động bằng AI chạy trên CPU",
+    "shortDescription": "Lọc và chỉnh ảnh RAW sự kiện bằng AI, chạy trên máy (card đồ hoạ hoặc CPU)",
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },
       "nsis": {

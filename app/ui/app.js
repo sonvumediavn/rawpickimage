@@ -2632,6 +2632,34 @@ function wireWeb() {
   T.event.listen("web-changed", (e) => renderWeb(e.payload));
 }
 
+// ---------------------------------------------------------------- graphics card
+
+function renderGpu(g) {
+  if (!g) return;
+  $("optGpu").checked = g.on;
+  const ai = g.ai || {};
+  const ms = (v) => (v >= 10 ? Math.round(v) : Math.round(v * 10) / 10).toLocaleString("vi-VN");
+  let t;
+  if (ai.gpu) {
+    t = `AI đang chạy trên card <b>${esc(ai.gpu)}</b>` + (ai.gpuMs ? ` (thử: ${ms(ai.gpuMs)} ms trên card, ${ms(ai.cpuMs)} ms trên CPU).` : ".");
+  } else if (ai.runtime) {
+    t = `AI chạy trên CPU bằng ONNX Runtime` + (ai.note ? ` (${esc(ai.note)}).` : ".");
+  } else {
+    t = `AI chạy trên CPU như cũ` + (ai.note ? ` (${esc(ai.note)}).` : ".");
+  }
+  if (g.on !== st.gpuOnAtStart) t += " Bật hay tắt có hiệu lực khi mở lại app.";
+  $("gpuNote").innerHTML = t;
+}
+
+function wireGpu() {
+  const load = () => invoke("gpu_info").then((g) => { if (st.gpuOnAtStart === undefined) st.gpuOnAtStart = g.on; renderGpu(g); return g; });
+  // The card is checked on a thread at start: ask again until it has an answer.
+  let tries = 0;
+  const poll = () => load().then((g) => { if (g.on && !g.ai.gpu && !g.ai.note && ++tries < 12) setTimeout(poll, 2500); }).catch(() => { $("gpuSec").hidden = true; });
+  poll();
+  $("optGpu").onchange = () => invoke("gpu_set", { yes: $("optGpu").checked }).then(renderGpu).catch((x) => toast(esc(String(x))));
+}
+
 // ---------------------------------------------------------------- boot
 
 (async function boot() {
@@ -2647,6 +2675,7 @@ function wireWeb() {
   wirePro();
   wireChat();
   wireWeb();
+  wireGpu();
   renderDrive(); renderPostBox();
   renderSync();
   if (!st.metas.length) await newSession();

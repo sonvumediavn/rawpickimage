@@ -84,6 +84,8 @@ struct Global {
     machine_id: String,
     /// «Đăng nhanh»: where the photos to post go, and whether new picks go there by themselves.
     post: PostPrefs,
+    /// «Dùng card đồ hoạ» switched off: the AI and the saving of edited photos stay on the CPU.
+    no_gpu: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,6 +792,25 @@ struct AppInfo {
     machine: String,
     sessions: Vec<SessionMeta>,
     post: PostPrefs,
+}
+
+#[derive(Serialize)]
+struct GpuInfo {
+    /// The switch «Dùng card đồ hoạ».
+    on: bool,
+    /// Where the AI runs now.
+    ai: rawpick_core::infer::Status,
+}
+
+fn op_gpu_info(app: &Arc<App>) -> GpuInfo {
+    GpuInfo { on: !app.global.lock().unwrap().no_gpu, ai: rawpick_core::infer::status() }
+}
+
+/// Takes effect when the app is opened again (the models are already loaded where they run).
+fn op_gpu_set(app: &Arc<App>, on: bool) -> GpuInfo {
+    app.global.lock().unwrap().no_gpu = !on;
+    app.save_global();
+    op_gpu_info(app)
 }
 
 fn op_app_info(app: &Arc<App>) -> AppInfo {
@@ -2735,6 +2756,8 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
             tauri_plugin_opener::open_path(&p, None::<&str>).map_err(|e| format!("Không mở được {p}: {e}"))?;
             json(())
         }
+        "gpu_info" => json(op_gpu_info(app)),
+        "gpu_set" => json(op_gpu_set(app, need(a.yes, "yes")?)),
         "web_info" => json(web::info(app)),
         "web_set" => json(web::set(app, a.lan, a.remote, a.new_password, a.tunnel_host, a.tunnel_token)?),
         "open_web" => json(web::open(app, &need(a.path, "path")?)?),
@@ -2755,6 +2778,26 @@ async fn bin(state: State<'_, Arc<App>>, cmd: String, args: Option<serde_json::V
     let app = state.inner().clone();
     let bytes = tauri::async_runtime::spawn_blocking(move || dispatch_bin(&app, &cmd, args.unwrap_or_default())).await.map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// The folder with ONNX Runtime (and on Windows DirectML and the C++ runtime): `ort` next to the
+/// models in the installer, or the repository's `ort` while developing; SVM_ORT_DIR overrides.
+fn ort_dir(handle: &AppHandle) -> PathBuf {
+    let mut c = vec![];
+    if let Some(d) = std::env::var_os("SVM_ORT_DIR") {
+        c.push(PathBuf::from(d));
+    }
+    if let Ok(r) = handle.path().resource_dir() {
+        c.push(r.join("ort"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            c.push(d.join("ort"));
+        }
+    }
+    c.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ort"));
+    let lib = if cfg!(windows) { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
+    c.iter().find(|d| d.join(lib).exists()).cloned().unwrap_or_else(|| c.last().cloned().unwrap_or_default())
 }
 
 fn find_model(handle: &AppHandle, data_dir: &Path) -> Option<PathBuf> {
@@ -2805,6 +2848,17 @@ fn main() {
             }
             let next = sessions.keys().max().map(|m| m + 1).unwrap_or(1);
             let model = find_model(app.handle(), &data_dir);
+            // ONNX Runtime before any model loads: the graphics card (DirectML) or the CPU.
+            rawpick_core::infer::configure(rawpick_core::infer::Setup {
+                dir: ort_dir(app.handle()),
+                gpu: !global.no_gpu,
+                probe: model.as_ref().and_then(|m| m.parent()).map(|d| d.join(rawpick_core::retouch::PARSE_MODEL)),
+                data: Some(data_dir.clone()),
+            });
+            std::thread::spawn(|| {
+                let s = rawpick_core::infer::warm_up();
+                eprintln!("AI: {s:?}");
+            });
             let (analyzer, face_warning) = Analyzer::new(model.as_deref(), None);
             let app_state = Arc::new(App {
                 data_dir,

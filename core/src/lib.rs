@@ -3,6 +3,8 @@ pub mod rating;
 pub mod crop;
 pub mod metrics;
 pub mod preview;
+#[cfg(feature = "faces")]
+pub mod infer;
 pub mod faces;
 pub mod eyes;
 pub mod faceid;

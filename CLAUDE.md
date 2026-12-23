@@ -8,7 +8,8 @@ Trả lời người dùng bằng tiếng Việt.
 
 - Ứng dụng desktop **Tauri v2**: lõi Rust trong `core/` (crate `rawpick-core`), vỏ ứng dụng trong
   `app/src-tauri/`, giao diện web trong `app/ui/` (HTML/CSS/JS thuần, không có bước build npm).
-- Chạy hoàn toàn trên máy, không gửi ảnh đi đâu. Mặc định chỉ dùng CPU (máy văn phòng, Windows 10/11).
+- Chạy hoàn toàn trên máy, không gửi ảnh đi đâu. Máy văn phòng, Windows 10/11: AI chạy trên card đồ hoạ khi có (ONNX Runtime +
+  DirectML, mọi card DirectX 12), không có thì CPU; mọi đường card đều có đường CPU dự phòng (xem «Card đồ hoạ»).
 - **Không bao giờ sửa, chuyển hay xoá file gốc** trừ khi người dùng chọn «Chuyển»; mọi bản xuất là bản sao
   có kiểm tra checksum. Thư mục xuất: `<thư mục gốc>_anh chon`.
 - Chỉ đóng gói bản cài Windows (Mac khi được yêu cầu, `-f mac=true`).
@@ -36,6 +37,7 @@ rawpickimage/
 │       ├── faces.rs eyes.rs faceid.rs mesh.rs pose.rs   YuNet, mắt, SFace, lưới mặt, dáng người
 │       ├── aesthetic.rs visual.rs scene.rs              NIMA, vector hình ảnh, loại cảnh
 │       ├── cull.rs           quyết định Chọn / Xem lại / Loại, gom liên thanh, 3 thể loại chụp
+│       ├── infer.rs          chạy model ONNX: ONNX Runtime (DirectML trên card, hoặc CPU), lùi về tract
 │       ├── options.rs        công tắc tính năng, `ShootMode`
 │       ├── learn.rs lesson.rs selftune.rs              học gu người dùng
 │       ├── rating.rs         đọc sao trên máy ảnh (EXIF/XMP nhúng/sidecar)
@@ -51,6 +53,7 @@ rawpickimage/
 │   ├── src-tauri/src/        main.rs (lệnh Tauri, phiên, bộ đệm), web.rs (truy cập từ xa), retouch_ui.rs
 │   └── ui/                   index.html, app.js (lọc ảnh), retouch.js (chỉnh ảnh), gpu.js (xem trước GPU), style.css
 ├── models/                   model ONNX đi kèm bản cài
+├── ort/                      ONNX Runtime + DirectML.dll (scripts/fetch-ort.sh, không lưu trong git)
 └── scripts/                  tải model, công cụ phụ; kiem-tra-gpu/ so gpu.js với develop.rs
 ```
 
@@ -82,7 +85,7 @@ Hiện trạng: AI đã có và chạy bằng `tract` (ONNX thuần Rust, CPU). 
 - Product: bỏ qua khuôn mặt, nhóm theo góc (cửa sổ 300 s), nét < 5.5 loại, kém tấm nét nhất cùng góc
   ≥ 1.5 điểm → loại (rung nhẹ).
 Còn thiếu: điểm lấy nét đọc từ EXIF (maker note Canon/Sony/Nikon), CLIP để gom nhóm (đã có kế hoạch).
-`ort` + DirectML/CoreML: để sau, chỉ khi cần GPU (bản cài nặng thêm ~50 MB, dễ lỗi driver máy cũ).
+`ort` + DirectML: có từ 2026-12-23 (xem «Card đồ hoạ»).
 
 ## Phase 3: Pro Studio & Smart Workflow
 
@@ -228,6 +231,7 @@ Bước 6 (GPU cho nắn dáng và Crop-Delta-Blend), đo 2026-12-16: chưa cầ
 (cỡ xem trước), ~0,75 s ở ảnh 24 MP khi xuất; phần chậm là các model AI (mặt nạ người ~5,5 s, vá phông nền ~2,5 s lần đầu
 mỗi ảnh, máy thử 4 nhân), GPU cho phép nắn không làm nhanh hơn thấy được. Bước 7 (`ort`): mọi model vẫn chạy được bằng
 `tract` nên chưa cần; chỉ thêm `ort` + DirectML nếu cần tăng tốc model AI bằng card đồ hoạ (bản cài nặng thêm ~50 MB).
+Đổi 2026-12-23: anh Sơn chọn thêm AI bằng card đồ hoạ, xem «Card đồ hoạ».
 Chưa có: `wgpu`.
 
 ## Đặc tả 2026-12-22 («portrait-retouch-app»)
@@ -238,3 +242,29 @@ xuất, xuất TIFF/PNG, chọn cỡ và thư mục, lưu song song, LUT tứ di
 `tract` CPU thay `ort` + CUDA (máy văn phòng không có card NVIDIA, bản cài nhẹ); không dùng BiSeNet (trọng số học trên
 CelebAMask-HQ, phi thương mại) mà selfie multiclass + lưới 478 điểm; xuất bằng CPU (giống hệt xem trước, chạy cả máy không
 card); model tải trong app thay vì Git LFS.
+
+## Card đồ hoạ (2026-12-23)
+
+Anh Sơn gửi lại đặc tả trên và chọn «Thêm xuất ảnh, AI bằng card đồ họa» (vẫn app hiện có), rồi «App sẽ dùng cho nhiều máy, nên
+tích hợp các loại card đi»: Intel (cả card liền trong CPU), AMD, NVIDIA; máy không có card vẫn chạy.
+- `core/src/infer.rs`, `Net`: ONNX Runtime 1.24.4 (Microsoft, MIT) nạp lúc chạy (`ort` 2.0.0-rc.15, `load-dynamic`, `api-24`;
+  bản DirectML của ORT dừng ở 1.24.x), không link, không tải khi build. Windows: DirectML trên mọi card DX12. Chọn card qua DXGI:
+  bỏ card ảo của Windows (cờ software, hãng 0x1414), lấy card có nhiều bộ nhớ riêng nhất (card rời của laptop), `device_id`
+  = chỉ số `EnumAdapters1`. Phiên DirectML: không memory pattern, chạy tuần tự, một luồng gọi một lúc (`Mutex`).
+- Thử card một lần cho mỗi card + driver + bản ORT (`<dữ liệu app>/card-do-hoa.json`): selfie multiclass trên card và trên CPU,
+  lệch tương đối > 0,02 hoặc card chậm hơn CPU 1,5 lần thì không dùng card. Lỗi khi chạy trên card (driver reset, hết bộ nhớ):
+  chạy lại trên CPU, model đó ở CPU luôn. App chết khi nạp ORT hoặc khi thử card (dấu `onnxruntime.dang-nap`,
+  `card-do-hoa.dang-thu` còn lại) thì lần mở sau bỏ phần đó, bản app mới thử lại.
+- `Use::Alone` (model chỉnh ảnh: u2net, MI-GAN, skin_gen, skin_det, selfie multiclass): card, không thì ORT trên CPU (nhanh
+  3,5–8 lần tract, nạp nhanh 3–10 lần, lệch < 1e-3 tương đối), không thì tract. `Use::Shared` (model lọc ảnh chạy song song
+  mỗi nhân một ảnh: YuNet, SFace, nét mặt, lưới mặt, dáng, NIMA, CLIP): card, không thì tract như cũ (ORT CPU + khoá không
+  nhanh hơn tract song song). Giữ tract: mạng mắt 32 px, blendshapes (quá nhỏ), MobileNetV2 của `visual.rs` (lấy đầu ra giữa
+  mạng, ORT chỉ trả đầu ra của đồ thị).
+- DLL (`ort/`, tài nguyên bản cài): onnxruntime.dll (NuGet Microsoft.ML.OnnxRuntime.DirectML), DirectML.dll 1.15.4 (NuGet
+  Microsoft.AI.DirectML; luôn nạp bản của app vì System32 có DirectML 1.0 cũ), Visual C++ runtime chép từ Visual Studio của
+  máy build (chỉ nạp khi System32 thiếu một trong bốn file). Tắt telemetry của ORT.
+- Cài đặt: mục «Card đồ hoạ» (`Global.no_gpu`, lệnh `gpu_info`, `gpu_set`), có hiệu lực khi mở lại app; `SVM_ORT_DIR` đổi thư mục.
+- Kiểm thử: `core/tests/ort_engine.rs` (cần `RAWPICK_ORT_DIR`, so ORT với tract trên ảnh NASA); `.github/workflows/gpu-check.yml`
+  chạy nó trên Windows của GitHub với `SVM_GPU_SOFTWARE=1` (DirectML trên card ảo WARP), chỉ khi phần chạy model đổi.
+- Đo trong app (máy thử 4 nhân, không card): xem trước lần đầu có tách người + phông nền + AI da 13,5 s → 5,9 s; lưu 3 ảnh
+  22,9 s → 8,3 s.

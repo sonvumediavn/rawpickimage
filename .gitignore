@@ -10,3 +10,5 @@ app/src-tauri/gen/
 !/models/migan_512_places2.onnx
 !/models/skin_gen.onnx
 !/models/skin_det.onnx
+/ort/*
+!/ort/README.md

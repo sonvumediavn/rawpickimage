@@ -787,16 +787,15 @@ pub const INPAINT_MODEL: &str = "migan_512_places2.onnx";
 
 #[cfg(feature = "faces")]
 pub struct MiGan {
-    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    model: std::sync::Arc<crate::infer::Net>,
     memo: std::sync::Mutex<Vec<(u64, RgbImage)>>,
 }
 
 #[cfg(feature = "faces")]
 impl MiGan {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        use tract_onnx::prelude::*;
         let s = INPAINT_SIDE as usize;
-        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, 4, s, s]).into())?.into_optimized()?.into_runnable()?;
+        let model = std::sync::Arc::new(crate::infer::Net::load(path, &[1, 4, s, s], crate::infer::Use::Alone)?);
         Ok(Self { model, memo: std::sync::Mutex::new(vec![]) })
     }
 }
@@ -828,7 +827,7 @@ impl Inpainter for MiGan {
             }
         })
         .into();
-        let out = self.model.run(tvec!(input.into())).ok()?;
+        let out = self.model.run(tvec!(input)).ok()?;
         let v = out[0].to_plain_array_view::<f32>().ok()?;
         let img = RgbImage::from_fn(s as u32, s as u32, |x, y| {
             let px = |c: usize| (v[[0, c, y as usize, x as usize]] * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8;
@@ -856,8 +855,8 @@ const DET_SIDE: usize = 768;
 #[cfg(feature = "faces")]
 pub struct FaceAi {
     fill: Option<MiGan>,
-    gen: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
-    det: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
+    gen: Option<std::sync::Arc<crate::infer::Net>>,
+    det: Option<std::sync::Arc<crate::infer::Net>>,
     memo: std::sync::Mutex<Vec<(u64, std::sync::Arc<Vec<f32>>)>>,
 }
 
@@ -865,9 +864,8 @@ pub struct FaceAi {
 impl FaceAi {
     /// The models found in `dir`; None when none of them loads.
     pub fn load(dir: &std::path::Path) -> Option<Self> {
-        use tract_onnx::prelude::*;
-        let net = |name: &str, side: usize| -> Option<std::sync::Arc<TypedRunnableModel>> {
-            tract_onnx::onnx().model_for_path(dir.join(name)).ok()?.with_input_fact(0, f32::fact([1, 3, side, side]).into()).ok()?.into_optimized().ok()?.into_runnable().ok()
+        let net = |name: &str, side: usize| -> Option<std::sync::Arc<crate::infer::Net>> {
+            crate::infer::Net::load(&dir.join(name), &[1, 3, side, side], crate::infer::Use::Alone).ok().map(std::sync::Arc::new)
         };
         let ai = FaceAi { fill: MiGan::load(&dir.join(INPAINT_MODEL)).ok(), gen: net(SKIN_GEN_MODEL, GEN_SIDE), det: net(SKIN_DET_MODEL, DET_SIDE), memo: std::sync::Mutex::new(vec![]) };
         (ai.fill.is_some() || ai.gen.is_some() || ai.det.is_some()).then_some(ai)
@@ -877,8 +875,9 @@ impl FaceAi {
         self.gen.is_some()
     }
 
-    /// One run of `net` on `crop` (in −1..1), all CPU cores on it; the output as plain floats.
-    fn run(&self, net: &std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, tag: u64, crop: &RgbImage) -> Option<std::sync::Arc<Vec<f32>>> {
+    /// One run of `net` on `crop` (in −1..1), on the graphics card or all CPU cores; the output as
+    /// plain floats.
+    fn run(&self, net: &std::sync::Arc<crate::infer::Net>, tag: u64, crop: &RgbImage) -> Option<std::sync::Arc<Vec<f32>>> {
         use tract_onnx::prelude::*;
         let (w, h) = (crop.width() as usize, crop.height() as usize);
         let mut key: u64 = 0xcbf29ce484222325 ^ tag;
@@ -890,7 +889,7 @@ impl FaceAi {
             return Some(v.clone());
         }
         let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, 3, h, w), |(_, c, y, x)| crop.get_pixel(x as u32, y as u32)[c] as f32 / 127.5 - 1.0).into();
-        let out = tract_linalg::multithread::multithread_tract_scope(tract_linalg::multithread::Executor::RayonGlobal, || net.run(tvec!(input.into()))).ok()?;
+        let out = net.run(tvec!(input)).ok()?;
         let v = std::sync::Arc::new(out[0].to_plain_array_view::<f32>().ok()?.iter().copied().collect::<Vec<f32>>());
         if let Ok(mut m) = self.memo.lock() {
             // Each is 3 MB at most: a few photos' worth of faces.
@@ -928,14 +927,13 @@ impl Inpainter for FaceAi {
 
 #[cfg(feature = "faces")]
 pub struct FaceParser {
-    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    model: std::sync::Arc<crate::infer::Net>,
 }
 
 #[cfg(feature = "faces")]
 impl FaceParser {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        use tract_onnx::prelude::*;
-        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, P_SIDE, P_SIDE, 3]).into())?.into_optimized()?.into_runnable()?;
+        let model = std::sync::Arc::new(crate::infer::Net::load(path, &[1, P_SIDE, P_SIDE, 3], crate::infer::Use::Alone)?);
         Ok(Self { model })
     }
 
@@ -1009,7 +1007,7 @@ impl FaceParser {
             sum / n / 127.5 - 1.0
         })
         .into();
-        let out = self.model.run(tvec!(input.into())).ok()?;
+        let out = self.model.run(tvec!(input)).ok()?;
         let v: Vec<f32> = out[0].to_plain_array_view::<f32>().ok()?.iter().copied().collect();
         if v.len() != P_SIDE * P_SIDE * 6 {
             return None;
@@ -3514,15 +3512,14 @@ const SEG_SIDE: usize = 320;
 
 #[cfg(feature = "faces")]
 pub struct Segmenter {
-    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    model: std::sync::Arc<crate::infer::Net>,
 }
 
 #[cfg(feature = "faces")]
 impl Segmenter {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        use tract_onnx::prelude::*;
         let s = SEG_SIDE;
-        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, 3, s, s]).into())?.into_optimized()?.into_runnable()?;
+        let model = std::sync::Arc::new(crate::infer::Net::load(path, &[1, 3, s, s], crate::infer::Use::Alone)?);
         Ok(Self { model })
     }
 
@@ -3535,7 +3532,7 @@ impl Segmenter {
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const SD: [f32; 3] = [0.229, 0.224, 0.225];
         let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, 3, s, s), |(_, c, y, x)| (small.get_pixel(x as u32, y as u32)[c] as f32 / max - MEAN[c]) / SD[c]).into();
-        let out = self.model.run(tvec!(input.into()))?;
+        let out = self.model.run(tvec!(input))?;
         let v: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
         anyhow::ensure!(v.len() == s * s, "kết quả tách nền sai kích thước");
         let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(*x), b.max(*x)));

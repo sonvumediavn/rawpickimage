@@ -114,21 +114,20 @@ pub const NEGATIVE: [usize; 4] = [0, 1, 2, 5];
 
 #[cfg(feature = "faces")]
 pub struct FaceId {
-    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
-    expr: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
+    model: std::sync::Arc<crate::infer::Net>,
+    expr: Option<std::sync::Arc<crate::infer::Net>>,
 }
 
 #[cfg(feature = "faces")]
 impl FaceId {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        use tract_onnx::prelude::*;
-        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, 3, 112, 112]).into())?.into_optimized()?.into_runnable()?;
+        let model = std::sync::Arc::new(crate::infer::Net::load(path, &[1, 3, 112, 112], crate::infer::Use::Shared)?);
         // The expression model sits next to it; without it faces simply carry no expression.
         let expr = path
             .parent()
             .map(|d| d.join(EXPRESSION_MODEL))
             .filter(|p| p.exists())
-            .and_then(|p| tract_onnx::onnx().model_for_path(p).ok()?.with_input_fact(0, f32::fact([1, 3, 112, 112]).into()).ok()?.into_optimized().ok()?.into_runnable().ok());
+            .and_then(|p| crate::infer::Net::load(&p, &[1, 3, 112, 112], crate::infer::Use::Shared).ok().map(std::sync::Arc::new));
         Ok(Self { model, expr })
     }
 
@@ -138,14 +137,14 @@ impl FaceId {
         use tract_onnx::prelude::*;
         let face = align(img, lm);
         let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, 3, 112, 112), |(_, c, y, x)| face.get_pixel(x as u32, y as u32)[c] as f32).into();
-        let id = self.model.run(tvec!(input.into())).ok().and_then(|out| {
+        let id = self.model.run(tvec!(input)).ok().and_then(|out| {
             let v: Vec<f32> = out[0].to_plain_array_view::<f32>().ok()?.iter().copied().collect();
             quantise(&v)
         });
         let expr = self.expr.as_ref().and_then(|m| {
             // RGB scaled to −1…1, as OpenCV Zoo's demo feeds it.
             let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, 3, 112, 112), |(_, c, y, x)| face.get_pixel(x as u32, y as u32)[c] as f32 / 127.5 - 1.0).into();
-            let out = m.run(tvec!(input.into())).ok()?;
+            let out = m.run(tvec!(input)).ok()?;
             let z: Vec<f32> = out[0].to_plain_array_view::<f32>().ok()?.iter().copied().collect();
             (z.len() == EXPRESSIONS.len()).then(|| softmax_u8(&z))
         });
@@ -158,7 +157,7 @@ impl FaceId {
         let face = align(img, lm);
         // RGB, 0..255, as OpenCV's FaceRecognizerSF feeds it.
         let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, 3, 112, 112), |(_, c, y, x)| face.get_pixel(x as u32, y as u32)[c] as f32).into();
-        let out = self.model.run(tvec!(input.into())).ok()?;
+        let out = self.model.run(tvec!(input)).ok()?;
         let v = out[0].to_plain_array_view::<f32>().ok()?;
         let v: Vec<f32> = v.iter().copied().collect();
         quantise(&v)

@@ -39,6 +39,9 @@ jobs:
       - name: Tải mô hình khuôn mặt
         shell: bash
         run: scripts/fetch-models.sh
+      - name: Tải ONNX Runtime (AI trên card đồ hoạ)
+        shell: bash
+        run: scripts/fetch-ort.sh
       - name: Build bộ cài
         working-directory: app
         shell: bash

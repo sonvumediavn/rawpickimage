@@ -1,0 +1,32 @@
+name: Kiểm tra AI trên card đồ hoạ (DirectML)
+
+# Chỉ chạy khi phần chạy model thay đổi: máy build của GitHub không có card đồ hoạ, nên DirectML chạy
+# trên card ảo của Windows (WARP), đủ để thử nạp DLL, tạo phiên DirectML và so kết quả với tract.
+on:
+  push:
+    paths:
+      - core/src/infer.rs
+      - core/tests/ort_engine.rs
+      - scripts/fetch-ort.sh
+      - .github/workflows/gpu-check.yml
+  workflow_dispatch:
+
+jobs:
+  directml:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tải mô hình
+        shell: bash
+        run: scripts/fetch-models.sh
+      - name: Tải ONNX Runtime
+        shell: bash
+        run: scripts/fetch-ort.sh
+      - name: Chạy model bằng DirectML trên card ảo của Windows
+        shell: bash
+        env:
+          RAWPICK_ORT_DIR: ${{ github.workspace }}/ort
+          SVM_GPU_SOFTWARE: "1"
+        run: cargo test -p rawpick-core --test ort_engine -- --nocapture
