@@ -2647,6 +2647,14 @@ function renderGpu(g) {
   } else {
     t = `AI chạy trên CPU như cũ` + (ai.note ? ` (${esc(ai.note)}).` : ".");
   }
+  const c = g.colour || {};
+  if (c.gpu) {
+    t += ` Màu kiểu Camera Raw khi lưu và xem ảnh chạy trên card <b>${esc(c.gpu)}</b>` + (c.gpuMs ? ` (thử: ${ms(c.gpuMs)} ms trên card, ${ms(c.cpuMs)} ms trên CPU).` : ".");
+  } else if (c.checking) {
+    t += " Đang thử card cho bước màu…";
+  } else {
+    t += ` Màu kiểu Camera Raw chạy trên CPU` + (c.note ? ` (${esc(c.note)}).` : ".");
+  }
   if (g.on !== st.gpuOnAtStart) t += " Bật hay tắt có hiệu lực khi mở lại app.";
   $("gpuNote").innerHTML = t;
 }
@@ -2655,7 +2663,7 @@ function wireGpu() {
   const load = () => invoke("gpu_info").then((g) => { if (st.gpuOnAtStart === undefined) st.gpuOnAtStart = g.on; renderGpu(g); return g; });
   // The card is checked on a thread at start: ask again until it has an answer.
   let tries = 0;
-  const poll = () => load().then((g) => { if (g.on && !g.ai.gpu && !g.ai.note && ++tries < 12) setTimeout(poll, 2500); }).catch(() => { $("gpuSec").hidden = true; });
+  const poll = () => load().then((g) => { if (g.on && ((!g.ai.gpu && !g.ai.note) || (g.colour && g.colour.checking)) && ++tries < 12) setTimeout(poll, 2500); }).catch(() => { $("gpuSec").hidden = true; });
   poll();
   $("optGpu").onchange = () => invoke("gpu_set", { yes: $("optGpu").checked }).then(renderGpu).catch((x) => toast(esc(String(x))));
 }

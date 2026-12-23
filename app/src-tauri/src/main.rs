@@ -800,10 +800,12 @@ struct GpuInfo {
     on: bool,
     /// Where the AI runs now.
     ai: rawpick_core::infer::Status,
+    /// Where the colour sliders run (saving and previews).
+    colour: rawpick_core::gpu::Status,
 }
 
 fn op_gpu_info(app: &Arc<App>) -> GpuInfo {
-    GpuInfo { on: !app.global.lock().unwrap().no_gpu, ai: rawpick_core::infer::status() }
+    GpuInfo { on: !app.global.lock().unwrap().no_gpu, ai: rawpick_core::infer::status(), colour: rawpick_core::gpu::status() }
 }
 
 /// Takes effect when the app is opened again (the models are already loaded where they run).
@@ -2855,9 +2857,15 @@ fn main() {
                 probe: model.as_ref().and_then(|m| m.parent()).map(|d| d.join(rawpick_core::retouch::PARSE_MODEL)),
                 data: Some(data_dir.clone()),
             });
+            // The colour sliders on the card too (wgpu: DirectX 12 on Windows), CPU until checked.
+            rawpick_core::gpu::configure(rawpick_core::gpu::Setup { on: !global.no_gpu, data: Some(data_dir.clone()) });
             std::thread::spawn(|| {
                 let s = rawpick_core::infer::warm_up();
                 eprintln!("AI: {s:?}");
+            });
+            std::thread::spawn(|| {
+                let s = rawpick_core::gpu::warm_up();
+                eprintln!("Màu: {s:?}");
             });
             let (analyzer, face_warning) = Analyzer::new(model.as_deref(), None);
             let app_state = Arc::new(App {

@@ -81,7 +81,7 @@ fn guarded<T>(name: &str, f: impl FnOnce() -> T) -> Result<T, ()> {
         return Ok(f());
     };
     let mark = dir.join(name);
-    let stamp = format!("{} {}", env!("CARGO_PKG_VERSION"), ORT_VERSION);
+    let stamp = format!("{} {}", crate::BUILD, ORT_VERSION);
     if std::fs::read_to_string(&mark).is_ok_and(|v| v == stamp) {
         return Err(());
     }
@@ -121,8 +121,8 @@ pub fn status() -> Status {
             _ => None,
         },
         note: last.or_else(|| check.and_then(|k| k.note.clone())).or_else(|| rt.note.clone()),
-        gpu_ms: check.map(|k| k.gpu_ms),
-        cpu_ms: check.map(|k| k.cpu_ms),
+        gpu_ms: check.filter(|k| k.gpu_ms > 0.0).map(|k| k.gpu_ms),
+        cpu_ms: check.filter(|k| k.cpu_ms > 0.0).map(|k| k.cpu_ms),
     }
 }
 
@@ -290,7 +290,7 @@ fn gpu() -> Option<(&'static Runtime, &'static Card)> {
 
 fn check(rt: &Runtime, card: &Card) -> Check {
     let setup = SETUP.get();
-    let key = format!("{}|{:04x}:{:04x}|{}|{}", card.name, card.vendor, card.device, card.driver, ORT_VERSION);
+    let key = format!("{}|{:04x}:{:04x}|{}|{}|{}", card.name, card.vendor, card.device, card.driver, ORT_VERSION, crate::BUILD);
     let memo = setup.and_then(|s| s.data.as_ref()).map(|d| d.join(MEMO));
     if let Some(k) = memo.as_ref().and_then(|m| std::fs::read(m).ok()).and_then(|b| serde_json::from_slice::<Check>(&b).ok()) {
         if k.key == key {
@@ -309,7 +309,7 @@ fn check(rt: &Runtime, card: &Card) -> Check {
                 };
                 Check { key, ok, gpu_ms, cpu_ms, note }
             }
-            Err(e) => Check { key, ok: false, gpu_ms: 0.0, cpu_ms: 0.0, note: Some(format!("không chạy được trên card {}: {e:#}", card.name)) },
+            Err(e) => Check { key, ok: false, gpu_ms: 0.0, cpu_ms: 0.0, note: Some(format!("không chạy được trên card {}: {}", card.name, short(&format!("{e:#}")))) },
         },
         // Nothing to check with: trust the card (a failed run still falls back).
         None => Check { key, ok: true, gpu_ms: 0.0, cpu_ms: 0.0, note: None },
@@ -318,6 +318,22 @@ fn check(rt: &Runtime, card: &Card) -> Check {
         let _ = std::fs::write(m, serde_json::to_vec_pretty(&k).unwrap_or_default());
     }
     k
+}
+
+/// An ONNX Runtime error without the source path in front: "…dml_provider_factory.cc(520)\
+/// onnxruntime.dll!…: (caller: …) Exception(1) tid(990) C0262002 Specified display adapter handle
+/// is invalid." → "C0262002 Specified display adapter handle is invalid."
+fn short(e: &str) -> String {
+    let line = e.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let tail = match line.find("Exception(") {
+        Some(i) => line[i..].rsplit_once(") ").map_or(line, |(_, t)| t),
+        None => line,
+    };
+    let mut t: String = tail.chars().take(160).collect();
+    if tail.chars().count() > 160 {
+        t.push('…');
+    }
+    t
 }
 
 /// The probe on the card and on the CPU: largest difference (relative to the output's size),

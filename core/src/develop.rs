@@ -135,14 +135,14 @@ impl Develop {
         curves && a == d
     }
 
-    fn needs_lab(&self) -> bool {
+    pub(crate) fn needs_lab(&self) -> bool {
         self.hue.iter().chain(&self.sat).chain(&self.lum).any(|v| *v != 0.0)
             || [self.grade_shadows, self.grade_mids, self.grade_highs, self.grade_global].iter().any(|g| g[1] != 0.0 || g[2] != 0.0)
             || self.vibrance != 0.0
             || self.saturation != 0.0
     }
 
-    fn local_tone(&self) -> bool {
+    pub(crate) fn local_tone(&self) -> bool {
         self.highlights != 0.0 || self.shadows != 0.0
     }
 
@@ -276,13 +276,13 @@ fn lin_to_srgb(v: f32) -> f32 {
     }
 }
 
-struct Tables {
-    to_lin: [f32; 256],
+pub(crate) struct Tables {
+    pub(crate) to_lin: [f32; 256],
     /// lin → sRGB for 0–1 in 4096 steps.
-    to_srgb: Vec<f32>,
+    pub(crate) to_srgb: Vec<f32>,
 }
 
-fn tables() -> &'static Tables {
+pub(crate) fn tables() -> &'static Tables {
     static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let mut to_lin = [0f32; 256];
@@ -468,7 +468,7 @@ impl Spline {
 }
 
 /// A curve as a 1024-step table, or None when it is the straight line.
-fn curve_table(c: &Curve) -> Option<Vec<f32>> {
+pub(crate) fn curve_table(c: &Curve) -> Option<Vec<f32>> {
     if curve_flat(c) {
         return None;
     }
@@ -570,36 +570,68 @@ pub fn auto(img: &RgbImage) -> Develop {
 // ------------------------------------------------------------------ apply
 
 /// Pixels of the long side that a size given as a fraction of it means.
-fn px(img_long: usize, frac: f32) -> usize {
+pub(crate) fn px(img_long: usize, frac: f32) -> usize {
     ((img_long as f32 * frac).round() as usize).max(1)
 }
 
-/// Apply the develop sliders to a picture.
+/// Apply the develop sliders to a picture (on the graphics card when there is one, see gpu.rs).
 pub fn apply(img: &mut RgbImage, d: &Develop) {
-    apply_colour(img, d);
-    effects(img, d);
+    #[cfg(feature = "gpu")]
+    if crate::gpu::develop(img, d, true, true) {
+        return;
+    }
+    apply_on_cpu(img, d);
+}
+
+/// [`apply`] on the CPU only, whatever the card: what the card's result is checked against.
+pub fn apply_on_cpu(img: &mut RgbImage, d: &Develop) {
+    colour_cpu(img, d);
+    effects_cpu(img, d);
+}
+
+/// The colour steps do nothing (sharpening, vignette and grain are not part of them).
+pub(crate) fn colour_is_identity(d: &Develop) -> bool {
+    (Develop { sharpen: 0.0, vignette: 0.0, grain: 0.0, ..d.clone() }).is_identity()
+}
+
+pub(crate) fn has_effects(d: &Develop) -> bool {
+    d.sharpen > 0.0 || d.vignette != 0.0 || d.grain > 0.0
+}
+
+/// Linear-light gains of the white balance and exposure sliders.
+pub(crate) fn gains(d: &Develop) -> [f32; 3] {
+    let (tk, tn) = (d.temp / 100.0, d.tint / 100.0);
+    let g = [(tk * 0.30 + tn * 0.10).exp(), (-tn * 0.22).exp(), (-tk * 0.40 + tn * 0.10).exp()];
+    let y = lum_lin(g);
+    let ev = 2f32.powf(d.exposure);
+    [g[0] / y * ev, g[1] / y * ev, g[2] / y * ev]
 }
 
 /// Everything but sharpening, vignette and grain (which go after the skin work).
 pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
-    if (Develop { sharpen: 0.0, vignette: 0.0, grain: 0.0, ..d.clone() }).is_identity() || img.width() == 0 || img.height() == 0 {
+    if colour_is_identity(d) || img.width() == 0 || img.height() == 0 {
+        return;
+    }
+    #[cfg(feature = "gpu")]
+    if crate::gpu::develop(img, d, true, false) {
+        return;
+    }
+    colour_cpu(img, d);
+}
+
+fn colour_cpu(img: &mut RgbImage, d: &Develop) {
+    if colour_is_identity(d) || img.width() == 0 || img.height() == 0 {
         return;
     }
     let (w, h) = (img.width() as usize, img.height() as usize);
     let long = w.max(h);
     let t = tables();
     // Linear light with white balance and exposure.
-    let gains = {
-        let (tk, tn) = (d.temp / 100.0, d.tint / 100.0);
-        let g = [(tk * 0.30 + tn * 0.10).exp(), (-tn * 0.22).exp(), (-tk * 0.40 + tn * 0.10).exp()];
-        let y = lum_lin(g);
-        let ev = 2f32.powf(d.exposure);
-        [g[0] / y * ev, g[1] / y * ev, g[2] / y * ev]
-    };
-    let mut lin: Vec<[f32; 3]> = img.pixels().map(|p| [t.to_lin[p[0] as usize] * gains[0], t.to_lin[p[1] as usize] * gains[1], t.to_lin[p[2] as usize] * gains[2]]).collect();
+    let gains = gains(d);
+    let mut lin: Vec<[f32; 3]> = img.as_raw().par_chunks_exact(3).map(|p| [t.to_lin[p[0] as usize] * gains[0], t.to_lin[p[1] as usize] * gains[1], t.to_lin[p[2] as usize] * gains[2]]).collect();
     // Dehaze: haze = the darkest channel, smoothed wide; airlight = the bright end of it.
     if d.dehaze != 0.0 {
-        let dark = Plane { w, h, d: lin.iter().map(|c| c[0].min(c[1]).min(c[2])).collect() };
+        let dark = Plane { w, h, d: lin.par_iter().map(|c| c[0].min(c[1]).min(c[2])).collect() };
         let haze = soft_blur(&dark, px(long, 0.02));
         let mut hs: Vec<f32> = haze.d.iter().step_by((w * h / 50_000).max(1)).copied().collect();
         hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -622,8 +654,8 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
     // Tone on lightness (gamma 2.2 of luminance), colours kept by scaling RGB together.
     let needs_tone = d.contrast != 0.0 || d.whites != 0.0 || d.blacks != 0.0 || d.local_tone() || d.clarity != 0.0 || d.texture != 0.0;
     if needs_tone {
-        let l0 = Plane { w, h, d: lin.iter().map(|c| lum_lin(*c).max(0.0).powf(1.0 / 2.2)).collect() };
-        let mut l = Plane { w, h, d: l0.d.iter().map(|x| tone_global(*x, d)).collect() };
+        let l0 = Plane { w, h, d: lin.par_iter().map(|c| lum_lin(*c).max(0.0).powf(1.0 / 2.2)).collect() };
+        let mut l = Plane { w, h, d: l0.d.par_iter().map(|x| tone_global(*x, d)).collect() };
         if d.local_tone() {
             // Base: wide smooth; a part of the pixel's own value keeps halos away from edges.
             let base = soft_blur(&l, px(long, 0.025));
@@ -668,7 +700,7 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
         });
     }
     // Over white: keep the hue, give up saturation (instead of turning yellow / cyan).
-    for c in lin.iter_mut() {
+    lin.par_iter_mut().for_each(|c| {
         let m = c[0].max(c[1]).max(c[2]);
         if m > 0.92 {
             let y = lum_lin(*c);
@@ -683,7 +715,7 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
                 }
             }
         }
-    }
+    });
     let cm = curve_table(&d.curve);
     let cr = curve_table(&d.curve_r);
     let cg = curve_table(&d.curve_g);
@@ -771,10 +803,21 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
 
 /// Sharpening, vignette, grain: on the finished colours.
 pub fn effects(img: &mut RgbImage, d: &Develop) {
+    if !has_effects(d) || img.width() == 0 || img.height() == 0 {
+        return;
+    }
+    #[cfg(feature = "gpu")]
+    if crate::gpu::develop(img, d, false, true) {
+        return;
+    }
+    effects_cpu(img, d);
+}
+
+fn effects_cpu(img: &mut RgbImage, d: &Develop) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let long = w.max(h);
     if d.sharpen > 0.0 {
-        let l = Plane { w, h, d: img.pixels().map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect() };
+        let l = Plane { w, h, d: img.as_raw().par_chunks_exact(3).map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect() };
         // About one pixel at 24 MP, scaled with the picture so the preview looks the same.
         let r = ((long as f32 / 6000.0).round() as usize).max(1);
         let b = soft_blur(&l, r);

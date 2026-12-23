@@ -1,3 +1,10 @@
+/// This build of the app (the commit on GitHub's build machines): marks left by a start that died
+/// in a risky step (infer.rs, gpu.rs) are only trusted by the same build, so an update tries again.
+pub const BUILD: &str = match option_env!("GITHUB_SHA") {
+    Some(s) => s,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod exif;
 pub mod rating;
 pub mod crop;
@@ -33,6 +40,8 @@ pub mod denoise;
 pub mod fabric;
 pub mod lut;
 pub mod develop;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod rawdev;
 pub mod rawcolor;
 pub mod recipe;

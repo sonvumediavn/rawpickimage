@@ -8,8 +8,8 @@ Trả lời người dùng bằng tiếng Việt.
 
 - Ứng dụng desktop **Tauri v2**: lõi Rust trong `core/` (crate `rawpick-core`), vỏ ứng dụng trong
   `app/src-tauri/`, giao diện web trong `app/ui/` (HTML/CSS/JS thuần, không có bước build npm).
-- Chạy hoàn toàn trên máy, không gửi ảnh đi đâu. Máy văn phòng, Windows 10/11: AI chạy trên card đồ hoạ khi có (ONNX Runtime +
-  DirectML, mọi card DirectX 12), không có thì CPU; mọi đường card đều có đường CPU dự phòng (xem «Card đồ hoạ»).
+- Chạy hoàn toàn trên máy, không gửi ảnh đi đâu. Máy văn phòng, Windows 10/11: AI và màu khi lưu, xem ảnh chạy trên card đồ hoạ khi có
+  (ONNX Runtime + DirectML; wgpu + DirectX 12; mọi card DirectX 12), không có thì CPU; mọi đường card đều có đường CPU dự phòng (xem «Card đồ hoạ»).
 - **Không bao giờ sửa, chuyển hay xoá file gốc** trừ khi người dùng chọn «Chuyển»; mọi bản xuất là bản sao
   có kiểm tra checksum. Thư mục xuất: `<thư mục gốc>_anh chon`.
 - Chỉ đóng gói bản cài Windows (Mac khi được yêu cầu, `-f mac=true`).
@@ -38,6 +38,7 @@ rawpickimage/
 │       ├── aesthetic.rs visual.rs scene.rs              NIMA, vector hình ảnh, loại cảnh
 │       ├── cull.rs           quyết định Chọn / Xem lại / Loại, gom liên thanh, 3 thể loại chụp
 │       ├── infer.rs          chạy model ONNX: ONNX Runtime (DirectML trên card, hoặc CPU), lùi về tract
+│       ├── gpu.rs gpu.wgsl   thanh màu Camera Raw trên card (wgpu, DirectX 12), lùi về CPU
 │       ├── options.rs        công tắc tính năng, `ShootMode`
 │       ├── learn.rs lesson.rs selftune.rs              học gu người dùng
 │       ├── rating.rs         đọc sao trên máy ảnh (EXIF/XMP nhúng/sidecar)
@@ -127,7 +128,7 @@ Thêm 2026-12-13 (bước 1–2 của thiết kế):
   trong suốt / màu trơn, card giả lập (không driver) hoặc card chậm (3/5 khung > 120 ms). Lệnh Tauri `bin` trả byte
   (`retouch_gpu_source`, `file_bytes`); bản web `POST /api/bin/<lệnh>`. Thử trên Linux: Chromium cần
   `--use-angle=vulkan --enable-features=Vulkan --use-vulkan=swiftshader`, thiếu là mất card khi vẽ lên canvas.
-- Xuất ảnh vẫn chạy CPU (giống hệt xem trước).
+- Xuất ảnh vẫn chạy CPU (giống hệt xem trước). Đổi 2026-12-23: màu chạy trên card khi có (xem «Card đồ hoạ»).
 Thêm 2026-12-22 (đối chiếu đặc tả «portrait-retouch-app»):
 - LUT `.cube` nội suy tứ diện (`Lut::at`, như Resolve/Photoshop): màu xám chỉ trộn từ các điểm xám của lưới.
 - Lưu ở «Chỉnh ảnh»: hộp thoại chọn JPG/TIFF/PNG, chất lượng, cạnh dài (Lanczos-3, không phóng to), thư mục, giữ EXIF
@@ -138,7 +139,7 @@ Thêm 2026-12-22 (đối chiếu đặc tả «portrait-retouch-app»):
   bản quyền; Exif IFD bỏ maker note, Interop, vùng chủ thể, độ phân giải cảm biến; Orientation 1, ColorSpace sRGB, kích thước
   mới; GPS giữ nguyên; không thumbnail) và hồ sơ sRGB v2 tự tạo (~2,5 KB, đường cong 1024 điểm). Ảnh đăng fanpage chỉ
   nhúng ICC, không EXIF (không lộ GPS, số máy).
-Chưa có: xuất bằng `wgpu` theo ô, `lcms2` (đọc hồ sơ màu của ảnh vào, ví dụ JPEG Adobe RGB; ảnh ra đã nhúng sRGB), méo
+Chưa có: `lcms2` (đọc hồ sơ màu của ảnh vào, ví dụ JPEG Adobe RGB; ảnh ra đã nhúng sRGB), méo
 ống kính, mặt nạ cục bộ, xoá vật thể, hàng đợi xuất.
 
 ## Phase 5: AI Portrait & Commercial Retouch Engine
@@ -232,7 +233,7 @@ Bước 6 (GPU cho nắn dáng và Crop-Delta-Blend), đo 2026-12-16: chưa cầ
 mỗi ảnh, máy thử 4 nhân), GPU cho phép nắn không làm nhanh hơn thấy được. Bước 7 (`ort`): mọi model vẫn chạy được bằng
 `tract` nên chưa cần; chỉ thêm `ort` + DirectML nếu cần tăng tốc model AI bằng card đồ hoạ (bản cài nặng thêm ~50 MB).
 Đổi 2026-12-23: anh Sơn chọn thêm AI bằng card đồ hoạ, xem «Card đồ hoạ».
-Chưa có: `wgpu`.
+Chưa có: nắn dáng, Crop-Delta-Blend trên card (đo thấy chưa cần, xem trên).
 
 ## Đặc tả 2026-12-22 («portrait-retouch-app»)
 
@@ -240,7 +241,7 @@ Anh Sơn gửi sơ đồ và đặc tả React + TypeScript + Vite, `ort` + CUDA
 chọn anh chọn **nâng cấp app hiện có, chỉ bổ sung phần thiếu**. Đã bổ sung (xem các mục 2026-12-22 ở trên): EXIF + ICC khi
 xuất, xuất TIFF/PNG, chọn cỡ và thư mục, lưu song song, LUT tứ diện, mặt nạ lưu đĩa, LRU. Giữ có chủ ý: giao diện JS thuần;
 `tract` CPU thay `ort` + CUDA (máy văn phòng không có card NVIDIA, bản cài nhẹ); không dùng BiSeNet (trọng số học trên
-CelebAMask-HQ, phi thương mại) mà selfie multiclass + lưới 478 điểm; xuất bằng CPU (giống hệt xem trước, chạy cả máy không
+CelebAMask-HQ, phi thương mại) mà selfie multiclass + lưới 478 điểm; xuất bằng CPU (đổi 2026-12-23: card khi có; giống hệt xem trước, chạy cả máy không
 card); model tải trong app thay vì Git LFS.
 
 ## Card đồ hoạ (2026-12-23)
@@ -265,6 +266,20 @@ tích hợp các loại card đi»: Intel (cả card liền trong CPU), AMD, NVI
   máy build (chỉ nạp khi System32 thiếu một trong bốn file). Tắt telemetry của ORT.
 - Cài đặt: mục «Card đồ hoạ» (`Global.no_gpu`, lệnh `gpu_info`, `gpu_set`), có hiệu lực khi mở lại app; `SVM_ORT_DIR` đổi thư mục.
 - Kiểm thử: `core/tests/ort_engine.rs` (cần `RAWPICK_ORT_DIR`, so ORT với tract trên ảnh NASA); `.github/workflows/gpu-check.yml`
-  chạy nó trên Windows của GitHub với `SVM_GPU_SOFTWARE=1` (DirectML trên card ảo WARP), chỉ khi phần chạy model đổi.
+  chạy nó trên Windows của GitHub với `SVM_GPU_SOFTWARE=1`. Máy GitHub chỉ có card ảo WARP, và ONNX Runtime không cho DirectML
+  chạy trên card ảo (C0262002, cố ý của Microsoft), nên bước đó chỉ thử nạp DLL và ORT trên CPU; DirectML trên card thật chưa thử được.
 - Đo trong app (máy thử 4 nhân, không card): xem trước lần đầu có tách người + phông nền + AI da 13,5 s → 5,9 s; lưu 3 ảnh
   22,9 s → 8,3 s.
+- Màu kiểu Camera Raw trên card (`core/src/gpu.rs`, shader `gpu.wgsl`, `wgpu` 31: DirectX 12 + FXC có sẵn trong Windows, Vulkan trên
+  Linux, Metal trên Mac): `develop::apply`, `apply_colour`, `effects` gửi ảnh ≥ 1 MP (`gpu::MIN_PIXELS`: lưu ảnh, xem trước) lên card,
+  ảnh nhỏ hơn (thumbnail, bảng LUT, đo màu) ở CPU. Cùng phép tính với `develop.rs` và cùng bảng sRGB của CPU (`develop::tables`), ánh
+  sáng mờ sương (airlight) chọn trên CPU từ các mẫu card trả về, nên ảnh lưu bằng card giống bản CPU: thử trong app NEF, DNG, JPG
+  12 MP đủ thanh màu, 99,99% giá trị điểm ảnh trùng, lệch trung bình 0,0001/255; vài điểm trong một triệu lệch hơn ở bước kéo màu về
+  dải sRGB (tìm nhị phân 6 bước, CPU cũng nhảy bậc như vậy). Ảnh giữ dạng byte RGB (4 điểm trong 3 từ), 4 mặt phẳng f32 (≤ 20 B/điểm,
+  ~480 MB ở 24 MP); quá giới hạn card thì CPU. Mỗi lúc một ảnh trên card (`Mutex`).
+- Thử card một lần mỗi lần mở app (luồng riêng, chưa xong thì CPU): ảnh thử 1,5 MP đủ thanh trên card và CPU, lệch trung bình > 0,05/255
+  hoặc > 0,1% giá trị lệch quá 2/255, hay card chậm hơn CPU thì không dùng. Không dùng card giả lập (WARP, llvmpipe) trừ khi
+  `SVM_GPU_SOFTWARE`. Lỗi trên card thì ảnh đó làm lại bằng CPU; mất card thì mọi ảnh sau bằng CPU. Dấu `mau-card-do-hoa.dang-thu`
+  khi app chết lúc thử card; dấu và kết quả thử của infer.rs gắn với bản build (`rawpick_core::BUILD` = `GITHUB_SHA`), bản mới thử lại.
+- Cùng công tắc «Dùng card đồ hoạ cho AI và màu ảnh»; `gpu_info` trả thêm `colour` (`gpu::Status`). Kiểm thử `core/tests/gpu_colour.rs`
+  (25 kiểu thanh × 2 ảnh, so với `develop::apply_on_cpu`), chạy bằng lavapipe trong ci.yml và WARP (DirectX 12) trong gpu-check.yml.
