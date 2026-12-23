@@ -457,18 +457,23 @@ impl Card {
             .map_err(|e| format!("card không trả lời ({e})"))
     }
 
-    /// The bytes of `buf` (a MAP_READ buffer the last submission wrote).
-    fn read(&self, buf: &wgpu::Buffer, at: Option<wgpu::SubmissionIndex>, f: impl FnOnce(&[u8])) -> Result<(), String> {
+    /// Map `buf` (a MAP_READ buffer the submission `at` writes) once the card is done.
+    fn map(&self, buf: &wgpu::Buffer, at: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel();
         buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
         self.wait(at)?;
         match rx.try_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(format!("không đọc được kết quả ({e})")),
-            Err(_) => return Err("không đọc được kết quả".to_string()),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("không đọc được kết quả ({e})")),
+            Err(_) => Err("không đọc được kết quả".to_string()),
         }
+    }
+
+    /// The bytes of `buf`, as [`map`](Self::map).
+    fn read(&self, buf: &wgpu::Buffer, at: Option<wgpu::SubmissionIndex>, f: impl FnOnce(&[u8])) -> Result<(), String> {
+        self.map(buf, at)?;
         {
             let view = buf.get_mapped_range(..).map_err(|e| e.to_string())?;
             f(&view);
@@ -477,16 +482,24 @@ impl Card {
         Ok(())
     }
 
+    /// The photo is changed only once the card has finished without any error.
     fn run(&self, img: &mut RgbImage, d: &Develop, colour: bool, fx: bool) -> Result<(), String> {
         let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
-        let r = caught(&self.device, || self.job(img, d, colour, fx));
-        match r {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) | Err(e) => Err(e),
+        let back = caught(&self.device, || self.job(img, d, colour, fx))??;
+        let len = img.as_raw().len();
+        {
+            let view = back.get_mapped_range(..).map_err(|e| e.to_string())?;
+            if view.len() < len {
+                return Err("kết quả thiếu".to_string());
+            }
+            img.as_mut().copy_from_slice(&view[..len]);
         }
+        back.unmap();
+        Ok(())
     }
 
-    fn job(&self, img: &mut RgbImage, d: &Develop, colour: bool, fx: bool) -> Result<(), String> {
+    /// Develop on the card; the result waits in the returned buffer, mapped.
+    fn job(&self, img: &RgbImage, d: &Develop, colour: bool, fx: bool) -> Result<wgpu::Buffer, String> {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let n = w * h;
         let long = w.max(h);
@@ -709,10 +722,8 @@ impl Card {
         }
         enc.copy_buffer_to_buffer(&px, 0, &back, 0, photo);
         let at = self.queue.submit([enc.finish()]);
-        let len = raw.len();
-        let out = img.as_mut();
-        self.read(&back, at, |b| out.copy_from_slice(&b[..len]))?;
-        Ok(())
+        self.map(&back, at)?;
+        Ok(back)
     }
 }
 
