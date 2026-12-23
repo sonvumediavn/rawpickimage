@@ -2,8 +2,15 @@
 // (st, invoke, $, esc, fileSrc, toast, ask, busy, meta).
 "use strict";
 
+// Make-up colours to pick from (the first is the one a new photo starts with); any other colour
+// through the colour box.
+const RT_LIPSTICKS = [["Đỏ hồng", "#b4344d"], ["Đỏ", "#b3262e"], ["Đỏ cam", "#d0473a"], ["Cam đất", "#b4553c"], ["Hồng đất", "#b0585e"], ["Hồng", "#d4617d"], ["Đỏ rượu", "#7f1f2e"], ["Nude", "#c48577"]];
+const RT_BLUSHES = [["Hồng đào", "#e6877e"], ["Hồng", "#ec8ca0"], ["Cam", "#f0956b"], ["Hồng đất", "#c97b74"]];
+const RT_SHADOWS = [["Nâu", "#8a5a44"], ["Nâu cam", "#b0704a"], ["Hồng đất", "#a8626a"], ["Đồng", "#9c6b3c"], ["Khói", "#5b5560"]];
+
 // Sections (the icon rail on the right) → groups → one slider (or switch) per feature.
-// Item: [key, label, kind] — kind "pm" = −100…100, "sw" = on/off switch, "pair" = [label, leftKey, rightKey].
+// Item: [key, label, kind] — kind "pm" = −100…100, "sw" = on/off switch, "col" = a colour (with
+// its swatches as the 4th entry), "pair" = [label, leftKey, rightKey].
 const RT_TABS = [
   { id: "beauty", icon: "☺", title: "Làm đẹp chân dung", groups: [
     { id: "skin", title: "Đẹp da thông minh", items: [
@@ -28,17 +35,27 @@ const RT_TABS = [
       ["glow", "Da căng bóng"],
       ["skinTexture", "Vân da (lỗ chân lông)", "pm"],
     ] },
-    { id: "features", title: "Đẹp ngũ quan thông minh", items: [
+    { id: "features", title: "Đẹp ngũ quan thông minh", note: "Khử lóa kính: app tự tìm gọng kính; vệt lóa sáng trên da trong tròng kính được AI vá như xoá mụn, ánh xanh, tím, trắng mờ của kính được bỏ. Chỗ lóa đè lên chính con mắt không vẽ lại. Mặt không đeo kính thì không đổi gì.", items: [
       ["teethYellow", "Khử vàng răng", "sw"],
       ["teeth", "Trắng răng"],
       ["eyes", "Làm đẹp ánh mắt"],
+      ["redVeins", "Xoá tia máu mắt"],
+      ["glassesGlare", "Khử lóa kính"],
       ["sharpen", "Tăng nét (mặt)"],
       ["oil", "Giảm bóng dầu"],
     ] },
-    { id: "makeup", title: "Trang điểm (chỉ dành cho nữ)", note: "Mẫu trang điểm (lông mày, mắt, má hồng, son) sẽ có ở bản sau.", items: [] },
+    { id: "makeup", title: "Trang điểm", note: "Vẽ theo 478 điểm của khuôn mặt: son giữ vân môi và chừa răng, má hồng và phấn mắt mềm mép, không dính mắt, lông mày, tóc; lông mày được dày và đậm theo sợi thật. Muốn trang điểm mọi cô dâu, khách nữ trong album: gán họ vào nhóm Nữ rồi chỉnh ở «Nhóm Nữ».", items: [
+      ["lipstick", "Son môi"],
+      ["lipstickColor", "Màu son", "col", RT_LIPSTICKS],
+      ["blush", "Má hồng"],
+      ["blushColor", "Màu má hồng", "col", RT_BLUSHES],
+      ["eyeshadow", "Phấn mắt"],
+      ["eyeshadowColor", "Màu phấn mắt", "col", RT_SHADOWS],
+      ["browFill", "Lông mày dày và đậm"],
+    ] },
   ] },
   { id: "shape", icon: "⛹", title: "Dáng người, mặt & quần áo", groups: [
-    { id: "body", title: "Mô hình toàn thân thông minh", note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân). «Tự nắn dáng» là một thanh làm thon mặt, cổ, tay, eo, chân; thấy cả bàn chân thì kéo dài chân, không bao giờ đẩy chân ra khỏi ảnh.", items: [
+    { id: "body", title: "Mô hình toàn thân thông minh", seg: true, note: "AI tìm dáng người chính trong ảnh (vai, tay, hông, chân). «Tự nắn dáng» là một thanh làm thon mặt, cổ, tay, eo, chân; thấy cả bàn chân thì kéo dài chân, không bao giờ đẩy chân ra khỏi ảnh. «Giữ phông nền thẳng»: chỉ người được nắn, khung cửa, gạch, đường chân trời cạnh người không bị cong; chỗ eo, tay thon lại do AI vá phông nền (lần đầu mất vài giây).", items: [
       ["bodyAuto", "Tự nắn dáng (auto liquify)"],
       ["slimNeck", "Thon cổ"],
       ["slimArms", "Thon tay"],
@@ -46,6 +63,7 @@ const RT_TABS = [
       ["slimLegs", "Thon chân"],
       ["height", "Tăng chiều cao"],
       ["longLegs", "Chân dài"],
+      ["keepBg", "Giữ phông nền thẳng khi nắn (AI vá phông)", "sw"],
     ] },
     { id: "hair", title: "Chỉnh tóc thông minh", seg: true, items: [
       ["hairSmooth", "Tóc mượt"],
@@ -139,6 +157,22 @@ const rt = {
   shownKey: "", full: [0, 0],
   // Settings copied with Ctrl+C, to paste on other photos.
   clip: null,
+  // Photos (session indexes) with an edit of their own; the settings the photo on screen came
+  // with; a change waiting to be remembered (photo index) and its timer.
+  own: new Set(), arrive: "", editIdx: null, keepTimer: null,
+  // RAW white balance of the photo on screen, in Kelvin: { shot: [K, tint], now: [K, tint] }.
+  wb: null,
+  // Phase 5, people: the people marked in the album (retouch_people_view), who each face of the
+  // photo on screen is (from its preview), the face picked in the panel, and where the sliders
+  // write: "photo" (the photo's own), "group", "person" (album-wide) or "face" (this photo).
+  album: null, faces: [], face: -1, scope: "photo",
+  // Changes to the album go out in order, each before the next preview; the count of them, and
+  // the count the preview on screen was made with.
+  tuneQ: Promise.resolve(), peopleRev: 0, shownRev: 0,
+  // The person picked on the last photo, picked again on the next one if they are in it.
+  pickPerson: null, pickScope: "photo",
+  // What the sliders show (the photo's settings, or a group's / person's / face's).
+  view: null,
 };
 
 /* Zoom. Both panes (the edit, and the original beside it for «So sánh») show the same part of
@@ -175,6 +209,300 @@ function rtApplyAudience() {
   rt.s = Object.assign(rtDefaults(), RT_AUDIENCE[rt.audience], RT_LOOKS.find((l) => l[0] === rt.look)?.[1] || {});
 }
 
+/* ---------------------------------------------------------------- people (Phase 5)
+ * Each person marked once in the album (Nữ, Nam, Trẻ em, Người lớn tuổi) gets the face sliders
+ * of their group in every photo, the app finding them again by their face; a person's own
+ * changes go over the group's, a face's in one photo over those. Faces nobody marked follow the
+ * photo's sliders, as before. Colour, light, noise and background always belong to the photo. */
+
+const RT_GROUPS = [["female", "Nữ"], ["male", "Nam"], ["child", "Trẻ em"], ["senior", "Người lớn tuổi"]];
+const RT_GROUP_NAME = { general: "Theo ảnh", female: "Nữ", male: "Nam", child: "Trẻ em", senior: "Người lớn tuổi" };
+
+/** A slider that belongs to a face (the others belong to the whole photo). */
+function rtFaceKey(k) {
+  return !!(rt.album && rt.album.face_keys.includes(k));
+}
+
+/** The face picked in the panel, and the person it is (or null). */
+function rtPicked() {
+  const f = rt.faces[rt.face];
+  if (!f) return null;
+  const p = f.person != null && rt.album ? rt.album.people.find((x) => x.id === f.person) || null : null;
+  return { f, p };
+}
+
+function rtGroupValues(g) {
+  const x = rt.album && rt.album.groups.find((y) => y.group === g);
+  return (x && x.values) || null;
+}
+
+/** Where the sliders can write for the face picked: [key, label, what it reaches]. */
+function rtScopes() {
+  const pk = rtPicked();
+  const out = [["photo", "Cả ảnh", "mặt chưa gán, màu, nền"]];
+  if (!pk || pk.f.skip) return out;
+  if (pk.p && pk.p.group !== "general") out.push(["group", `Nhóm ${RT_GROUP_NAME[pk.p.group]}`, "cả nhóm, mọi ảnh"]);
+  if (pk.p) out.push(["person", `Riêng ${pk.p.name}`, "người này, mọi ảnh"]);
+  out.push(["face", "Chỉ mặt này", "ở ảnh này"]);
+  return out;
+}
+
+/** What the sliders show: the photo's settings, with the face sliders of the tier edited. */
+function rtShown() {
+  const pk = rtPicked();
+  if (rt.scope === "photo" || !pk || !rt.album) return rt.s;
+  const o = Object.assign({}, rt.s);
+  if (pk.p) {
+    const g = rtGroupValues(pk.p.group);
+    if (g) Object.assign(o, g);
+    if (rt.scope !== "group") Object.assign(o, pk.p.overrides);
+  }
+  if (rt.scope === "face") Object.assign(o, pk.f.overrides);
+  return o;
+}
+
+/** The tier the sliders write to now (null: the photo's own). */
+function rtTier() {
+  const pk = rtPicked();
+  if (!pk || rt.scope === "photo") return null;
+  if (rt.scope === "group" && pk.p && pk.p.group !== "general") return { kind: "group", group: pk.p.group };
+  if (rt.scope === "person" && pk.p) return { kind: "person", person: pk.p.id };
+  if (rt.scope === "face") return { kind: "face", idx: rt.list[rt.at], face: rt.face };
+  return null;
+}
+
+/** Set slider `k` to `v` where the panel writes now (`v` null: that tier's change taken away).
+ *  `keep`: the slider was let go, the album is written too. */
+function rtSet(k, v, keep = false) {
+  const tier = rtTier();
+  if (!tier || !rtFaceKey(k)) { if (v !== null) rt.s[k] = v; return; }
+  // Shown on the panel at once; the album follows, in order, before the next preview.
+  if (tier.kind === "group") {
+    const g = rtGroupValues(tier.group);
+    if (g && v !== null) g[k] = v;
+  } else if (tier.kind === "person") {
+    const p = rt.album.people.find((x) => x.id === tier.person);
+    if (p) { if (v === null) delete p.overrides[k]; else p.overrides[k] = v; }
+  } else {
+    const f = rt.faces[tier.face];
+    if (f) { if (v === null) delete f.overrides[k]; else f.overrides[k] = v; }
+  }
+  rt.peopleRev++;
+  rtPeopleSend({ op: "tune", tier, key: k, value: v, keep });
+  if (keep && tier.kind === "face") rt.tuneQ = rt.tuneQ.then(rtRefreshOwn);
+}
+
+/** Send a change of the people to the app, after the ones before it. */
+function rtPeopleSend(op) {
+  let ok = false;
+  rt.tuneQ = rt.tuneQ.then(async () => {
+    try {
+      rt.album = await invoke("retouch_people", { id: st.sid, op });
+      ok = true;
+    } catch (e) { toast("Không lưu được phần người trong ảnh: " + esc(e), 8000); }
+  });
+  return rt.tuneQ.then(() => ok);
+}
+
+/** A change of who is who: sent, then `local` (with the album) fixes what the page shows until
+ *  the next preview tells, and the panel and the photo follow. */
+async function rtPeople(op, local) {
+  const idx = rt.list[rt.at];
+  const ok = await rtPeopleSend(op);
+  if (!ok || rt.list[rt.at] !== idx) return;
+  if (local) local(rt.album);
+  rt.peopleRev++;
+  if (!rtScopes().some(([k]) => k === rt.scope)) rt.scope = "photo";
+  renderRtPanel();
+  rtRender(true, false, true);
+  rtRefreshOwn();
+}
+
+/** Photos with an edit of their own (a face changed or left alone counts) on the strip. */
+async function rtRefreshOwn() {
+  try {
+    rt.own = new Set(await invoke("retouch_recipes", { id: st.sid }));
+    for (const [k, i] of rt.list.entries()) {
+      const b = $("rtStrip").children[k];
+      if (b) b.classList.toggle("own", rt.own.has(i));
+    }
+  } catch (_) { /* shown next time */ }
+}
+
+/** Pick face `i` of the photo (-1: none). A marked face opens on its person's sliders. */
+function rtPick(i) {
+  rt.face = i;
+  const pk = rtPicked();
+  rt.scope = pk && pk.p && !pk.f.skip ? "person" : "photo";
+  rtFaceBox();
+  renderRtPanel();
+}
+
+/** Who each face is, from a preview. */
+function rtWho(list) {
+  return JSON.stringify(list.map((f) => [f.person, f.name, f.group, f.skip, f.nobody, f.byHand, f.print]));
+}
+
+function rtSetFaces(list) {
+  const was = rtWho(rt.faces);
+  const scope = rt.scope, face = rt.face;
+  rt.faces = list;
+  if (rt.face >= list.length) rt.face = -1;
+  // The person picked on the photo before, when they are in this one.
+  if (rt.face < 0 && rt.pickPerson != null) {
+    const i = list.findIndex((f) => f.person === rt.pickPerson && !f.skip);
+    rt.pickPerson = null;
+    if (i >= 0) { rt.face = i; rt.scope = rt.pickScope === "face" ? "person" : rt.pickScope; }
+  }
+  if (!rtScopes().some(([k]) => k === rt.scope)) rt.scope = "photo";
+  rtFaceBox();
+  if (rtWho(list) === was && scope === rt.scope && face === rt.face) return;
+  // The sliders only change with the tier (never while one is dragged: who is who changes
+  // only when it is set, or on another photo).
+  if (scope !== rt.scope || (rt.scope !== "photo" && face !== rt.face)) renderRtPanel();
+  else rtPeopleBar();
+}
+
+/** The face picked, outlined on the photo. */
+function rtFaceBox() {
+  const b = $("rtFaceBox");
+  if (!b) return;
+  const f = rt.faces[rt.face];
+  b.hidden = !f;
+  if (!f) return;
+  const [x, y, w, h] = f.rect;
+  Object.assign(b.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%` });
+}
+
+/** A face's thumbnail: the untouched photo, cut around the face. */
+function rtFaceThumb(f) {
+  const W = rt.full[0] || 3, H = rt.full[1] || 2;
+  const [x, y, w, h] = f.rect;
+  const side = Math.max(w * W, h * H) * 1.5;
+  const rw = Math.min(1, side / W), rh = Math.min(1, side / H);
+  const rx = Math.min(Math.max(x + w / 2 - rw / 2, 0), 1 - rw), ry = Math.min(Math.max(y + h / 2 - rh / 2, 0), 1 - rh);
+  const pos = (r, sz) => (sz >= 1 ? 0 : (r / (1 - sz)) * 100);
+  return `background-image:url('${String(rt.before).replace(/'/g, "%27")}');background-size:${100 / rw}% ${100 / rh}%;background-position:${pos(rx, rw)}% ${pos(ry, rh)}%`;
+}
+
+function rtScopeNote() {
+  const pk = rtPicked();
+  const photo = `<p class="note">Thanh mờ (màu, ánh sáng, nền, chiều cao) vẫn là của cả ảnh.</p>`;
+  if (rt.scope === "group" && pk && pk.p) {
+    const n = rt.album.people.filter((p) => p.group === pk.p.group).length;
+    return `<p class="note">${n} người nhóm ${RT_GROUP_NAME[pk.p.group]} trong bộ ảnh dùng các thanh này.</p>${photo}<button class="btn sm" data-tierreset>↺ Về mặc định của nhóm</button>`;
+  }
+  if (rt.scope === "person" && pk && pk.p) return photo + (Object.keys(pk.p.overrides).length ? `<button class="btn sm" data-tierreset>↺ Bỏ phần chỉnh riêng người này</button>` : "");
+  if (rt.scope === "face" && pk) return photo + (Object.keys(pk.f.overrides).length ? `<button class="btn sm" data-tierreset>↺ Bỏ phần chỉnh riêng mặt này</button>` : "");
+  return "";
+}
+
+/** «Người trong ảnh»: the faces of the photo, who they are, and where the sliders write. */
+function rtPeopleHtml() {
+  if (!rt.album || !rt.info.faces_ok || !rt.faces.length) return "";
+  const F = rt.faces;
+  let h = `<div class="rtpplhead"><b>Người trong ảnh</b><span class="note">${F.length} khuôn mặt · bấm vào mặt (ở đây hoặc trên ảnh) để gán nhóm</span></div><div class="rtfaces">`;
+  F.forEach((f, i) => {
+    const name = f.skip ? "Để nguyên" : f.person != null ? f.name : `Mặt ${i + 1}`;
+    const grp = f.skip ? "không chỉnh" : f.person != null ? RT_GROUP_NAME[f.group] : "chưa gán";
+    h += `<button class="rtface${f.person != null ? " marked" : ""}${f.skip ? " skip" : ""}" data-face="${i}" aria-pressed="${i === rt.face}"><i style="${rtFaceThumb(f)}"></i><span>${esc(name)}</span><small>${esc(grp)}</small></button>`;
+  });
+  h += `</div>`;
+  const pk = rtPicked();
+  if (!pk) {
+    if (!rt.album.people.length) h += `<p class="note">Gán nhóm Nữ, Nam, Trẻ em, Người lớn tuổi cho từng người một lần: app nhớ khuôn mặt, tự nhận ra họ ở các ảnh khác trong bộ, mỗi nhóm có thông số riêng.</p>`;
+    return h;
+  }
+  const f = pk.f, n = rt.face + 1;
+  h += `<div class="rtwho">`;
+  if (f.skip) {
+    h += `<p>Mặt ${n} đang <b>để nguyên</b>, không chỉnh gì.</p><div class="rtbtns"><button class="btn sm" data-pop="unskip">Chỉnh lại mặt này</button></div>`;
+  } else if (!pk.p) {
+    h += `<p>${f.nobody ? `Mặt ${n} không phải người nào đã gán, đang theo thanh trượt của cả ảnh.` : `Mặt ${n} chưa gán người, đang theo thanh trượt của cả ảnh.`} Gán nhóm cho người này:</p>
+      <div class="seg four rtgrp">${RT_GROUPS.map(([g, l]) => `<button data-newg="${g}">${l}</button>`).join("")}</div>`;
+    const others = rt.album.people.filter((p) => !F.some((x, j) => j !== rt.face && x.person === p.id));
+    if (others.length) h += `<label class="field">Hoặc là người đã gán <select id="rtIsWho"><option value="">Chọn…</option>${others.map((p) => `<option value="${p.id}">${esc(p.name)} · ${RT_GROUP_NAME[p.group]}</option>`).join("")}</select></label>`;
+    h += `<div class="rtbtns">${f.nobody ? `<button class="btn sm" data-pop="auto">Để app tự nhận</button>` : ""}<button class="btn sm" data-pop="skip" title="Không chỉnh gì trên mặt này (người đứng sau, người lạ…)">Để nguyên mặt này</button></div>`;
+    if (!f.print) h += `<p class="note">Mặt này nhỏ quá để app nhận ra ở ảnh khác: gán ở đây chỉ dùng cho ảnh này.</p>`;
+  } else {
+    const how = f.byHand ? "gán ở ảnh này" : f.likeness != null ? `app tự nhận ra (giống ${Math.round(f.likeness * 100)}%)` : "";
+    h += `<p><b>${esc(pk.p.name)}</b> · nhóm ${RT_GROUP_NAME[pk.p.group]}${how ? ` · ${how}` : ""}</p>
+      <div class="seg five rtgrp">${[...RT_GROUPS, ["general", "Theo ảnh"]].map(([g, l]) => `<button data-setg="${g}" aria-pressed="${pk.p.group === g}" title="${g === "general" ? "Theo thanh trượt của từng ảnh, cộng phần chỉnh riêng của người này" : `Dùng thông số nhóm ${l}`}">${l}</button>`).join("")}</div>
+      <div class="rtbtns"><button class="btn sm" data-pop="rename">Đổi tên</button><button class="btn sm" data-pop="nobody" title="App nhận nhầm: mặt này không phải ${esc(pk.p.name)}">Không phải người này</button><button class="btn sm" data-pop="skip" title="Không chỉnh gì trên mặt này">Để nguyên mặt này</button><button class="btn sm" data-pop="forget" title="Xoá người này khỏi bộ ảnh">Quên người này</button></div>`;
+    if (!pk.p.prints) h += `<p class="note">Chưa có mặt đủ to của người này để app học, nên chưa tự nhận ra họ ở ảnh khác.</p>`;
+  }
+  h += `</div>`;
+  const sc = rtScopes();
+  if (sc.length > 1) h += `<div class="rtscope"><span class="note">Thanh trượt đang chỉnh cho:</span><div class="seg rtsc">${sc.map(([k, l, sub]) => `<button data-scope="${k}" aria-pressed="${rt.scope === k}"><b>${esc(l)}</b><small>${esc(sub)}</small></button>`).join("")}</div>${rtScopeNote()}</div>`;
+  return h;
+}
+
+function rtPeopleBar() {
+  const el = $("rtPeople");
+  if (!el) return;
+  el.innerHTML = rtPeopleHtml();
+  el.hidden = !el.innerHTML;
+  wireRtPeople();
+}
+
+function wireRtPeople() {
+  const el = $("rtPeople");
+  if (!el) return;
+  const idx = rt.list[rt.at];
+  const pk = rtPicked();
+  for (const b of el.querySelectorAll("[data-face]")) b.onclick = () => rtPick(+b.dataset.face === rt.face ? -1 : +b.dataset.face);
+  for (const b of el.querySelectorAll("[data-scope]")) b.onclick = () => { rt.scope = b.dataset.scope; renderRtPanel(); };
+  if (!pk) return;
+  const face = rt.face, f = pk.f;
+  const set = (o) => () => Object.assign(f, o);
+  for (const b of el.querySelectorAll("[data-newg]")) b.onclick = () => rtPeople({ op: "new", idx, face, group: b.dataset.newg }, (a) => {
+    const p = a.people[a.people.length - 1];
+    Object.assign(f, { person: p.id, name: p.name, group: p.group, byHand: true, nobody: false, likeness: null });
+    rt.scope = "person";
+  });
+  const sel = el.querySelector("#rtIsWho");
+  if (sel) sel.onchange = () => {
+    const id = +sel.value;
+    if (!sel.value) return;
+    rtPeople({ op: "is", idx, face, person: id }, (a) => {
+      const p = a.people.find((x) => x.id === id);
+      if (p) Object.assign(f, { person: p.id, name: p.name, group: p.group, byHand: true, nobody: false, likeness: null });
+      rt.scope = "person";
+    });
+  };
+  for (const b of el.querySelectorAll("[data-setg]")) b.onclick = () => {
+    if (!pk.p || pk.p.group === b.dataset.setg) return;
+    const g = b.dataset.setg, id = pk.p.id;
+    rtPeople({ op: "person", person: id, group: g }, () => {
+      for (const x of rt.faces) if (x.person === id) x.group = g;
+      if (rt.scope === "group" && g === "general") rt.scope = "person";
+    });
+  };
+  for (const b of el.querySelectorAll("[data-pop]")) b.onclick = async () => {
+    const w = b.dataset.pop;
+    if (w === "skip") rtPeople({ op: "skip", idx, face, skip: true }, set({ skip: true }));
+    else if (w === "unskip") rtPeople({ op: "skip", idx, face, skip: false }, set({ skip: false }));
+    else if (w === "auto") rtPeople({ op: "auto", idx, face }, set({ nobody: false }));
+    else if (w === "nobody") rtPeople({ op: "nobody", idx, face }, set({ person: null, name: "", group: "general", byHand: false, likeness: null, nobody: true }));
+    else if (w === "rename" && pk.p) {
+      const name = await ask("Tên người này (ví dụ: Cô dâu, Chú rể, Mẹ cô dâu):", { value: pk.p.name, title: "Đổi tên", ok: "Lưu" });
+      if (name && name.trim()) rtPeople({ op: "person", person: pk.p.id, name: name.trim() }, () => { for (const x of rt.faces) if (x.person === pk.p.id) x.name = name.trim(); });
+    } else if (w === "forget" && pk.p) {
+      const id = pk.p.id;
+      if (!(await ask(`Quên «${pk.p.name}»? Mặt của người này ở mọi ảnh sẽ quay về theo thanh trượt của từng ảnh.`, { title: "Quên người này", ok: "Quên" }))) return;
+      rtPeople({ op: "forget", person: id }, () => {
+        for (const x of rt.faces) if (x.person === id) Object.assign(x, { person: null, name: "", group: "general", byHand: false, likeness: null });
+        rt.scope = "photo";
+      });
+    }
+  };
+  const r = el.querySelector("[data-tierreset]");
+  if (r) r.onclick = () => {
+    const tier = rtTier();
+    if (tier) rtPeople({ op: "reset", tier }, () => { if (tier.kind === "face") f.overrides = {}; });
+  };
+}
+
 async function openRetouch(list, at = 0) {
   if (!list.length) { toast("Chưa có ảnh nào để chỉnh. Tích ảnh hoặc chọn ảnh trước."); return; }
   try {
@@ -183,18 +511,79 @@ async function openRetouch(list, at = 0) {
   if (!rt.info.faces_ok) toast("Thiếu mô hình nhận diện khuôn mặt: chỉ chỉnh được màu và nền.", 8000);
   rt.list = list; rt.at = Math.max(0, Math.min(at, list.length - 1));
   if (!rt.s) { rt.look = "Gốc"; rtApplyAudience(); }
+  rt.own = new Set(await invoke("retouch_recipes", { id: st.sid }).catch(() => []));
+  rt.album = await invoke("retouch_people_view", { id: st.sid }).catch(() => null);
+  rt.faces = []; rt.face = -1; rt.scope = "photo"; rt.pickPerson = null;
+  rt.wb = null;
+  gpuHide();
+  gpuReady();
   rt.open = true;
   rtZoomReset();
   $("retouch").hidden = false;
+  await rtLoadOwn();
   renderRtPanel();
   renderRtStrip();
   rtLayout();
-  rtRender(true);
+  rtRender(true, false, true);
 }
 
 function closeRetouch() {
+  rtKeepNow();
+  gpuHide();
   rt.open = false;
   $("retouch").hidden = true;
+}
+
+/* Each photo remembers its own edit (kept in the session, never in the photo): a photo edited
+ * before opens with its edit; one not edited yet starts from the settings on screen, as always. */
+
+/** The photo on screen: its own edit on the sliders, if it has one. */
+async function rtLoadOwn() {
+  const idx = rt.list[rt.at];
+  if (rt.own.has(idx)) {
+    try {
+      const s = await invoke("retouch_recipe_get", { id: st.sid, idx });
+      if (s && rt.list[rt.at] === idx) { rt.s = Object.assign(rtDefaults(), s); rt.look = ""; }
+    } catch (e) { console.warn("retouch_recipe_get", e); }
+  }
+  if (rt.list[rt.at] === idx) rt.arrive = JSON.stringify(rt.s);
+}
+
+/** Something was changed on the photo on screen: remember it a moment after the last change. */
+function rtMarkEdit() {
+  const idx = rt.list[rt.at];
+  if (rt.editIdx !== null && rt.editIdx !== idx) rtKeepNow();
+  rt.editIdx = idx;
+  clearTimeout(rt.keepTimer);
+  rt.keepTimer = setTimeout(rtKeepNow, 800);
+}
+
+/** Remember the edit waiting (the settings on screen belong to that photo until it is left). */
+function rtKeepNow() {
+  clearTimeout(rt.keepTimer);
+  const idx = rt.editIdx;
+  if (idx === null || idx === undefined) return;
+  rt.editIdx = null;
+  const key = JSON.stringify(rt.s);
+  // Looked at, nothing changed: it keeps following the settings on screen.
+  if (!rt.own.has(idx) && key === rt.arrive) return;
+  rt.own.add(idx);
+  if (rt.list[rt.at] === idx) rt.arrive = key;
+  const k = rt.list.indexOf(idx);
+  const b = k >= 0 && $("rtStrip").children[k];
+  if (b) b.classList.add("own");
+  invoke("retouch_recipe_set", { id: st.sid, idx, settings: rt.s }).catch((e) => console.warn("retouch_recipe_set", e));
+}
+
+/** RAW white balance next to the temperature and tint sliders. */
+function rtShowWb() {
+  for (const el of $("rtPanel").querySelectorAll("[data-wb]")) {
+    const w = rt.wb, i = +el.dataset.wb;
+    if (!w) { el.textContent = ""; el.title = ""; continue; }
+    const fmt = (v) => (i ? (v > 0 ? "+" : "") + v : `${v} K`);
+    el.textContent = fmt(w.now[i]);
+    el.title = `Ảnh RAW: ${i ? "sắc thái" : "nhiệt độ màu"} lúc chụp ${fmt(w.shot[i])}, bây giờ ${fmt(w.now[i])}`;
+  }
 }
 
 function applyLook(name, go = true) {
@@ -383,21 +772,35 @@ async function rtImportLook() {
   } catch (e) { toast("Không đọc được file LUT: " + esc(e), 10000); }
 }
 
+/** Marks a slider of the whole photo while the panel writes to a person or a face. */
+function rtPhotoCls(key) {
+  return rt.scope !== "photo" && rt.album && !rtFaceKey(key) ? " rtphoto" : "";
+}
+function rtTip(key) {
+  return rtPhotoCls(key) ? ` title="Thanh này áp cho cả ảnh"` : "";
+}
+
 function slider(key, label, min = 0) {
-  const val = rt.s[key] || 0;
-  return `<label class="rtsl"><span>${esc(label)}</span><output>${Math.round(val)}</output>
+  const val = (rt.view || rt.s)[key] || 0;
+  return `<label class="rtsl${rtPhotoCls(key)}"${rtTip(key)}><span>${esc(label)}</span><output>${Math.round(val)}</output>
     <input type="range" min="${min}" max="100" step="1" value="${val}" data-k="${key}"></label>`;
 }
 function rtSwitch(key, label) {
-  const on = !!rt.s[key];
-  return `<label class="rtsw"><span>${esc(label)}</span><input type="checkbox" role="switch" data-sw="${key}" ${on ? "checked" : ""}><i></i></label>`;
+  const on = !!(rt.view || rt.s)[key];
+  return `<label class="rtsw${rtPhotoCls(key)}"${rtTip(key)}><span>${esc(label)}</span><input type="checkbox" role="switch" data-sw="${key}" ${on ? "checked" : ""}><i></i></label>`;
+}
+function rtColour(key, label, swatches) {
+  const val = String((rt.view || rt.s)[key] || swatches[0][1]).toLowerCase();
+  return `<div class="rtcol${rtPhotoCls(key)}"${rtTip(key)}><span>${esc(label)}</span><span class="rtsws">${swatches.map(([n, c]) =>
+    `<button class="rtswatch" data-col="${key}" data-c="${c}" title="${esc(n)}" aria-label="${esc(n)}" aria-pressed="${val === c}" style="background:${c}"></button>`).join("")}<input type="color" data-k="${key}" value="${esc(val)}" title="Màu khác"></span></div>`;
 }
 function rtPair(label, l, r) {
   const linked = rt.linked[l] !== false;
-  return `<div class="rtpair"><span>${esc(label)}</span>
-    <label>Trái <output>${rt.s[l] || 0}</output><input type="range" min="0" max="100" value="${rt.s[l] || 0}" data-k="${l}" data-pair="${r}"></label>
+  const v = rt.view || rt.s;
+  return `<div class="rtpair${rtPhotoCls(l)}"><span>${esc(label)}</span>
+    <label>Trái <output>${v[l] || 0}</output><input type="range" min="0" max="100" value="${v[l] || 0}" data-k="${l}" data-pair="${r}"></label>
     <button class="btn sm rtlink" data-link="${l}" aria-pressed="${linked}" title="Chỉnh hai bên cùng lúc">🔗</button>
-    <label>Phải <output>${rt.s[r] || 0}</output><input type="range" min="0" max="100" value="${rt.s[r] || 0}" data-k="${r}" data-pair="${l}"></label></div>`;
+    <label>Phải <output>${v[r] || 0}</output><input type="range" min="0" max="100" value="${v[r] || 0}" data-k="${r}" data-pair="${l}"></label></div>`;
 }
 
 function rtMyLooks() {
@@ -420,7 +823,8 @@ function devFmt(v, step) { return step < 1 ? (v > 0 ? "+" : "") + Number(v).toFi
 /** A Camera Raw slider bound to a path in the settings ("dev.temp", "dev.hue.3"). */
 function devSlider(path, label, min, max, step = 1, cls = "", style = "") {
   const v = devGet(path) || 0;
-  return `<label class="rtsl ${cls}"><span>${esc(label)}</span><output>${devFmt(v, step)}</output>
+  const wb = path === "dev.temp" ? `<em class="rtk" data-wb="0"></em>` : path === "dev.tint" ? `<em class="rtk" data-wb="1"></em>` : "";
+  return `<label class="rtsl ${cls}"><span>${esc(label)}${wb}</span><output>${devFmt(v, step)}</output>
     <input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-k="${path}" data-step="${step}" data-zero="${min < 0 ? 0 : (path.endsWith("gradeBlending") ? 50 : 0)}" style="${style}"></label>`;
 }
 
@@ -544,8 +948,13 @@ function renderRtPanel() {
   const s = rt.s;
   const presets = rt.info.presets || [];
   const tab = RT_TABS.find((t) => t.id === rt.tab) || RT_TABS[0];
+  if (!rtScopes().some(([k]) => k === rt.scope)) rt.scope = "photo";
+  rt.view = rtShown();
   $("rtRail").innerHTML = RT_TABS.map((t) => `<button data-tab="${t.id}" aria-pressed="${t.id === rt.tab}" title="${esc(t.title)}"><b>${t.icon}</b><small>${esc(t.title)}</small></button>`).join("");
-  let h = `<div class="rttop">
+  // Who is in the photo goes with the face tabs.
+  const ppl = tab.id === "beauty" || tab.id === "shape" ? rtPeopleHtml() : "";
+  let h = `<div id="rtPeople" class="rtpeople" ${ppl ? "" : "hidden"}>${ppl}</div>`;
+  h += rt.scope !== "photo" ? "" : `<div class="rttop">
       <div class="seg" id="rtMode"><button data-m="0" aria-pressed="${!rt.pro}" title="Chọn đối tượng là app tự đặt mức gợi ý cho mọi thanh">Nhanh</button><button data-m="1" aria-pressed="${rt.pro}" title="Tự kéo từng thanh">Chuyên nghiệp</button></div>
       <div class="seg five" id="rtAud">${[["chung", "Chung"], ["nam", "Nam"], ["nu", "Nữ"], ["tre", "Trẻ em"], ["sukien", "Sự kiện"]].map(([k, l]) => `<button data-a="${k}" aria-pressed="${rt.audience === k}">${l}</button>`).join("")}</div>
       ${presets.length ? `<div class="rtmine"><span class="note">Cài đặt của tôi:</span>${presets.map((p, i) => `<button class="chip" data-p="${i}" title="Bấm để dùng · chuột phải để xoá">${esc(p.name)}</button>`).join("")}</div>` : ""}
@@ -566,6 +975,7 @@ function renderRtPanel() {
     for (const it of g.items) {
       if (it[3] === "pair") h += rtPair(it[0], it[1], it[2]);
       else if (it[2] === "sw") h += rtSwitch(it[0], it[1]);
+      else if (it[2] === "col") h += rtColour(it[0], it[1], it[3]);
       else h += slider(it[0], it[1], it[2] === "pm" ? -100 : 0);
     }
     if (g.id === "bg") {
@@ -579,6 +989,8 @@ function renderRtPanel() {
   }
   $("rtPanel").innerHTML = h;
   wireRtPanel();
+  wireRtPeople();
+  rtShowWb();
 }
 
 function wireRtPanel() {
@@ -590,11 +1002,12 @@ function wireRtPanel() {
       const k = inp.dataset.k, v = +inp.value;
       inp.previousElementSibling.textContent = inp.dataset.step ? devFmt(v, +inp.dataset.step) : v;
       if (k.includes(".")) { devSet(k, v); if (k.startsWith("dev.grade")) rtZoneDot(inp); }
-      else rt.s[k] = v;
+      else rtSet(k, v);
       const o = inp.dataset.pair;
       const lk = o && (P.querySelector(`[data-link=${k}]`) || P.querySelector(`[data-link=${o}]`));
-      if (o && lk && lk.getAttribute("aria-pressed") === "true") {
-        rt.s[o] = v;
+      const both = !!(o && lk && lk.getAttribute("aria-pressed") === "true");
+      if (both) {
+        rtSet(o, v);
         const other = P.querySelector(`input[data-k=${o}]`);
         if (other) { other.value = v; other.previousElementSibling.textContent = v; }
       }
@@ -602,7 +1015,16 @@ function wireRtPanel() {
       // While dragging: a quick, smaller preview follows the slider; letting go makes the sharp one.
       rtRender(false, true);
     };
-    inp.onchange = () => rtRender(true);
+    inp.onchange = () => {
+      const k = inp.dataset.k, o = inp.dataset.pair;
+      // A person's or a face's slider: the album is written once it is let go.
+      if (!k.includes(".") && rtTier() && rtFaceKey(k)) {
+        rtSet(k, +inp.value, true);
+        const lk = o && (P.querySelector(`[data-link=${k}]`) || P.querySelector(`[data-link=${o}]`));
+        if (o && lk && lk.getAttribute("aria-pressed") === "true") rtSet(o, +inp.value, true);
+      }
+      rtRender(true);
+    };
     // Double-click a Camera Raw slider: back to its middle, like Lightroom.
     if (inp.dataset.k.includes(".")) inp.ondblclick = () => {
       const z = +inp.dataset.zero;
@@ -624,11 +1046,24 @@ function wireRtPanel() {
   for (const c of P.querySelectorAll("input[data-sw]")) c.onchange = () => {
     const k = c.dataset.sw;
     // Switches that stand for an amount use a fixed natural strength.
-    rt.s[k] = k === "doubleChin" ? (c.checked ? 60 : 0) : c.checked;
+    rtSet(k, k === "doubleChin" ? (c.checked ? 60 : 0) : c.checked, true);
     if (RT_COLOR_KEYS.includes(k)) rt.look = "";
     rtRender();
   };
-  for (const c of P.querySelectorAll("input[type=color][data-k]")) c.oninput = () => { rt.s[c.dataset.k] = c.value; rtRender(); };
+  for (const c of P.querySelectorAll("input[type=color][data-k]")) {
+    // Like a slider: what is picked shows at once; a person's or a face's colour is written
+    // to the album when the box closes.
+    c.oninput = () => { rtSet(c.dataset.k, c.value); rtRender(false, true); };
+    c.onchange = () => {
+      const k = c.dataset.k;
+      if (rtTier() && rtFaceKey(k)) rtSet(k, c.value, true);
+      renderRtPanel(); rtRender(true);
+    };
+  }
+  for (const b of P.querySelectorAll("[data-col]")) b.onclick = () => {
+    rtSet(b.dataset.col, b.dataset.c, true);
+    renderRtPanel(); rtRender(true);
+  };
   for (const b of P.querySelectorAll("#rtMode button")) b.onclick = () => { rt.pro = b.dataset.m === "1"; if (!rt.pro) rtApplyAudience(); renderRtPanel(); rtRender(); };
   for (const b of P.querySelectorAll("#rtAud button")) b.onclick = () => { rt.audience = b.dataset.a; rtApplyAudience(); renderRtPanel(); rtRender(); };
   for (const b of P.querySelectorAll("[data-look]")) b.onclick = () => applyLook(b.dataset.look);
@@ -665,7 +1100,12 @@ function wireRtPanel() {
     else if (DEV_GROUP_KEYS[id]) { for (const k of DEV_GROUP_KEYS[id]) rt.s.dev[k] = structuredClone(d.dev[k]); }
     else if (id === "match") { rt.s.look = ""; rt.s.lookAmount = 100; }
     else if (id === "export") { /* nothing to reset */ }
-    else {
+    else if (rtTier()) {
+      // A person's or a face's sliders: their own changes go (a group's back to its start).
+      for (const t of RT_TABS) for (const g of t.groups) if (g.id === id) for (const k of rtGroupKeys(g)) rtSet(k, rtFaceKey(k) ? null : d[k], true);
+      rt.tuneQ.then(() => { renderRtPanel(); rtRender(true); });
+      return;
+    } else {
       for (const t of RT_TABS) for (const g of t.groups) if (g.id === id) for (const k of rtGroupKeys(g)) rt.s[k] = d[k];
       if (id === "color") { rt.look = "Gốc"; rt.s.look = ""; rt.s.lookAmount = 100; }
     }
@@ -704,7 +1144,8 @@ function renderRtStrip() {
   const P = st.session.photos;
   $("rtStrip").innerHTML = rt.list.map((i, k) => {
     const p = P[i];
-    return `<button class="rtth${k === rt.at ? " on" : ""}" data-k="${k}" title="${esc(p.name)}">${p.thumb ? `<img src="${fileSrc(p.thumb)}" alt="">` : esc(p.name)}</button>`;
+    const own = rt.own.has(i);
+    return `<button class="rtth${k === rt.at ? " on" : ""}${own ? " own" : ""}" data-k="${k}" title="${esc(p.name)}${own ? " · đã chỉnh riêng" : ""}">${p.thumb ? `<img src="${fileSrc(p.thumb)}" alt="">` : esc(p.name)}</button>`;
   }).join("");
   for (const b of $("rtStrip").children) b.onclick = () => rtGo(+b.dataset.k);
   const cur = $("rtStrip").children[rt.at];
@@ -714,7 +1155,11 @@ function renderRtStrip() {
 
 /** Ask for a new preview; only one runs at a time, the newest settings win. `draft`: a quick,
  *  smaller one while a slider is dragged (the sharp one follows on release). */
-function rtRender(now = false, draft = false) {
+function rtRender(now = false, draft = false, nav = false) {
+  if (!nav) rtMarkEdit();
+  // A colour slider: the graphics card shows it at once; while dragging, the CPU waits for
+  // the slider to be let go.
+  if (!nav && rtGpuDraw() && draft) { clearTimeout(rt.timer); return; }
   clearTimeout(rt.timer);
   rt.draft = draft;
   rt.timer = setTimeout(rtRun, now ? 0 : draft ? 20 : 180);
@@ -724,7 +1169,10 @@ async function rtRun() {
   if (!rt.open) return;
   if (rt.busy) { rt.again = true; return; }
   rt.busy = true;
+  // Changes to the people go in first.
+  await rt.tuneQ;
   const draft = rt.draft;
+  const rev = rt.peopleRev;
   // Quick previews come and go too fast for the badge: only when one takes a while.
   clearTimeout(rt.waitTimer);
   rt.waitTimer = setTimeout(() => { $("rtWait").hidden = false; }, draft ? 400 : 0);
@@ -742,8 +1190,13 @@ async function rtRun() {
       rt.after = fileSrc(r.path);
       rt.shownDraft = draft;
       rt.shownKey = key;
+      rt.shownRev = rev;
       if (r.full && r.full[0] > 0 && r.full[1] > 0) rt.full = r.full;
+      rt.wb = r.raw || null;
+      rtShowWb();
       rtShow();
+      rtGpuAfter(idx, r.path, key, draft);
+      rtSetFaces(r.people || []);
       $("rtFaces").textContent = (r.faces ? `${r.faces} khuôn mặt` : "Không thấy khuôn mặt: chỉ chỉnh màu và nền") + (r.body ? " · thấy dáng người" : "");
       if (!draft) { rt.close = r.closeness || null; rtShowMatch(); rtPrefetch(); }
     }
@@ -755,6 +1208,26 @@ async function rtRun() {
   $("rtWait").hidden = true;
   if (rt.again) { rt.again = false; rtRun(); }
   else rtTileSoon(120);
+}
+
+/** Show the settings on screen with the graphics card, if it can (false: the CPU must). */
+function rtGpuDraw() {
+  const idx = rt.list[rt.at];
+  // A person's sliders change faces, which only the CPU retouches.
+  if (rt.peopleRev !== rt.shownRev) return false;
+  if (rz.z > 1.001 || rt.hold || !gpuCan(idx, rt.s)) return false;
+  gpuDraw(structuredClone(rt.s));
+  return true;
+}
+
+/** A sharp CPU picture arrived: it becomes the GPU preview's start, and replaces the GPU
+ *  picture when it shows the newest settings. */
+function rtGpuAfter(idx, path, key, draft) {
+  if (key === JSON.stringify(rt.s) || !gpuCan(idx, rt.s)) gpuHide();
+  if (draft || !path || /\.png$/i.test(path) || GPU.state === "failed") return;
+  gpuSetBase(st.sid, idx, path, key, () => rt.shownKey === key && rt.list[rt.at] === idx).then((ok) => {
+    if (ok && GPU.showing && rt.list[rt.at] === idx && !rtGpuDraw()) gpuHide();
+  });
 }
 
 /** Wait until the picture at `src` is loaded and decoded (never fails: shown when it loads). */
@@ -777,6 +1250,7 @@ function rtShow() {
   const src = rt.hold ? rt.before : rt.after;
   if (src && $("rtA").getAttribute("src") !== src) $("rtA").src = src;
   if (rt.before && $("rtB").getAttribute("src") !== rt.before) $("rtB").src = rt.before;
+  $("rtGpu").style.visibility = rt.hold ? "hidden" : "";
   $("rtPaneB").hidden = !split;
   $("rtView").classList.toggle("split", split);
   $("rtView").classList.toggle("transparent", rt.s.background === "transparent");
@@ -792,13 +1266,28 @@ function rtZoomReset() {
 }
 
 /** Show photo `k` of the strip, at fit. */
-function rtGo(k) {
+async function rtGo(k) {
   if (k < 0 || k >= rt.list.length) return;
+  rtKeepNow();
+  gpuHide();
+  // The person picked is picked again on the next photo when they are in it.
+  const pk = rtPicked();
+  rt.pickPerson = pk && pk.p ? pk.p.id : null;
+  rt.pickScope = rt.scope;
+  const scoped = rt.scope !== "photo";
+  rt.faces = []; rt.face = -1; rt.scope = "photo";
+  rtFaceBox();
+  if (scoped) renderRtPanel(); else rtPeopleBar();
   rt.at = k;
   rtZoomReset();
   renderRtStrip();
   rtLayout();
-  rtRender(true);
+  const idx = rt.list[k];
+  const was = JSON.stringify(rt.s);
+  await rtLoadOwn();
+  if (rt.list[rt.at] !== idx) return;
+  if (JSON.stringify(rt.s) !== was) renderRtPanel();
+  rtRender(true, false, true);
 }
 
 /** The photo's shape (width / height). */
@@ -852,6 +1341,7 @@ function rtLayout() {
     s.transform = `translate(${tx}px, ${ty}px) scale(${rz.z})`;
   }
   const zoomed = rz.z > 1.001;
+  if (zoomed) gpuHide();
   $("rtView").classList.toggle("zoomed", zoomed);
   $("rtView").style.setProperty("--rtz", String(rz.z));
   $("rtZPct").textContent = zoomed ? `${Math.round((rz.z / rtScale100()) * 100)}%` : "Vừa khung";
@@ -928,7 +1418,7 @@ function rtCovers(t) {
 /** `t` is of this photo (and these settings when `key` is given), covers the screen and is
  *  sharp enough for this zoom. */
 function rtTileFits(t, idx, key) {
-  if (!t || t.idx !== idx || (key != null && t.key !== key) || !rtCovers(t)) return false;
+  if (!t || t.idx !== idx || (key != null && (t.key !== key || t.rev !== rt.shownRev)) || !rtCovers(t)) return false;
   const need = Math.max(t.crop[2] * rz.bw, t.crop[3] * rz.bh) * rz.z * (window.devicePixelRatio || 1);
   return t.sharpest || t.long >= need * 0.9;
 }
@@ -938,7 +1428,7 @@ function rtTiles() {
   const idx = rt.list[rt.at];
   const zoomed = rz.z > 1.001;
   const sua = rz.tile.sua, goc = rz.tile.goc;
-  const suaOk = zoomed && sua && sua.idx === idx && sua.key === rt.shownKey ? sua : null;
+  const suaOk = zoomed && sua && sua.idx === idx && sua.key === rt.shownKey && sua.rev === rt.shownRev ? sua : null;
   const gocOk = zoomed && goc && goc.idx === idx ? goc : null;
   const put = (img, t) => {
     img.hidden = !t;
@@ -976,13 +1466,15 @@ function rtTileFetch() {
 async function rtTileGet(side, idx, key, w) {
   if (rz.busy[side]) { rz.again[side] = true; return; }
   rz.busy[side] = true;
+  const rev = rt.shownRev;
   try {
+    await rt.tuneQ;
     const settings = key ? JSON.parse(key) : rt.s;
     const r = await invoke("retouch_detail", { id: st.sid, idx, settings, crop: w.crop, longSide: w.long, before: side === "goc" });
     if (r.path && rt.open && rt.list[rt.at] === idx) {
       const src = fileSrc(r.path);
       await rtDecoded(src);
-      rz.tile[side] = { idx, key, crop: r.crop, long: w.long, sharpest: r.sharpest, src, alpha: /\.png$/i.test(r.path) };
+      rz.tile[side] = { idx, key, rev, crop: r.crop, long: w.long, sharpest: r.sharpest, src, alpha: /\.png$/i.test(r.path) };
       rtTiles();
     }
   } catch (e) {
@@ -1001,26 +1493,126 @@ async function rtApply(which) {
   else if (which === "all") idxs = P.map((_, i) => i);
   else idxs = st.verdicts.map((v, i) => (v.decision.kind === "selected" ? i : -1)).filter((i) => i >= 0);
   if (!idxs.length) { toast("Không có ảnh nào."); return; }
+  rtKeepNow();
   const m = meta();
-  const ok = await ask(`Chỉnh ${idxs.length} ảnh với cài đặt đang dùng và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${rt.s.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Áp dụng chỉnh ảnh", ok: "Chỉnh và lưu" });
-  if (!ok) return;
+  // The photo on screen shows its own edit already: only the others can differ.
+  const cur = rt.list[rt.at];
+  const ownCount = which === "one" ? 0 : idxs.filter((i) => i !== cur && rt.own.has(i)).length;
+  const ppl = rt.album && rt.album.people.length ? ` ${rt.album.people.length} người đã gán nhóm được chỉnh theo nhóm của họ ở mọi ảnh.` : "";
+  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh và lưu bản đã chỉnh. Ảnh gốc giữ nguyên.${ppl}`, { title: "Áp dụng chỉnh ảnh", ownCount, folder: (m && m.name) || "…", alpha: rt.s.background === "transparent" });
+  if (!how) return;
   void P;
-  await rtSaveMany(idxs, rt.s);
+  await rtSaveMany(idxs, rt.s, how);
 }
 
-/** Retouch photos `idxs` with `settings` into «… anh chinh». */
-async function rtSaveMany(idxs, settings) {
+/** How photos are saved (format, JPG quality, size, folder, EXIF), as chosen last time. */
+const RT_SAVE_AS = "rtSaveAs";
+const RT_LONGS = [[0, "Đủ kích thước gốc"], [6000, "Cạnh dài 6000 px"], [4096, "Cạnh dài 4096 px"], [3000, "Cạnh dài 3000 px"], [2048, "Cạnh dài 2048 px (Facebook)"], [1600, "Cạnh dài 1600 px"]];
+
+function rtSaveAs() {
+  let o = {};
+  try { o = JSON.parse(localStorage.getItem(RT_SAVE_AS) || "{}") || {}; } catch (_) { o = {}; }
+  return {
+    format: ["jpeg", "tiff", "png"].includes(o.format) ? o.format : "jpeg",
+    quality: [100, 95, 90, 85, 80].includes(o.quality) ? o.quality : 95,
+    longSide: RT_LONGS.some(([v]) => v === o.longSide) ? o.longSide : 0,
+    dest: typeof o.dest === "string" && !T.web ? o.dest : "",
+    exif: o.exif !== false,
+  };
+}
+
+/** The save dialog: what to save each photo with, how (format, size, folder, EXIF), and the
+ *  .xmp for Lightroom. Resolves to { own, xmp, saveAs } or null. `ownCount`: photos among them
+ *  edited on their own; `folder`: the show's folder name; `alpha`: a transparent background. */
+function rtAskSave(text, { title, ok = "Chỉnh và lưu", ownCount = 0, folder = "…", alpha = false }) {
+  return new Promise((resolve) => {
+    let xmp = true;
+    try { xmp = localStorage.getItem("rtXmp") !== "0"; } catch (_) { /* storage off */ }
+    const so = rtSaveAs();
+    const opt = (v, label, cur) => `<option value="${v}" ${v === cur ? "selected" : ""}>${esc(label)}</option>`;
+    const wrap = document.createElement("div");
+    wrap.className = "modal ask";
+    wrap.innerHTML = `<form class="box">
+      <h3>${esc(title)}</h3>
+      <p class="asktext">${esc(text)}</p>
+      ${ownCount ? `<fieldset class="rtown"><legend>${ownCount} ảnh trong số này đã được chỉnh riêng</legend>
+        <label><input type="radio" name="rtown" value="1" checked> Ảnh đã chỉnh riêng giữ cách chỉnh của nó, ảnh còn lại dùng cài đặt đang xem</label>
+        <label><input type="radio" name="rtown" value="0"> Dùng cài đặt đang xem cho tất cả (bỏ cách chỉnh riêng)</label></fieldset>` : ""}
+      <fieldset class="rtown rtsaveas"><legend>Lưu thành</legend>
+        <div class="rtsa">
+          <label>Định dạng <select id="rtFmt">${opt("jpeg", "JPG", so.format)}${opt("tiff", "TIFF (không nén, để chỉnh tiếp)", so.format)}${opt("png", "PNG", so.format)}</select></label>
+          <label id="rtQWrap">Chất lượng <select id="rtQ">${[100, 95, 90, 85, 80].map((q) => opt(q, String(q), so.quality)).join("")}</select></label>
+          <label>Cỡ ảnh <select id="rtLong">${RT_LONGS.map(([v, l]) => opt(v, l, so.longSide)).join("")}</select></label>
+        </div>
+        <div class="rtsa"><span id="rtDestTxt"></span>${T.web ? "" : `<span><button type="button" class="btn sm" id="rtDestPick">Chọn thư mục khác…</button> <button type="button" class="btn sm" id="rtDestReset">Thư mục mặc định</button></span>`}</div>
+        <p class="hint" id="rtAlphaNote" hidden>Ảnh tách nền giữ nền trong suốt: chọn JPG thì lưu thành PNG.</p>
+        <label class="check"><input type="checkbox" id="rtExif" ${so.exif ? "checked" : ""}> Giữ thông tin chụp của ảnh gốc (EXIF: ngày giờ chụp, máy, ống kính, thông số, GPS, tác giả). Ảnh luôn nhúng hồ sơ màu sRGB để máy khác hiện đúng màu.</label>
+      </fieldset>
+      <label class="check"><input type="checkbox" id="rtXmpOn" ${xmp ? "checked" : ""}> Ghi thông số màu vào file .xmp cạnh ảnh RAW, để mở bằng Lightroom / Camera Raw thấy đúng màu đã chỉnh (ảnh đã chỉnh trong Lightroom thì giữ nguyên)</label>
+      <div class="row2 end"><button type="button" class="btn" data-no>Huỷ</button><button type="submit" class="btn primary">${esc(ok)}</button></div>
+    </form>`;
+    let dest = so.dest;
+    const q = (sel) => wrap.querySelector(sel);
+    const sync = () => {
+      const fmt = q("#rtFmt").value;
+      q("#rtQWrap").hidden = fmt !== "jpeg";
+      q("#rtAlphaNote").hidden = !(alpha && fmt === "jpeg");
+      q("#rtDestTxt").innerHTML = dest ? `Thư mục: <b>${esc(dest)}</b> (file trùng tên đã có thì lưu thêm _2, không ghi đè)` : `Thư mục: «<b>${esc(folder)} anh chinh</b>» bên cạnh thư mục ảnh gốc`;
+      const reset = q("#rtDestReset");
+      if (reset) reset.hidden = !dest;
+    };
+    q("#rtFmt").onchange = sync;
+    const pick = q("#rtDestPick");
+    if (pick) pick.onclick = async () => {
+      const d = await pickFolder("Chọn thư mục để lưu ảnh đã chỉnh");
+      if (d) { dest = String(d); sync(); }
+    };
+    const reset = q("#rtDestReset");
+    if (reset) reset.onclick = () => { dest = ""; sync(); };
+    sync();
+    const done = (v) => { wrap.remove(); document.removeEventListener("keydown", onKey, true); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    wrap.querySelector("form").onsubmit = (e) => {
+      e.preventDefault();
+      const x = q("#rtXmpOn").checked;
+      const saveAs = { format: q("#rtFmt").value, quality: Number(q("#rtQ").value), longSide: Number(q("#rtLong").value), dest, exif: q("#rtExif").checked };
+      try {
+        localStorage.setItem("rtXmp", x ? "1" : "0");
+        localStorage.setItem(RT_SAVE_AS, JSON.stringify(saveAs));
+      } catch (_) { /* storage off */ }
+      const o = wrap.querySelector("input[name=rtown]:checked");
+      done({ own: !!o && o.value === "1", xmp: x, saveAs });
+    };
+    wrap.querySelector("[data-no]").onclick = () => done(null);
+    wrap.onclick = (e) => { if (e.target === wrap) done(null); };
+    document.addEventListener("keydown", onKey, true);
+    document.body.append(wrap);
+    wrap.querySelector("[type=submit]").focus();
+  });
+}
+
+/** Retouch photos `idxs` with `settings` and save them (`own`: photos edited on their own keep
+ *  their edit; `xmp`: RAW colour settings into .xmp for Lightroom; `saveAs`: format, quality,
+ *  size, folder and EXIF, as the dialog gave them). */
+async function rtSaveMany(idxs, settings, { own = false, xmp = false, saveAs = rtSaveAs() } = {}) {
   busy(true, `Đang chỉnh ${idxs.length} ảnh…`);
   try {
-    const r = await invoke("retouch_save", { id: st.sid, idxs, settings, quality: 95 });
+    const r = await invoke("retouch_save", { id: st.sid, idxs, settings, own, xmp, format: saveAs.format, quality: saveAs.quality, longSide: saveAs.longSide, dest: saveAs.dest || null, exif: saveAs.exif });
     busy(false);
-    toast(`Đã lưu ${r.saved} ảnh đã chỉnh${r.errors.length ? `, <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""} · <a id="openRt">Mở thư mục</a>`, 15000);
+    const lr = r.xmp || r.xmp_lightroom ? ` · .xmp cho Lightroom: ${r.xmp} ảnh RAW${r.xmp_lightroom ? `, ${r.xmp_lightroom} ảnh đã chỉnh trong Lightroom nên giữ nguyên` : ""}` : "";
+    const png = r.png_for_alpha ? ` · ${r.png_for_alpha} ảnh tách nền lưu thành PNG để giữ nền trong suốt` : "";
+    toast(`Đã lưu ${r.saved} ảnh đã chỉnh${lr}${png}${r.errors.length ? `, <b>${r.errors.length} lỗi</b>: ${esc(r.errors[0])}` : ""} · <a id="openRt">Mở thư mục</a>`, 15000);
     const a = document.getElementById("openRt");
     if (a) a.onclick = () => T.opener.openPath(r.out_dir);
   } catch (e) {
     busy(false);
     toast("Lỗi: " + esc(e), 10000);
   }
+  // Each saved photo keeps the edit it was saved with.
+  try {
+    rt.own = new Set(await invoke("retouch_recipes", { id: st.sid }));
+    if (rt.open) renderRtStrip();
+  } catch (_) { /* shown next time */ }
 }
 
 /* ---------------------------------------------------------------- copy and paste settings */
@@ -1065,9 +1657,9 @@ async function rtPasteSel() {
   if (!idxs.length) { toast("Tích các ảnh cần chỉnh trước (Ctrl+bấm từng ảnh, Shift+bấm cả dải), rồi bấm Ctrl+V."); return; }
   const m = meta();
   const look = c.look && c.look !== "Gốc" ? ` (màu «${c.look}»)` : "";
-  const ok = await ask(`Chỉnh ${idxs.length} ảnh đang tích bằng cài đặt đã sao chép${look} và lưu vào thư mục «${(m && m.name) || "…"} anh chinh» bên cạnh thư mục ảnh gốc. Ảnh gốc giữ nguyên.${c.settings.background === "transparent" ? " Ảnh tách nền lưu thành PNG." : " Lưu JPG chất lượng 95, đủ kích thước gốc."}`, { title: "Dán chỉnh ảnh", ok: "Chỉnh và lưu" });
-  if (!ok) return;
-  await rtSaveMany(idxs, c.settings);
+  const how = await rtAskSave(`Chỉnh ${idxs.length} ảnh đang tích bằng cài đặt đã sao chép${look} và lưu bản đã chỉnh. Ảnh gốc giữ nguyên.`, { title: "Dán chỉnh ảnh", folder: (m && m.name) || "…", alpha: c.settings.background === "transparent" });
+  if (!how) return;
+  await rtSaveMany(idxs, c.settings, how);
 }
 
 async function rtSavePreset() {
@@ -1175,6 +1767,23 @@ function wireRtZoom() {
   view.addEventListener("pointerup", end);
   view.addEventListener("pointercancel", end);
   view.addEventListener("dblclick", (e) => { if (!e.target.closest(".zoombar")) rtZoom100(rtAt(e)); });
+  // At fit, a click on a face picks it in «Người trong ảnh».
+  view.addEventListener("click", (e) => {
+    if (rz.z > 1.001 || e.target.closest(".zoombar") || !rt.faces.length || !(rt.tab === "beauty" || rt.tab === "shape")) return;
+    const pane = !$("rtPaneB").hidden && e.clientX < $("rtPaneB").getBoundingClientRect().right + 3 ? "rtStageB" : "rtStageA";
+    const r = $(pane).getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
+    let best = -1, bd = Infinity;
+    rt.faces.forEach((f, i) => {
+      const [x, y, w, h] = f.rect;
+      const m = 0.25;
+      if (u < x - w * m || u > x + w * (1 + m) || v < y - h * m || v > y + h * (1 + m)) return;
+      const d = Math.hypot(u - (x + w / 2), v - (y + h / 2));
+      if (d < bd) { bd = d; best = i; }
+    });
+    if (best >= 0 && best !== rt.face) rtPick(best);
+  });
   $("rtZIn").onclick = () => rtZoomTo(rz.z * 1.5, null);
   $("rtZOut").onclick = () => rtZoomTo(rz.z / 1.5, null);
   $("rtZFit").onclick = () => rtZoomTo(1, null);

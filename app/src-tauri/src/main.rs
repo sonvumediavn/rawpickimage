@@ -11,6 +11,7 @@ use rawpick_core::pipeline::{self, Item, Progress, Timing};
 use rawpick_core::eyes::EyeBook;
 use rawpick_core::selftune::Tuned;
 use rawpick_core::{metrics, preview};
+use rawpick_core::xmp::Mark;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -83,6 +84,8 @@ struct Global {
     machine_id: String,
     /// «Đăng nhanh»: where the photos to post go, and whether new picks go there by themselves.
     post: PostPrefs,
+    /// «Dùng card đồ hoạ» switched off: the AI and the saving of edited photos stay on the CPU.
+    no_gpu: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +131,8 @@ struct Session {
     overrides: HashMap<String, Decision>,
     /// Sơn's crops, by photo path: `[x, y, w, h]` fractions of the upright photo.
     crops: HashMap<String, [f32; 4]>,
+    /// Stars (1–5) and colour labels given in the app, by photo path; written to `.xmp`.
+    marks: HashMap<String, Mark>,
     suggestions: Vec<Suggestion>,
     timing: Option<Timing>,
     applied: Vec<String>,
@@ -159,6 +164,8 @@ struct SavedSession {
     overrides: HashMap<String, Decision>,
     #[serde(default)]
     crops: HashMap<String, [f32; 4]>,
+    #[serde(default)]
+    marks: HashMap<String, Mark>,
     last_export: Option<PathBuf>,
     #[serde(default)]
     live: bool,
@@ -180,6 +187,7 @@ impl Session {
             verdicts: vec![],
             overrides: HashMap::new(),
             crops: HashMap::new(),
+            marks: HashMap::new(),
             suggestions: vec![],
             timing: None,
             applied: vec![],
@@ -281,12 +289,20 @@ impl App {
                 prefs: s.prefs.clone(),
                 overrides: s.overrides.clone(),
                 crops: s.crops.clone(),
+                marks: s.marks.clone(),
                 last_export: s.last_export.clone(),
                 live: s.live,
                 sent: s.sent.clone(),
             })
             .collect();
-        let _ = std::fs::write(self.data_dir.join("sessions.json"), serde_json::to_vec_pretty(&saved).unwrap_or_default());
+        // Through a temporary file: a crash or power cut mid-write must not wipe every session
+        // (marks, crops, manual choices).
+        let Ok(body) = serde_json::to_vec_pretty(&saved) else { return };
+        let path = self.data_dir.join("sessions.json");
+        let tmp = self.data_dir.join("sessions.json.tmp");
+        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     fn profile_view(&self, name: &str) -> ProfileView {
@@ -479,6 +495,8 @@ struct SessionView {
     applied: Vec<String>,
     timing: Option<Timing>,
     profile: ProfileView,
+    /// Stars and labels given in the app, by photo place.
+    marks: HashMap<usize, Mark>,
 }
 
 fn meta(s: &Session) -> SessionMeta {
@@ -602,7 +620,53 @@ fn session_view(app: &App, s: &Session) -> SessionView {
         applied: s.applied.clone(),
         timing: s.timing.clone(),
         profile: app.profile_view(&s.prefs.profile),
+        marks: marks_view(s),
     }
+}
+
+fn marks_view(s: &Session) -> HashMap<usize, Mark> {
+    s.items.iter().enumerate().filter_map(|(i, it)| s.marks.get(&it.path.display().to_string()).map(|m| (i, m.clone()))).collect()
+}
+
+/// Stars (0 clears) and/or a colour label (empty clears) for some photos, given in the app.
+fn op_set_rating(app: &Arc<App>, id: u32, idxs: &[usize], stars: Option<u8>, label: Option<String>) -> Result<HashMap<usize, Mark>, String> {
+    let mut map = app.sessions.lock().unwrap();
+    let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
+    for &i in idxs {
+        let key = s.items.get(i).ok_or("Sai ảnh")?.path.display().to_string();
+        let mut m = s.marks.get(&key).cloned().unwrap_or_default();
+        if let Some(n) = stars {
+            m.stars = n.min(5);
+        }
+        if let Some(l) = &label {
+            m.label = rawpick_core::xmp::LABELS.iter().find(|x| x.eq_ignore_ascii_case(l)).map(|x| x.to_string());
+        }
+        if m.is_empty() {
+            s.marks.remove(&key);
+        } else {
+            s.marks.insert(key, m);
+        }
+    }
+    let out = marks_view(s);
+    app.save_sessions(&map);
+    Ok(out)
+}
+
+/// Write stars, labels and keywords into the `.xmp` beside every RAW of the session (for
+/// Lightroom / Capture One importing the original folder). Only sidecars are written.
+fn op_write_xmp(app: &Arc<App>, id: u32) -> Result<pipeline::XmpReport, String> {
+    let (items, verdicts, marks, cancel) = {
+        let map = app.sessions.lock().unwrap();
+        let s = map.get(&id).ok_or("Phiên đã đóng")?;
+        if s.phase != Phase::Ready {
+            return Err("Phiên này chưa phân tích xong".into());
+        }
+        s.cancel.store(false, Ordering::SeqCst);
+        (s.items.clone(), s.verdicts.clone(), s.marks.clone(), s.cancel.clone())
+    };
+    let on_step = emitter(app, Some(id));
+    let p = Progress { on_step: &on_step, cancel: &cancel };
+    Ok(pipeline::write_xmp_beside(&items, &verdicts, &marks, &p))
 }
 
 fn emitter(app: &App, session: Option<u32>) -> impl Fn(usize, usize, &str) + Sync + '_ {
@@ -728,6 +792,27 @@ struct AppInfo {
     machine: String,
     sessions: Vec<SessionMeta>,
     post: PostPrefs,
+}
+
+#[derive(Serialize)]
+struct GpuInfo {
+    /// The switch «Dùng card đồ hoạ».
+    on: bool,
+    /// Where the AI runs now.
+    ai: rawpick_core::infer::Status,
+    /// Where the colour sliders run (saving and previews).
+    colour: rawpick_core::gpu::Status,
+}
+
+fn op_gpu_info(app: &Arc<App>) -> GpuInfo {
+    GpuInfo { on: !app.global.lock().unwrap().no_gpu, ai: rawpick_core::infer::status(), colour: rawpick_core::gpu::status() }
+}
+
+/// Takes effect when the app is opened again (the models are already loaded where they run).
+fn op_gpu_set(app: &Arc<App>, on: bool) -> GpuInfo {
+    app.global.lock().unwrap().no_gpu = !on;
+    app.save_global();
+    op_gpu_info(app)
 }
 
 fn op_app_info(app: &Arc<App>) -> AppInfo {
@@ -1234,7 +1319,7 @@ fn op_export_folder(app: &Arc<App>, id: u32, parent: String) -> Result<ExportRes
             return Err(format!("Không tìm thấy thư mục {}", parent.display()));
         }
         // Snapshot the session so it stays usable (and other sessions run) while copying.
-        let (source, items, verdicts, opts, profile, cancel) = {
+        let (source, items, verdicts, opts, profile, cancel, marks) = {
             let mut map = app.sessions.lock().unwrap();
             let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
             if s.phase != Phase::Ready {
@@ -1244,13 +1329,13 @@ fn op_export_folder(app: &Arc<App>, id: u32, parent: String) -> Result<ExportRes
             s.cancel.store(false, Ordering::SeqCst);
             let mut opts = s.prefs.export.clone();
             opts.report = opts.report && s.prefs.settings.options.report;
-            (s.source.clone().unwrap(), s.items.clone(), s.verdicts.clone(), opts, s.prefs.profile.clone(), s.cancel.clone())
+            (s.source.clone().unwrap(), s.items.clone(), s.verdicts.clone(), opts, s.prefs.profile.clone(), s.cancel.clone(), s.marks.clone())
         };
         sessions_changed(&app);
         let out = parent.join(rawpick_core::export::out_name(&source));
         let on_step = emitter(&app, Some(id));
         let p = Progress { on_step: &on_step, cancel: &cancel };
-        let res = pipeline::export_all(&source, &items, &verdicts, &out, &opts, &p).map_err(|e| format!("{e:#}"));
+        let res = pipeline::export_all(&source, &items, &verdicts, &marks, &out, &opts, &p).map_err(|e| format!("{e:#}"));
         {
             let mut map = app.sessions.lock().unwrap();
             if let Some(s) = map.get_mut(&id) {
@@ -1304,7 +1389,7 @@ struct ShowExport {
 fn op_export_show(app: &Arc<App>, id: u32) -> Result<ShowExport, String> {
     let app = app.clone();
     (move || {
-        let (source, items, verdicts, opts, profile, cancel) = {
+        let (source, items, verdicts, opts, profile, cancel, marks) = {
             let mut map = app.sessions.lock().unwrap();
             let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
             if s.phase != Phase::Ready {
@@ -1314,14 +1399,14 @@ fn op_export_show(app: &Arc<App>, id: u32) -> Result<ShowExport, String> {
             s.cancel.store(false, Ordering::SeqCst);
             let mut opts = s.prefs.export.clone();
             opts.report = opts.report && s.prefs.settings.options.report;
-            (s.source.clone().unwrap(), s.items.clone(), s.verdicts.clone(), opts, s.prefs.profile.clone(), s.cancel.clone())
+            (s.source.clone().unwrap(), s.items.clone(), s.verdicts.clone(), opts, s.prefs.profile.clone(), s.cancel.clone(), s.marks.clone())
         };
         sessions_changed(&app);
         let name = rawpick_core::export::out_name(&source);
         let archive = source.join(&name);
         let on_step = emitter(&app, Some(id));
         let p = Progress { on_step: &on_step, cancel: &cancel };
-        let res = pipeline::export_all(&source, &items, &verdicts, &archive, &opts, &p).map_err(|e| format!("{e:#}"));
+        let res = pipeline::export_all(&source, &items, &verdicts, &marks, &archive, &opts, &p).map_err(|e| format!("{e:#}"));
         let drive_dir = app.global.lock().unwrap().drive_dir.clone();
         let mut drive = None;
         let mut drive_error = None;
@@ -1334,7 +1419,7 @@ fn op_export_show(app: &Arc<App>, id: u32) -> Result<ShowExport, String> {
                 // Always a copy: the archive keeps the photos, Drive gets its own.
                 let o2 = ExportOptions { move_files: false, ..opts.clone() };
                 let out = d.join(&name);
-                match pipeline::export_all(&source, &items, &verdicts, &out, &o2, &p2) {
+                match pipeline::export_all(&source, &items, &verdicts, &marks, &out, &o2, &p2) {
                     Ok(r) => drive = Some(DriveCopy { link: drive_link(&out), dir: out, report: r }),
                     Err(e) => drive_error = Some(format!("Chép lên Google Drive lỗi: {e:#}")),
                 }
@@ -2441,6 +2526,42 @@ fn rand_u32() -> u32 {
     u32::from_le_bytes(b)
 }
 
+#[derive(Serialize)]
+struct LoupeView {
+    path: String,
+    kind: rawpick_core::loupe::LoupeKind,
+}
+
+/// The 1:1 loupe: the main face (else the sharpest part) at the file's own pixels, `size` px square.
+fn op_loupe(app: &Arc<App>, id: u32, idx: usize, size: u32) -> Result<LoupeView, String> {
+    let size = size.clamp(128, 1200);
+    let (path, work, people) = {
+        let map = app.sessions.lock().unwrap();
+        let s = map.get(&id).ok_or("Phiên đã đóng")?;
+        let it = s.items.get(idx).ok_or("Sai ảnh")?;
+        // Product shoots have no faces to look at.
+        let faces = s.prefs.settings.options.mode != rawpick_core::options::ShootMode::Product;
+        (it.path.clone(), pipeline::work_dir(&app.data_dir, s.source.as_ref().ok_or("Phiên chưa có thư mục")?), it.analysis.as_ref().filter(|_| faces).map(|a| a.people.clone()))
+    };
+    let key = rawpick_core::analyze::file_key(&path);
+    let tag = if people.as_ref().is_some_and(|p| !p.faces.is_empty()) { "face" } else { "focus" };
+    let out = work.join("big").join(format!("{key}-loupe-{tag}-{size}.jpg"));
+    let kind = if tag == "face" { rawpick_core::loupe::LoupeKind::Face } else { rawpick_core::loupe::LoupeKind::Focus };
+    if !out.exists() {
+        let pv = preview::load(&path, u32::MAX).map_err(|e| format!("{e:#}"))?;
+        let (at, _) = rawpick_core::loupe::target(&pv.rgb, people.as_ref());
+        let img = rawpick_core::loupe::cut(&pv.rgb, at, size);
+        std::fs::create_dir_all(out.parent().unwrap()).map_err(|e| e.to_string())?;
+        let bytes = metrics::encode_jpeg(&img, 94).map_err(|e| format!("{e:#}"))?;
+        let tmp = out.with_extension(format!("{}.tmp", rand_u32()));
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        if std::fs::rename(&tmp, &out).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(LoupeView { path: out.display().to_string(), kind })
+}
+
 fn op_big_preview(app: &Arc<App>, id: u32, idx: usize, full: Option<bool>) -> Result<String, String> {
     let app = app.clone();
     let full = full.unwrap_or(false);
@@ -2523,6 +2644,17 @@ struct Args {
     draft: bool,
     /// «Chỉnh ảnh» zoomed in: the untouched photo instead of the edit.
     before: bool,
+    /// Stars 0–5 and colour label given in the app.
+    stars: Option<u8>,
+    label: Option<String>,
+    /// «Chỉnh ảnh» saving: each photo with an edit of its own is saved with it.
+    own: bool,
+    /// «Chỉnh ảnh» saving: a RAW photo's colour settings also go into its .xmp for Lightroom.
+    xmp: bool,
+    /// Saving: the camera's EXIF goes into each saved photo (default yes).
+    exif: Option<bool>,
+    /// «Chỉnh ảnh»: a change to the people marked in the album (`retouch_ui::PeopleOp`).
+    op: Option<serde_json::Value>,
 }
 
 fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
@@ -2531,6 +2663,16 @@ fn need<T>(v: Option<T>, what: &str) -> Result<T, String> {
 
 fn json<T: Serialize>(v: T) -> Result<serde_json::Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// Commands that answer with bytes (the GPU preview's pixels), for the window and the web.
+fn dispatch_bin(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<Vec<u8>, String> {
+    let a: Args = if args.is_null() { Args::default() } else { serde_json::from_value(args).map_err(|e| format!("Sai tham số: {e}"))? };
+    match cmd {
+        "retouch_gpu_source" => retouch_ui::op_gpu_source(app, need(a.id, "id")?, need(a.idx, "idx")?),
+        "file_bytes" => retouch_ui::op_file_bytes(app, &need(a.path, "path")?),
+        _ => Err(format!("Không có lệnh {cmd}")),
+    }
 }
 
 /// Every command of the app, shared by the desktop window and the web version.
@@ -2547,6 +2689,8 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "analyze" => json(op_analyze(app, need(a.id, "id")?, a.source, a.sources, a.add)?),
         "set_decision" => json(op_set_decision(app, need(a.id, "id")?, need(a.idx, "idx")?, a.decision)?),
         "set_decisions" => json(op_set_decisions(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, a.decision)?),
+        "set_rating" => json(op_set_rating(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, a.stars, a.label)?),
+        "write_xmp" => json(op_write_xmp(app, need(a.id, "id")?)?),
         "train" => json(op_train(app, need(a.id, "id")?)?),
         "export_target" => json(op_export_target(app, need(a.id, "id")?, need(a.parent, "parent")?)?),
         "export_folder" => json(op_export_folder(app, need(a.id, "id")?, need(a.parent, "parent")?)?),
@@ -2577,12 +2721,27 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "remove_key_person" => json(op_edit_key_person(app, need(a.person, "person")?, None)?),
         "set_mark" => json(op_set_mark(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, &need(a.mark, "mark")?, a.yes)?),
         "set_eyes" => json(op_set_eyes(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.face, "face")?, a.open)?),
+        "loupe" => json(op_loupe(app, need(a.id, "id")?, need(a.idx, "idx")?, a.long_side.unwrap_or(400))?),
         "big_preview" => json(op_big_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.full)?),
         "retouch_info" => json(retouch_ui::op_info(app)),
         "retouch_preview" => json(retouch_ui::op_preview(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), a.draft)?),
         "retouch_detail" => json(retouch_ui::op_detail(app, need(a.id, "id")?, need(a.idx, "idx")?, a.settings.unwrap_or_default(), need(a.crop, "crop")?, a.long_side.unwrap_or(2000), a.before)?),
         "retouch_fetch" => json(retouch_ui::op_fetch(app)?),
-        "retouch_save" => json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), a.quality.unwrap_or(95))?),
+        "retouch_save" => {
+            let how = retouch_ui::SaveAs {
+                format: a.format.unwrap_or_default(),
+                quality: a.quality.unwrap_or(95).clamp(60, 100),
+                long_side: a.long_side.unwrap_or(0),
+                dest: a.dest.filter(|d| !d.trim().is_empty()).map(PathBuf::from),
+                exif: a.exif.unwrap_or(true),
+            };
+            json(retouch_ui::op_save(app, need(a.id, "id")?, need(a.idxs, "idxs")?, a.settings.unwrap_or_default(), how, a.own, a.xmp)?)
+        }
+        "retouch_recipe_get" => json(retouch_ui::op_recipe_get(app, need(a.id, "id")?, need(a.idx, "idx")?)?),
+        "retouch_recipe_set" => json(retouch_ui::op_recipe_set(app, need(a.id, "id")?, need(a.idx, "idx")?, need(a.settings, "settings")?)?),
+        "retouch_recipes" => json(retouch_ui::op_recipes(app, need(a.id, "id")?)?),
+        "retouch_people" => json(retouch_ui::op_people(app, need(a.id, "id")?, need(a.op, "op")?)?),
+        "retouch_people_view" => json(retouch_ui::op_people_view(app, need(a.id, "id")?)?),
         "retouch_presets" => json(retouch_ui::op_save_presets(app, need(a.presets, "presets")?)?),
         "retouch_learn_look" => json(retouch_ui::op_learn_look(app, &need(a.source, "source")?, &need(a.dest, "dest")?, &need(a.name, "name")?)?),
         "retouch_import_look" => json(retouch_ui::op_import_look(app, &need(a.path, "path")?)?),
@@ -2599,6 +2758,8 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
             tauri_plugin_opener::open_path(&p, None::<&str>).map_err(|e| format!("Không mở được {p}: {e}"))?;
             json(())
         }
+        "gpu_info" => json(op_gpu_info(app)),
+        "gpu_set" => json(op_gpu_set(app, need(a.yes, "yes")?)),
         "web_info" => json(web::info(app)),
         "web_set" => json(web::set(app, a.lan, a.remote, a.new_password, a.tunnel_host, a.tunnel_token)?),
         "open_web" => json(web::open(app, &need(a.path, "path")?)?),
@@ -2611,6 +2772,34 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
 async fn call(state: State<'_, Arc<App>>, cmd: String, args: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
     let app = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || dispatch(&app, &cmd, args.unwrap_or_default())).await.map_err(|e| e.to_string())?
+}
+
+/// [`dispatch_bin`] for the window: the bytes go to the page as they are (an ArrayBuffer).
+#[tauri::command]
+async fn bin(state: State<'_, Arc<App>>, cmd: String, args: Option<serde_json::Value>) -> Result<tauri::ipc::Response, String> {
+    let app = state.inner().clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || dispatch_bin(&app, &cmd, args.unwrap_or_default())).await.map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// The folder with ONNX Runtime (and on Windows DirectML and the C++ runtime): `ort` next to the
+/// models in the installer, or the repository's `ort` while developing; SVM_ORT_DIR overrides.
+fn ort_dir(handle: &AppHandle) -> PathBuf {
+    let mut c = vec![];
+    if let Some(d) = std::env::var_os("SVM_ORT_DIR") {
+        c.push(PathBuf::from(d));
+    }
+    if let Ok(r) = handle.path().resource_dir() {
+        c.push(r.join("ort"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            c.push(d.join("ort"));
+        }
+    }
+    c.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ort"));
+    let lib = if cfg!(windows) { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
+    c.iter().find(|d| d.join(lib).exists()).cloned().unwrap_or_else(|| c.last().cloned().unwrap_or_default())
 }
 
 fn find_model(handle: &AppHandle, data_dir: &Path) -> Option<PathBuf> {
@@ -2653,6 +2842,7 @@ fn main() {
                 x.source = s.source;
                 x.overrides = s.overrides;
                 x.crops = s.crops;
+                x.marks = s.marks;
                 x.last_export = s.last_export;
                 x.live = s.live;
                 x.sent = s.sent;
@@ -2660,6 +2850,23 @@ fn main() {
             }
             let next = sessions.keys().max().map(|m| m + 1).unwrap_or(1);
             let model = find_model(app.handle(), &data_dir);
+            // ONNX Runtime before any model loads: the graphics card (DirectML) or the CPU.
+            rawpick_core::infer::configure(rawpick_core::infer::Setup {
+                dir: ort_dir(app.handle()),
+                gpu: !global.no_gpu,
+                probe: model.as_ref().and_then(|m| m.parent()).map(|d| d.join(rawpick_core::retouch::PARSE_MODEL)),
+                data: Some(data_dir.clone()),
+            });
+            // The colour sliders on the card too (wgpu: DirectX 12 on Windows), CPU until checked.
+            rawpick_core::gpu::configure(rawpick_core::gpu::Setup { on: !global.no_gpu, data: Some(data_dir.clone()) });
+            std::thread::spawn(|| {
+                let s = rawpick_core::infer::warm_up();
+                eprintln!("AI: {s:?}");
+            });
+            std::thread::spawn(|| {
+                let s = rawpick_core::gpu::warm_up();
+                eprintln!("Màu: {s:?}");
+            });
             let (analyzer, face_warning) = Analyzer::new(model.as_deref(), None);
             let app_state = Arc::new(App {
                 data_dir,
@@ -2713,9 +2920,9 @@ fn main() {
             app.manage(app_state);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![call])
+        .invoke_handler(tauri::generate_handler![call, bin])
         .build(tauri::generate_context!())
-        .expect("không khởi động được SonVu Raw Pick")
+        .expect("không khởi động được Son Vu Media")
         .run(|handle, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(app) = handle.try_state::<Arc<App>>() {

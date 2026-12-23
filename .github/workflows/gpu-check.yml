@@ -1,0 +1,43 @@
+name: Kiểm tra card đồ hoạ trên Windows (AI và màu ảnh)
+
+# Chỉ chạy khi phần dùng card thay đổi. Máy build của GitHub không có card đồ hoạ, chỉ có card ảo của
+# Windows (WARP): đủ để thử nạp DLL của ONNX Runtime (ONNX Runtime không cho DirectML chạy trên card ảo,
+# nên model chạy trên CPU và được so với tract), và để dịch shader màu bằng DirectX 12 rồi so với CPU.
+on:
+  push:
+    paths:
+      - core/src/infer.rs
+      - core/tests/ort_engine.rs
+      - core/src/gpu.rs
+      - core/src/gpu.wgsl
+      - core/src/develop.rs
+      - core/tests/gpu_colour.rs
+      - scripts/fetch-ort.sh
+      - .github/workflows/gpu-check.yml
+  workflow_dispatch:
+
+jobs:
+  directml:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tải mô hình
+        shell: bash
+        run: scripts/fetch-models.sh
+      - name: Tải ONNX Runtime
+        shell: bash
+        run: scripts/fetch-ort.sh
+      - name: Chạy model bằng DirectML trên card ảo của Windows
+        shell: bash
+        env:
+          RAWPICK_ORT_DIR: ${{ github.workspace }}/ort
+          SVM_GPU_SOFTWARE: "1"
+        run: cargo test -p rawpick-core --test ort_engine -- --nocapture
+      - name: Màu kiểu Camera Raw bằng DirectX 12 trên card ảo, so với CPU
+        shell: bash
+        env:
+          SVM_GPU_SOFTWARE: "1"
+          RAWPICK_REQUIRE_GPU: "1"
+        run: cargo test -p rawpick-core --test gpu_colour -- --nocapture --test-threads 1

@@ -532,7 +532,7 @@ pub fn claude_prompt(msg: &str, s: &Settings, preset: &str, ctx: Option<&Context
     });
     let ctx = ctx.map(|c| serde_json::to_string(c).unwrap_or_default()).unwrap_or_else(|| "chưa mở thư mục".into());
     format!(
-        r#"Bạn là trợ lý chọn ảnh trong ứng dụng SonVu Raw Pick (lọc ảnh sự kiện). Ứng dụng chấm mỗi ảnh 0–10 theo 6 tiêu chí:
+        r#"Bạn là trợ lý chọn ảnh trong ứng dụng Son Vu Media (lọc ảnh sự kiện). Ứng dụng chấm mỗi ảnh 0–10 theo 6 tiêu chí:
 exposure (phơi sáng), sharp (độ nét), comp (bố cục), color (màu), noise (nhiễu), people (người: mắt nhắm, mặt mờ, biểu cảm).
 Điểm cuối = trung bình có trọng số; ảnh >= threshold vào «Đã chọn», trong khoảng review_margin dưới ngưỡng vào «Cần xem lại».
 Lỗi nặng bị loại thẳng (mờ, cháy/thiếu sáng nặng, nghiêng, nhắm mắt nếu reject_closed_eyes). fix_instead_of_reject đưa ảnh lỗi nhẹ vào «Cần xem lại».

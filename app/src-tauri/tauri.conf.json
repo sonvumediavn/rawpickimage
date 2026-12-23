@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "SonVu Raw Pick",
+  "productName": "Son Vu Media",
   "version": "0.1.0",
   "identifier": "vn.sonvumedia.rawpick",
   "build": {
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "SonVu Raw Pick — Lọc ảnh sự kiện",
+        "title": "Son Vu Media — Lọc ảnh sự kiện",
         "width": 1360,
         "height": 860,
         "minWidth": 960,
@@ -37,10 +37,11 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../models/": "models/"
+      "../../models/": "models/",
+      "../../ort/": "ort/"
     },
     "category": "Photography",
-    "shortDescription": "Lọc ảnh RAW sự kiện tự động bằng AI chạy trên CPU",
+    "shortDescription": "Lọc và chỉnh ảnh RAW sự kiện bằng AI, chạy trên máy (card đồ hoạ hoặc CPU)",
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },
       "nsis": {

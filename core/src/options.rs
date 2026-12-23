@@ -20,12 +20,38 @@ pub enum StarMode {
     Pick,
 }
 
+/// What kind of shoot this is: each judges people, sharpness and series its own way.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShootMode {
+    /// Weddings and events (the app as it always worked): closed eyes out, 1 best per burst.
+    #[default]
+    Event,
+    /// Studio fashion / portrait: keep pose and expression variants, closed eyes only warned
+    /// (some concepts close them on purpose), strict about sharp eyes and detail.
+    Studio,
+    /// Studio product: faces ignored, grouped by angle, any shake or missed focus rejected.
+    Product,
+}
+
+impl ShootMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShootMode::Event => "Cưới / Sự kiện",
+            ShootMode::Studio => "Studio chân dung / thời trang",
+            ShootMode::Product => "Studio sản phẩm",
+        }
+    }
+}
+
 /// Photos one Facebook post holds (Sơn, 2026-12-11: «tối đa khoảng 80 ảnh»).
 pub const POST_MAX: usize = 80;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Options {
+    /// Kind of shoot (Cưới/Sự kiện, Studio chân dung, Sản phẩm).
+    pub mode: ShootMode,
     // Core culling switches.
     /// Reject photos where a main face has closed eyes.
     pub reject_closed_eyes: bool,
@@ -106,6 +132,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            mode: ShootMode::Event,
             reject_closed_eyes: true,
             review_open_mouth: false,
             dedupe: true,

@@ -34,6 +34,9 @@ pub struct ExportOptions {
     pub format: crate::convert::Format,
     /// JPEG quality when changing to JPG.
     pub quality: u8,
+    /// Write stars, colour label and keywords into each exported RAW's `.xmp` sidecar
+    /// (Lightroom, Capture One, Bridge read them on import).
+    pub xmp: bool,
 }
 
 /// A cropped RAW photo on export: the RAW itself is never changed.
@@ -61,6 +64,7 @@ impl Default for ExportOptions {
             by_scene: false,
             format: crate::convert::Format::Keep,
             quality: crate::convert::DEFAULT_QUALITY,
+            xmp: true,
         }
     }
 }
@@ -82,6 +86,9 @@ pub struct ExportReport {
     /// Photos changed to another format.
     #[serde(default)]
     pub converted: usize,
+    /// `.xmp` sidecars written with stars, label and keywords.
+    #[serde(default)]
+    pub xmp: usize,
 }
 
 /// Suffix of the export folder, Sơn's naming (2026-11-04): «261104_van nghe cong doan_anh chon».
@@ -127,7 +134,7 @@ pub fn crc_file(p: &Path) -> std::io::Result<(u32, u64)> {
 pub fn explain_io(e: &std::io::Error) -> String {
     match (e.kind(), e.raw_os_error()) {
         (_, Some(32)) | (_, Some(33)) => "file đang được chương trình khác mở (Lightroom, Photoshop, Photo Mechanic, trình xem ảnh…), đóng chương trình đó rồi thử lại".into(),
-        (std::io::ErrorKind::PermissionDenied, _) => "Windows không cho đổi chỗ file. Thường do file đang mở trong chương trình khác (Lightroom, Photoshop, trình xem ảnh), hoặc phần mềm diệt virus / «Controlled folder access» của Windows Security đang chặn SonVu Raw Pick".into(),
+        (std::io::ErrorKind::PermissionDenied, _) => "Windows không cho đổi chỗ file. Thường do file đang mở trong chương trình khác (Lightroom, Photoshop, trình xem ảnh), hoặc phần mềm diệt virus / «Controlled folder access» của Windows Security đang chặn Son Vu Media".into(),
         _ => e.to_string(),
     }
 }
@@ -225,6 +232,8 @@ pub struct Entry<'a> {
     pub files: &'a [PathBuf],
     pub analysis: Option<&'a Analysis>,
     pub verdict: &'a Verdict,
+    /// What goes into the RAW's `.xmp` sidecar (stars, label, keywords).
+    pub meta: Option<crate::xmp::Meta>,
 }
 
 pub fn export(
@@ -281,11 +290,15 @@ pub fn export(
         }
         if let Some(r) = crop {
             match export_cropped(e, r, &folder, opts, &mut used, &mut rep) {
-                Ok(()) => rep.cropped += 1,
+                Ok(raw_dst) => {
+                    rep.cropped += 1;
+                    write_meta(e, raw_dst.as_deref(), opts, &mut used, &mut rep);
+                }
                 Err(err) => rep.errors.push(format!("{err:#}")),
             }
             continue;
         }
+        let mut raw_dst = None;
         for f in e.files {
             let name = f.file_name().unwrap_or_default();
             let mut dst = folder.join(name);
@@ -299,6 +312,9 @@ pub fn export(
                 k += 1;
             }
             used.insert(dst.clone());
+            if crate::preview::is_raw(f) {
+                raw_dst = Some(dst.clone());
+            }
             if opts.move_files && !dst.exists() {
                 if let Some(d) = dst.parent() {
                     std::fs::create_dir_all(d)?;
@@ -333,6 +349,7 @@ pub fn export(
                 Err(err) => rep.errors.push(format!("{err:#}")),
             }
         }
+        write_meta(e, raw_dst.as_deref(), opts, &mut used, &mut rep);
     }
     progress(total, total);
     if opts.report {
@@ -340,6 +357,22 @@ pub fn export(
         std::fs::write(out_dir.join("tong-ket.txt"), summary_text(entries, &rep))?;
     }
     Ok(rep)
+}
+
+/// Stars, label and keywords into the sidecar beside an exported RAW (its copied sidecar is
+/// updated, Lightroom's edits in it kept). JPEGs carry no sidecar: Lightroom ignores one there.
+fn write_meta(e: &Entry, raw_dst: Option<&Path>, opts: &ExportOptions, used: &mut HashSet<PathBuf>, rep: &mut ExportReport) {
+    let (Some(meta), Some(raw)) = (e.meta.as_ref(), raw_dst) else { return };
+    if !opts.xmp || !raw.exists() {
+        return;
+    }
+    let side = crate::xmp::sidecar_for(raw);
+    // Taken: another photo of the same name (a second camera) must not copy its sidecar here.
+    used.insert(side.clone());
+    match crate::xmp::write_into(&side, meta) {
+        Ok(()) => rep.xmp += 1,
+        Err(err) => rep.errors.push(format!("{err:#}")),
+    }
 }
 
 fn is_jpeg(p: &Path) -> bool {
@@ -385,7 +418,7 @@ fn export_cropped(
     opts: &ExportOptions,
     used: &mut HashSet<PathBuf>,
     rep: &mut ExportReport,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let o_raw = e.analysis.and_then(|a| a.exif.orientation).unwrap_or(1);
     let has_jpeg = e.files.iter().any(|f| is_jpeg(f));
     let raw = e.files.iter().find(|f| crate::preview::is_raw(f));
@@ -401,6 +434,7 @@ fn export_cropped(
                 .unwrap_or_default(),
         )
     };
+    let mut raw_dst = None;
     for f in e.files {
         let (stem, ext) = parts(f);
         if is_jpeg(f) {
@@ -426,6 +460,9 @@ fn export_cropped(
         } else {
             // RAW (or anything else): an exact, verified copy.
             let dst = free_name(folder, &stem, &ext, used);
+            if Some(f) == raw {
+                raw_dst = Some(dst.clone());
+            }
             match copy_verified(f, &dst)? {
                 Some(b) => {
                     rep.copied += 1;
@@ -435,7 +472,7 @@ fn export_cropped(
             }
         }
     }
-    let Some(raw) = raw else { return Ok(()) };
+    let Some(raw) = raw else { return Ok(raw_dst) };
     let (stem, _) = parts(raw);
     if opts.raw_crop != RawCrop::Jpeg && sidecar.is_none() {
         let dst = free_name(folder, &stem, ".xmp", used);
@@ -465,7 +502,7 @@ fn export_cropped(
             }
         }
     }
-    Ok(())
+    Ok(raw_dst)
 }
 
 fn csv_field(s: &str) -> String {
@@ -602,8 +639,8 @@ mod tests {
         let va = verdict(Decision::Selected);
         let vb = verdict(Decision::Rejected(Reason::ClosedEyes));
         let entries = vec![
-            Entry { files: &fa, analysis: None, verdict: &va },
-            Entry { files: &fb, analysis: None, verdict: &vb },
+            Entry { files: &fa, analysis: None, verdict: &va, meta: Some(crate::xmp::Meta { rating: Some(3), ..Default::default() }) },
+            Entry { files: &fb, analysis: None, verdict: &vb, meta: Some(crate::xmp::Meta { rating: Some(-1), ..Default::default() }) },
         ];
         let out = default_out_dir(&src);
         // Default: only the chosen shot, straight into «Su-kien/Su-kien_anh chon», no report files.
@@ -612,6 +649,9 @@ mod tests {
         assert!(out.ends_with("Su-kien/Su-kien_anh chon"));
         assert_eq!(std::fs::read(out.join("IMG_1.CR3")).unwrap(), b"raw-bytes");
         assert!(out.join("IMG_1.JPG").exists() && !out.join("IMG_2.JPG").exists());
+        // The RAW gets a sidecar with its stars; nothing is written beside the originals.
+        assert_eq!(crate::xmp::read_file(&out.join("IMG_1.xmp")).rating, Some(3));
+        assert!(!src.join("IMG_1.xmp").exists());
         assert!(!out.join("bao-cao.csv").exists() && !out.join("tong-ket.txt").exists() && !out.join("Bi-loai").exists());
         let all = ExportOptions { copy_rejected: true, copy_review: true, report: true, ..Default::default() };
         let rep = export(&entries, &out, &all, &|_, _| {}, &AtomicBool::new(false)).unwrap();
@@ -636,7 +676,7 @@ mod tests {
         std::fs::write(&a, b"chosen").unwrap();
         let fa = vec![a.clone()];
         let va = verdict(Decision::Selected);
-        let entries = vec![Entry { files: &fa, analysis: None, verdict: &va }];
+        let entries = vec![Entry { files: &fa, analysis: None, verdict: &va, meta: None }];
         let out = default_out_dir(&src);
         export(&entries, &out, &ExportOptions::default(), &|_, _| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(std::fs::read(out.join("HANU1.JPG")).unwrap(), b"chosen");
@@ -653,7 +693,7 @@ mod tests {
         img.save(&a).unwrap();
         let fa = vec![a.clone()];
         let va = verdict(Decision::Selected);
-        let entries = vec![Entry { files: &fa, analysis: None, verdict: &va }];
+        let entries = vec![Entry { files: &fa, analysis: None, verdict: &va, meta: None }];
         let out = dir.path().join("Xuat");
         let opts = ExportOptions { move_files: true, format: crate::convert::Format::Jpeg, ..Default::default() };
         let rep = export(&entries, &out, &opts, &|_, _| {}, &AtomicBool::new(false)).unwrap();
@@ -672,7 +712,7 @@ mod tests {
         std::fs::write(&a, &raw).unwrap();
         let fa = vec![a.clone()];
         let va = verdict(Decision::Selected);
-        let entries = vec![Entry { files: &fa, analysis: None, verdict: &va }];
+        let entries = vec![Entry { files: &fa, analysis: None, verdict: &va, meta: None }];
         let out = dir.path().join("Xuat");
         let opts = ExportOptions { move_files: true, ..Default::default() };
         let rep = export(&entries, &out, &opts, &|_, _| {}, &AtomicBool::new(false)).unwrap();
@@ -727,11 +767,13 @@ mod tests {
                 files: &f1,
                 analysis: Some(&a1),
                 verdict: &v,
+                meta: Some(crate::xmp::Meta { rating: Some(5), label: Some("Green".into()), keywords: vec!["Đã chọn".into()], ..Default::default() }),
             },
             Entry {
                 files: &f2,
                 analysis: Some(&a2),
                 verdict: &v,
+                meta: None,
             },
         ];
         let out = dir.path().join("out");
@@ -753,6 +795,10 @@ mod tests {
             x.contains("crs:HasCrop=\"True\"") && x.contains("crs:CropLeft=\"0.100000\""),
             "{x}"
         );
+        // Stars and label next to the crop, in the same sidecar.
+        assert_eq!(crate::xmp::read(&x).rating, Some(5));
+        assert_eq!(crate::xmp::read(&x).label.as_deref(), Some("Green"));
+        assert_eq!(rep.xmp, 1);
         assert!(out.join("IMG_2.xmp").exists());
         // The RAW without a JPEG twin also gets a JPEG cut from its preview, upright.
         let c =

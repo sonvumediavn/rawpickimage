@@ -1,4 +1,4 @@
-# SonVu Raw Pick: lọc ảnh sự kiện tự động
+# Son Vu Media: lọc ảnh sự kiện tự động
 
 Ứng dụng cài trên máy (Windows 10/11 và macOS) cho dân media: thả thư mục ảnh RAW/JPEG của một sự kiện
 vào, ứng dụng tự chấm điểm từng ảnh trên thang 10, loại ảnh hỏng và xuất ra thư mục đã lọc. Chạy hoàn
@@ -6,14 +6,20 @@ toàn bằng CPU, không cần card đồ hoạ, không gửi ảnh đi đâu.
 
 ## Dùng thế nào
 
-1. Mở SonVu Raw Pick, kéo thư mục ảnh vào (hoặc bấm để chọn). Mỗi thư mục là một **phiên** có tab riêng;
+1. Mở Son Vu Media, kéo thư mục ảnh vào (hoặc bấm để chọn). Mỗi thư mục là một **phiên** có tab riêng;
    bấm **+ Phiên mới** hoặc kéo nhiều thư mục vào cùng lúc để lọc nhiều sự kiện. Các phiên được phân tích
    lần lượt để máy cũ không bị đuối, và tự mở lại khi bật ứng dụng (giữ cả các ảnh bạn sửa tay).
    Có thẻ nhớ thì bấm **Chép từ thẻ nhớ…** để chép an toàn trước (kiểm tra checksum, có thể sao lưu thêm một ổ).
 2. Ứng dụng chấm điểm và chia ảnh thành **Đã chọn**, **Cần xem lại**, **Bị loại** kèm lý do.
 3. Bấm vào ảnh để xem điểm từng tiêu chí, khung khuôn mặt, mắt nhắm. Cuộn chuột hoặc chụm hai ngón để phóng
-   to, kéo để di chuyển, nhấp đúp (hoặc phím `1`) để xem 100% kiểm tra độ nét, phím `0` về vừa khung.
-   Phím `P` chọn, `X` loại, `U` trả về quyết định của AI, `←` `→` chuyển ảnh.
+   to, kéo để di chuyển, nhấp đúp (hoặc phím `Z`) để xem 100% kiểm tra độ nét, phím `F` về vừa khung.
+   Phím `P` chọn, `X` loại, `U` trả về quyết định của AI, `←` `→` chuyển ảnh; bật «Tự sang ảnh kế» thì
+   chấm xong tự mở ảnh tiếp theo (bàn tay trái làm hết). Phím `1`–`5` gắn sao, `0` bỏ sao, `6`–`9` nhãn màu
+   Đỏ / Vàng / Xanh lá / Xanh dương. Khung «Soi mặt 1:1» ở góc (phím `L`) hiện khuôn mặt chính, hoặc vùng nét
+   nhất khi không có người, ở đúng 100% điểm ảnh. Phím `G` so sánh với các tấm cùng loạt liên thanh; ở lưới
+   tích 2–4 ảnh rồi bấm `C` để so sánh cạnh nhau, phóng to và kéo cùng lúc.
+   Chọn **Thể loại chụp**: Cưới / Sự kiện, Studio chân dung (giữ nhiều dáng, nhắm mắt chỉ cảnh báo, khắt khe
+   nét ở mắt), Sản phẩm (bỏ qua mặt, gom theo góc, loại ảnh rung nhẹ).
    Chọn nhiều ảnh một lúc ngay ở lưới: bấm ô tròn ở góc ảnh (hoặc Ctrl+bấm), Shift+bấm để tích cả dải,
    **Ctrl+A** hoặc ô «Tích tất cả» để tích mọi ảnh đang hiện, rồi bấm Chọn / Xem lại / Loại / Theo AI
    (hoặc phím `P` `X` `U`) cho cả nhóm; `Esc` bỏ tích.
@@ -275,7 +281,7 @@ tự bật những việc chạy trên máy; việc chia sẻ, đăng bài luôn
 
 Ứng dụng trên máy tính tự mở thêm một bản web giống hệt giao diện trong app. Ảnh vẫn nằm và được xử lý
 trên máy tính đó; trình duyệt chỉ nhận ảnh thu nhỏ và ảnh xem trước. Bản web có đủ quyền như app: duyệt
-thư mục trên máy, lọc, gom, chuyển, xuất ảnh, chat với AI. Máy phải bật và đang mở SonVu Raw Pick.
+thư mục trên máy, lọc, gom, chuyển, xuất ảnh, chat với AI. Máy phải bật và đang mở Son Vu Media.
 
 Cài đặt nằm ở mục **Bản web** bên trái app:
 
@@ -301,8 +307,11 @@ phải đợi 1 phút; bấm **Đổi** để tạo mật khẩu mới và đăn
 ## Cài đặt
 
 Bộ cài được build tự động bằng GitHub Actions (tab **Actions** → **Đóng gói Windows và Mac** → tải
-`SonVu-Raw-Pick-windows` hoặc `SonVu-Raw-Pick-macos`). Gắn tag `v0.1.0` thì bộ cài lên mục **Releases**.
+`Son-Vu-Media-windows` hoặc `Son-Vu-Media-macos`). Gắn tag `v0.1.0` thì bộ cài lên mục **Releases**.
 
+- Đổi tên (12/2026): app nay tên **Son Vu Media** (trước là «SonVu Raw Pick»). Bộ cài mới cài vào thư mục mới
+  `%LOCALAPPDATA%\Son Vu Media` nên không tự thay bản cũ: gỡ «SonVu Raw Pick» trong Settings → Apps rồi cài bản mới.
+  Dữ liệu (phiên, AI đã học, màu đã học) nằm ở `%LOCALAPPDATA%\vn.sonvumedia.rawpick`, gỡ bản cũ không mất.
 - Windows 10/11: chạy file `.exe`. Bộ cài chưa ký số nên Windows có thể hiện «Windows protected your PC»:
   bấm **More info** → **Run anyway**. Bộ cài tự cài WebView2 nếu máy chưa có.
 - macOS 10.15 trở lên (Intel và Apple Silicon): mở `.dmg`, kéo vào Applications. Lần đầu bấm chuột phải

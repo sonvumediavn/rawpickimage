@@ -39,13 +39,16 @@ jobs:
       - name: Tải mô hình khuôn mặt
         shell: bash
         run: scripts/fetch-models.sh
+      - name: Tải ONNX Runtime (AI trên card đồ hoạ)
+        shell: bash
+        run: scripts/fetch-ort.sh
       - name: Build bộ cài
         working-directory: app
         shell: bash
         run: npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         with:
-          name: SonVu-Raw-Pick-${{ matrix.name }}
+          name: Son-Vu-Media-${{ matrix.name }}
           path: ${{ matrix.out }}
           if-no-files-found: error
       - name: Đăng lên Releases (khi gắn tag v*)

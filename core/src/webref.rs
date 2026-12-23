@@ -391,7 +391,7 @@ fn disallowed(robots: &str) -> Vec<String> {
     out
 }
 
-const AGENT: &str = "SonVuRawPick/1.0 (thu thap anh da dang de hoc phong cach chon anh)";
+const AGENT: &str = "SonVuMedia/1.0 (thu thap anh da dang de hoc phong cach chon anh)";
 const MAX_PAGE: u64 = 4 << 20;
 const MAX_PHOTO: u64 = 25 << 20;
 /// A picture on more pages than this is part of the site, not of an article.

@@ -18,14 +18,13 @@ pub fn to_score(mean: f32) -> f32 {
 
 #[cfg(feature = "faces")]
 pub struct AestheticModel {
-    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    model: std::sync::Arc<crate::infer::Net>,
 }
 
 #[cfg(feature = "faces")]
 impl AestheticModel {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        use tract_onnx::prelude::*;
-        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, SIDE, SIDE, 3]).into())?.into_optimized()?.into_runnable()?;
+        let model = std::sync::Arc::new(crate::infer::Net::load(path, &[1, SIDE, SIDE, 3], crate::infer::Use::Shared)?);
         Ok(Self { model })
     }
 
@@ -34,7 +33,7 @@ impl AestheticModel {
         use tract_onnx::prelude::*;
         let small = crate::metrics::resize(img, SIDE as u32, SIDE as u32);
         let input: Tensor = tract_ndarray::Array4::<f32>::from_shape_fn((1, SIDE, SIDE, 3), |(_, y, x, c)| small.get_pixel(x as u32, y as u32)[c] as f32 / 127.5 - 1.0).into();
-        let out = self.model.run(tvec!(input.into())).ok()?;
+        let out = self.model.run(tvec!(input)).ok()?;
         let d: Vec<f32> = out[0].to_plain_array_view::<f32>().ok()?.iter().copied().collect();
         (d.len() == 10).then(|| d.iter().enumerate().map(|(i, p)| (i + 1) as f32 * p).sum())
     }

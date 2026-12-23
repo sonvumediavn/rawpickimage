@@ -13,6 +13,9 @@
 //!   keeps brightness and greys stay grey.
 //! - Effects: sharpening, vignette, grain.
 //!
+//! [`apply_colour`] and [`effects`] (and rawdev's RAW render) are mirrored line for line by the
+//! live GPU preview in app/ui/gpu.js: change both together, then run scripts/kiem-tra-gpu/run.js.
+//!
 //! All sizes are fractions of the long side: the preview, the zoomed view and the saved photo
 //! look the same.
 //!
@@ -132,14 +135,14 @@ impl Develop {
         curves && a == d
     }
 
-    fn needs_lab(&self) -> bool {
+    pub(crate) fn needs_lab(&self) -> bool {
         self.hue.iter().chain(&self.sat).chain(&self.lum).any(|v| *v != 0.0)
             || [self.grade_shadows, self.grade_mids, self.grade_highs, self.grade_global].iter().any(|g| g[1] != 0.0 || g[2] != 0.0)
             || self.vibrance != 0.0
             || self.saturation != 0.0
     }
 
-    fn local_tone(&self) -> bool {
+    pub(crate) fn local_tone(&self) -> bool {
         self.highlights != 0.0 || self.shadows != 0.0
     }
 
@@ -273,13 +276,13 @@ fn lin_to_srgb(v: f32) -> f32 {
     }
 }
 
-struct Tables {
-    to_lin: [f32; 256],
+pub(crate) struct Tables {
+    pub(crate) to_lin: [f32; 256],
     /// lin → sRGB for 0–1 in 4096 steps.
-    to_srgb: Vec<f32>,
+    pub(crate) to_srgb: Vec<f32>,
 }
 
-fn tables() -> &'static Tables {
+pub(crate) fn tables() -> &'static Tables {
     static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let mut to_lin = [0f32; 256];
@@ -465,7 +468,7 @@ impl Spline {
 }
 
 /// A curve as a 1024-step table, or None when it is the straight line.
-fn curve_table(c: &Curve) -> Option<Vec<f32>> {
+pub(crate) fn curve_table(c: &Curve) -> Option<Vec<f32>> {
     if curve_flat(c) {
         return None;
     }
@@ -567,36 +570,68 @@ pub fn auto(img: &RgbImage) -> Develop {
 // ------------------------------------------------------------------ apply
 
 /// Pixels of the long side that a size given as a fraction of it means.
-fn px(img_long: usize, frac: f32) -> usize {
+pub(crate) fn px(img_long: usize, frac: f32) -> usize {
     ((img_long as f32 * frac).round() as usize).max(1)
 }
 
-/// Apply the develop sliders to a picture.
+/// Apply the develop sliders to a picture (on the graphics card when there is one, see gpu.rs).
 pub fn apply(img: &mut RgbImage, d: &Develop) {
-    apply_colour(img, d);
-    effects(img, d);
+    #[cfg(feature = "gpu")]
+    if crate::gpu::develop(img, d, true, true) {
+        return;
+    }
+    apply_on_cpu(img, d);
+}
+
+/// [`apply`] on the CPU only, whatever the card: what the card's result is checked against.
+pub fn apply_on_cpu(img: &mut RgbImage, d: &Develop) {
+    colour_cpu(img, d);
+    effects_cpu(img, d);
+}
+
+/// The colour steps do nothing (sharpening, vignette and grain are not part of them).
+pub(crate) fn colour_is_identity(d: &Develop) -> bool {
+    (Develop { sharpen: 0.0, vignette: 0.0, grain: 0.0, ..d.clone() }).is_identity()
+}
+
+pub(crate) fn has_effects(d: &Develop) -> bool {
+    d.sharpen > 0.0 || d.vignette != 0.0 || d.grain > 0.0
+}
+
+/// Linear-light gains of the white balance and exposure sliders.
+pub(crate) fn gains(d: &Develop) -> [f32; 3] {
+    let (tk, tn) = (d.temp / 100.0, d.tint / 100.0);
+    let g = [(tk * 0.30 + tn * 0.10).exp(), (-tn * 0.22).exp(), (-tk * 0.40 + tn * 0.10).exp()];
+    let y = lum_lin(g);
+    let ev = 2f32.powf(d.exposure);
+    [g[0] / y * ev, g[1] / y * ev, g[2] / y * ev]
 }
 
 /// Everything but sharpening, vignette and grain (which go after the skin work).
 pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
-    if (Develop { sharpen: 0.0, vignette: 0.0, grain: 0.0, ..d.clone() }).is_identity() || img.width() == 0 || img.height() == 0 {
+    if colour_is_identity(d) || img.width() == 0 || img.height() == 0 {
+        return;
+    }
+    #[cfg(feature = "gpu")]
+    if crate::gpu::develop(img, d, true, false) {
+        return;
+    }
+    colour_cpu(img, d);
+}
+
+fn colour_cpu(img: &mut RgbImage, d: &Develop) {
+    if colour_is_identity(d) || img.width() == 0 || img.height() == 0 {
         return;
     }
     let (w, h) = (img.width() as usize, img.height() as usize);
     let long = w.max(h);
     let t = tables();
     // Linear light with white balance and exposure.
-    let gains = {
-        let (tk, tn) = (d.temp / 100.0, d.tint / 100.0);
-        let g = [(tk * 0.30 + tn * 0.10).exp(), (-tn * 0.22).exp(), (-tk * 0.40 + tn * 0.10).exp()];
-        let y = lum_lin(g);
-        let ev = 2f32.powf(d.exposure);
-        [g[0] / y * ev, g[1] / y * ev, g[2] / y * ev]
-    };
-    let mut lin: Vec<[f32; 3]> = img.pixels().map(|p| [t.to_lin[p[0] as usize] * gains[0], t.to_lin[p[1] as usize] * gains[1], t.to_lin[p[2] as usize] * gains[2]]).collect();
+    let gains = gains(d);
+    let mut lin: Vec<[f32; 3]> = img.as_raw().par_chunks_exact(3).map(|p| [t.to_lin[p[0] as usize] * gains[0], t.to_lin[p[1] as usize] * gains[1], t.to_lin[p[2] as usize] * gains[2]]).collect();
     // Dehaze: haze = the darkest channel, smoothed wide; airlight = the bright end of it.
     if d.dehaze != 0.0 {
-        let dark = Plane { w, h, d: lin.iter().map(|c| c[0].min(c[1]).min(c[2])).collect() };
+        let dark = Plane { w, h, d: lin.par_iter().map(|c| c[0].min(c[1]).min(c[2])).collect() };
         let haze = soft_blur(&dark, px(long, 0.02));
         let mut hs: Vec<f32> = haze.d.iter().step_by((w * h / 50_000).max(1)).copied().collect();
         hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -619,8 +654,8 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
     // Tone on lightness (gamma 2.2 of luminance), colours kept by scaling RGB together.
     let needs_tone = d.contrast != 0.0 || d.whites != 0.0 || d.blacks != 0.0 || d.local_tone() || d.clarity != 0.0 || d.texture != 0.0;
     if needs_tone {
-        let l0 = Plane { w, h, d: lin.iter().map(|c| lum_lin(*c).max(0.0).powf(1.0 / 2.2)).collect() };
-        let mut l = Plane { w, h, d: l0.d.iter().map(|x| tone_global(*x, d)).collect() };
+        let l0 = Plane { w, h, d: lin.par_iter().map(|c| lum_lin(*c).max(0.0).powf(1.0 / 2.2)).collect() };
+        let mut l = Plane { w, h, d: l0.d.par_iter().map(|x| tone_global(*x, d)).collect() };
         if d.local_tone() {
             // Base: wide smooth; a part of the pixel's own value keeps halos away from edges.
             let base = soft_blur(&l, px(long, 0.025));
@@ -665,7 +700,7 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
         });
     }
     // Over white: keep the hue, give up saturation (instead of turning yellow / cyan).
-    for c in lin.iter_mut() {
+    lin.par_iter_mut().for_each(|c| {
         let m = c[0].max(c[1]).max(c[2]);
         if m > 0.92 {
             let y = lum_lin(*c);
@@ -680,7 +715,7 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
                 }
             }
         }
-    }
+    });
     let cm = curve_table(&d.curve);
     let cr = curve_table(&d.curve_r);
     let cg = curve_table(&d.curve_g);
@@ -768,10 +803,21 @@ pub fn apply_colour(img: &mut RgbImage, d: &Develop) {
 
 /// Sharpening, vignette, grain: on the finished colours.
 pub fn effects(img: &mut RgbImage, d: &Develop) {
+    if !has_effects(d) || img.width() == 0 || img.height() == 0 {
+        return;
+    }
+    #[cfg(feature = "gpu")]
+    if crate::gpu::develop(img, d, false, true) {
+        return;
+    }
+    effects_cpu(img, d);
+}
+
+fn effects_cpu(img: &mut RgbImage, d: &Develop) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let long = w.max(h);
     if d.sharpen > 0.0 {
-        let l = Plane { w, h, d: img.pixels().map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect() };
+        let l = Plane { w, h, d: img.as_raw().par_chunks_exact(3).map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect() };
         // About one pixel at 24 MP, scaled with the picture so the preview looks the same.
         let r = ((long as f32 / 6000.0).round() as usize).max(1);
         let b = soft_blur(&l, r);
@@ -1363,30 +1409,30 @@ pub fn closeness(now: &Style, want: &Style) -> Closeness {
 
 // ------------------------------------------------------------------ Lightroom preset
 
-/// A Lightroom / Camera Raw preset (.xmp) with these sliders. Our sliders are close to theirs
-/// but not the same maths, so the look is near, not exact.
-pub fn to_xmp(d: &Develop, name: &str) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+/// The sliders as Camera Raw / Lightroom fields (`crs:`). `wb`: for a RAW file, the light the
+/// sliders give (kelvin, tint), written as Lightroom's own white balance («As Shot» when the
+/// sliders are at 0); None writes them as nudges (IncrementalTemperature / Tint, what a preset
+/// or a JPEG uses). Our sliders are close to Lightroom's but not the same maths, so the look is
+/// near, not exact.
+pub fn to_crs(d: &Develop, wb: Option<(f64, f64)>) -> crate::xmp::CrsDevelop {
     let r = |v: f32| v.round() as i32;
-    let mut a = String::new();
-    let mut put = |k: &str, v: String| a.push_str(&format!("   crs:{k}=\"{v}\"\n"));
-    put("PresetType", "Normal".into());
-    put("Cluster", "".into());
-    put("UUID", format!("{:032X}", crc(name) as u128 * 0x9E3779B97F4A7C15u128));
-    put("SupportsAmount", "False".into());
-    put("SupportsColor", "True".into());
-    put("SupportsMonochrome", "True".into());
-    put("SupportsHighDynamicRange", "True".into());
-    put("SupportsNormalDynamicRange", "True".into());
-    put("SupportsSceneReferred", "True".into());
-    put("SupportsOutputReferred", "True".into());
-    put("CameraModelRestriction", "".into());
-    put("Copyright", "".into());
-    put("ContactInfo", "".into());
+    let signed = |v: i32| if v > 0 { format!("+{v}") } else { v.to_string() };
+    let mut a: Vec<(String, String)> = vec![];
+    let mut put = |k: &str, v: String| a.push((k.to_string(), v));
     put("Version", "15.0".into());
     put("ProcessVersion", "11.0".into());
-    put("IncrementalTemperature", r(d.temp).to_string());
-    put("IncrementalTint", r(d.tint).to_string());
+    match wb {
+        Some(_) if d.temp == 0.0 && d.tint == 0.0 => put("WhiteBalance", "As Shot".into()),
+        Some((k, t)) => {
+            put("WhiteBalance", "Custom".into());
+            put("Temperature", (k.round() as i64).clamp(2000, 50000).to_string());
+            put("Tint", signed((t.round() as i32).clamp(-150, 150)));
+        }
+        None => {
+            put("IncrementalTemperature", r(d.temp).to_string());
+            put("IncrementalTint", r(d.tint).to_string());
+        }
+    }
     put("Exposure2012", format!("{:+.2}", d.exposure));
     put("Contrast2012", r(d.contrast).to_string());
     put("Highlights2012", r(d.highlights).to_string());
@@ -1416,7 +1462,7 @@ pub fn to_xmp(d: &Develop, name: &str) -> String {
     put("GrainAmount", r(d.grain).to_string());
     put("ToneCurveName2012", "Custom".into());
     put("HasSettings", "True".into());
-    let seq = |c: &Curve| -> String {
+    let pts = |c: &Curve| -> Vec<[i32; 2]> {
         let pts: Curve = if curve_flat(c) { vec![[0.0, 0.0], [1.0, 1.0]] } else { c.clone() };
         let s = Spline::new(&pts);
         let mut xs: Vec<f32> = pts.iter().map(|p| p[0]).collect();
@@ -1424,15 +1470,50 @@ pub fn to_xmp(d: &Develop, name: &str) -> String {
         xs.push(1.0);
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         xs.dedup_by(|a, b| (*a - *b).abs() < 0.004);
-        xs.iter().map(|x| format!("     <rdf:li>{}, {}</rdf:li>\n", (x * 255.0).round() as i32, (s.at(*x) * 255.0).round() as i32)).collect()
+        xs.iter().map(|x| [(x * 255.0).round() as i32, (s.at(*x) * 255.0).round() as i32]).collect()
+    };
+    let curves = vec![
+        ("ToneCurvePV2012".to_string(), pts(&d.curve)),
+        ("ToneCurvePV2012Red".to_string(), pts(&d.curve_r)),
+        ("ToneCurvePV2012Green".to_string(), pts(&d.curve_g)),
+        ("ToneCurvePV2012Blue".to_string(), pts(&d.curve_b)),
+    ];
+    crate::xmp::CrsDevelop { attrs: a, curves }
+}
+
+/// A Lightroom / Camera Raw preset (.xmp) with these sliders. Our sliders are close to theirs
+/// but not the same maths, so the look is near, not exact.
+pub fn to_xmp(d: &Develop, name: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let mut a = String::new();
+    let mut put = |k: &str, v: &str| a.push_str(&format!("   crs:{k}=\"{}\"\n", esc(v)));
+    put("PresetType", "Normal");
+    put("Cluster", "");
+    put("UUID", &format!("{:032X}", crc(name) as u128 * 0x9E3779B97F4A7C15u128));
+    put("SupportsAmount", "False");
+    put("SupportsColor", "True");
+    put("SupportsMonochrome", "True");
+    put("SupportsHighDynamicRange", "True");
+    put("SupportsNormalDynamicRange", "True");
+    put("SupportsSceneReferred", "True");
+    put("SupportsOutputReferred", "True");
+    put("CameraModelRestriction", "");
+    put("Copyright", "");
+    put("ContactInfo", "");
+    let crs = to_crs(d, None);
+    for (k, v) in &crs.attrs {
+        put(k, v);
+    }
+    let seq = |name: &str| -> String {
+        crs.curves.iter().find(|(n, _)| n == name).map(|(_, p)| p.iter().map(|p| format!("     <rdf:li>{}, {}</rdf:li>\n", p[0], p[1])).collect()).unwrap_or_default()
     };
     format!(
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"SonVu Raw Pick\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n{a}   >\n   <crs:Name>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{n}</rdf:li>\n    </rdf:Alt>\n   </crs:Name>\n   <crs:Group>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">SonVu</rdf:li>\n    </rdf:Alt>\n   </crs:Group>\n   <crs:ToneCurvePV2012>\n    <rdf:Seq>\n{c0}    </rdf:Seq>\n   </crs:ToneCurvePV2012>\n   <crs:ToneCurvePV2012Red>\n    <rdf:Seq>\n{c1}    </rdf:Seq>\n   </crs:ToneCurvePV2012Red>\n   <crs:ToneCurvePV2012Green>\n    <rdf:Seq>\n{c2}    </rdf:Seq>\n   </crs:ToneCurvePV2012Green>\n   <crs:ToneCurvePV2012Blue>\n    <rdf:Seq>\n{c3}    </rdf:Seq>\n   </crs:ToneCurvePV2012Blue>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Son Vu Media\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n{a}   >\n   <crs:Name>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{n}</rdf:li>\n    </rdf:Alt>\n   </crs:Name>\n   <crs:Group>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">SonVu</rdf:li>\n    </rdf:Alt>\n   </crs:Group>\n   <crs:ToneCurvePV2012>\n    <rdf:Seq>\n{c0}    </rdf:Seq>\n   </crs:ToneCurvePV2012>\n   <crs:ToneCurvePV2012Red>\n    <rdf:Seq>\n{c1}    </rdf:Seq>\n   </crs:ToneCurvePV2012Red>\n   <crs:ToneCurvePV2012Green>\n    <rdf:Seq>\n{c2}    </rdf:Seq>\n   </crs:ToneCurvePV2012Green>\n   <crs:ToneCurvePV2012Blue>\n    <rdf:Seq>\n{c3}    </rdf:Seq>\n   </crs:ToneCurvePV2012Blue>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
         n = esc(name),
-        c0 = seq(&d.curve),
-        c1 = seq(&d.curve_r),
-        c2 = seq(&d.curve_g),
-        c3 = seq(&d.curve_b),
+        c0 = seq("ToneCurvePV2012"),
+        c1 = seq("ToneCurvePV2012Red"),
+        c2 = seq("ToneCurvePV2012Green"),
+        c3 = seq("ToneCurvePV2012Blue"),
     )
 }
 

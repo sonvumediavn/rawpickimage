@@ -33,6 +33,18 @@ pub fn resize_long(img: &RgbImage, long: u32) -> RgbImage {
     resize(img, ((w as f32 * f).round() as u32).max(1), ((h as f32 * f).round() as u32).max(1))
 }
 
+/// Shrink a saved photo's pixels (`channels` 3: RGB, 4: RGBA, transparency kept clean at the
+/// edges) from `sw`×`sh` to `w`×`h` with Lanczos-3: sharper than [`resize`], for what is kept.
+pub fn resize_fine(raw: &[u8], sw: u32, sh: u32, w: u32, h: u32, channels: u8) -> Option<Vec<u8>> {
+    use fast_image_resize as fr;
+    let pt = if channels == 4 { fr::PixelType::U8x4 } else { fr::PixelType::U8x3 };
+    let src = fr::images::ImageRef::new(sw, sh, raw, pt).ok()?;
+    let mut dst = fr::images::Image::new(w, h, pt);
+    let opt = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3));
+    fr::Resizer::new().resize(&src, &mut dst, &opt).ok()?;
+    Some(dst.into_vec())
+}
+
 /// Resize to exactly `w`×`h` (bilinear, averaging properly when shrinking). SIMD through
 /// fast_image_resize: several times faster than `image`'s own resize, which matters on old PCs.
 pub fn resize(img: &RgbImage, w: u32, h: u32) -> RgbImage {

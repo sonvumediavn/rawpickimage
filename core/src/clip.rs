@@ -110,15 +110,14 @@ pub fn scene(e: &[i8]) -> Option<(Scene, f32)> {
 
 #[cfg(feature = "faces")]
 pub struct ClipModel {
-    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    model: std::sync::Arc<crate::infer::Net>,
 }
 
 #[cfg(feature = "faces")]
 impl ClipModel {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        use tract_onnx::prelude::*;
         let s = extra().side;
-        let model = tract_onnx::onnx().model_for_path(path)?.with_input_fact(0, f32::fact([1, 3, s, s]).into())?.into_optimized()?.into_runnable()?;
+        let model = std::sync::Arc::new(crate::infer::Net::load(path, &[1, 3, s, s], crate::infer::Use::Shared)?);
         Ok(Self { model })
     }
 
@@ -138,7 +137,7 @@ impl ClipModel {
             (small.get_pixel(l + xx as u32, t + yy as u32)[c] as f32 / 255.0 - x.mean[c]) / x.std[c]
         })
         .into();
-        let out = self.model.run(tvec!(input.into()))?;
+        let out = self.model.run(tvec!(input))?;
         let v: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
         anyhow::ensure!(v.len() == DIM, "CLIP trả về {} số", v.len());
         let n = v.iter().map(|a| a * a).sum::<f32>().sqrt().max(1e-6);

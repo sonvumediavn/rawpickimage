@@ -13,9 +13,11 @@ name = "rawpick"
 path = "src/bin/rawpick.rs"
 
 [features]
-default = ["faces"]
+default = ["faces", "gpu"]
 # Face detection (YuNet ONNX) through tract, a pure-Rust inference engine: no GPU, no native runtime to ship.
-faces = ["dep:tract-onnx", "dep:tract-linalg"]
+faces = ["dep:tract-onnx", "dep:tract-linalg", "dep:ort"]
+# The develop sliders on the graphics card when saving (wgpu: DirectX 12 on Windows, Vulkan, Metal).
+gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 jpeg-decoder = { version = "0.3", default-features = false }
@@ -37,6 +39,15 @@ rawler = "0.8"
 tract-onnx = { version = "0.23", optional = true }
 # Only to switch on its multithreaded matrix products: the big skin models run on every core.
 tract-linalg = { version = "0.23", optional = true, features = ["multithread-mm"] }
+# ONNX Runtime, loaded at run time from the DLLs shipped with the app (none are linked or downloaded
+# at build time): DirectML runs the models on any DirectX 12 graphics card (Intel, AMD, NVIDIA).
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "directml", "api-24"] }
+wgpu = { version = "31", optional = true, default-features = false, features = ["std", "wgsl", "dx12", "vulkan", "metal"] }
+pollster = { version = "0.4", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# Only to list the graphics cards (DXGI) and pick the one DirectML runs on.
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] }
 
 [dev-dependencies]
 tempfile = "3"

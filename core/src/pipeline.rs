@@ -270,7 +270,8 @@ pub fn training_samples(items: &[Item], verdicts: &[Verdict]) -> Vec<Sample> {
         .collect()
 }
 
-pub fn export_all(_source: &Path, items: &[Item], verdicts: &[Verdict], out_dir: &Path, opts: &ExportOptions, p: &Progress) -> Result<ExportReport> {
+pub fn export_all(_source: &Path, items: &[Item], verdicts: &[Verdict], marks: &HashMap<String, crate::xmp::Mark>, out_dir: &Path, opts: &ExportOptions, p: &Progress) -> Result<ExportReport> {
+    let parts = crate::xmp::part_starts(verdicts);
     let entries: Vec<Entry> = items
         .iter()
         .zip(verdicts)
@@ -278,6 +279,7 @@ pub fn export_all(_source: &Path, items: &[Item], verdicts: &[Verdict], out_dir:
             files: &it.files,
             analysis: it.analysis.as_ref(),
             verdict: v,
+            meta: Some(crate::xmp::meta_for(v, it.analysis.as_ref(), marks.get(&it.path.display().to_string()), parts.get(&v.moment).copied())),
         })
         .collect();
     export::export(&entries, out_dir, opts, &|n, t| (p.on_step)(n, t, "Đang xuất ảnh"), p.cancel)
@@ -295,6 +297,42 @@ pub struct GatherReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct XmpReport {
+    /// Sidecars written (RAW photos only: Lightroom reads no sidecar for a JPEG).
+    pub written: usize,
+    /// Photos with no RAW file, skipped.
+    pub skipped_jpeg: usize,
+    pub errors: Vec<String>,
+}
+
+/// Write stars, labels and keywords into the `.xmp` sidecar beside every RAW of the session, so
+/// Lightroom / Capture One importing the folder see the culling. Only sidecars are written
+/// (Lightroom's own edits in them kept); the RAW files are never opened for writing.
+pub fn write_xmp_beside(items: &[Item], verdicts: &[Verdict], marks: &HashMap<String, crate::xmp::Mark>, p: &Progress) -> XmpReport {
+    let parts = crate::xmp::part_starts(verdicts);
+    let mut rep = XmpReport::default();
+    let total = items.len();
+    for (n, (it, v)) in items.iter().zip(verdicts).enumerate() {
+        if p.cancel.load(Ordering::Relaxed) {
+            rep.errors.push("Đã dừng theo yêu cầu".into());
+            break;
+        }
+        (p.on_step)(n, total, "Đang ghi XMP");
+        let Some(raw) = it.files.iter().find(|f| crate::preview::is_raw(f)) else {
+            rep.skipped_jpeg += 1;
+            continue;
+        };
+        let meta = crate::xmp::meta_for(v, it.analysis.as_ref(), marks.get(&it.path.display().to_string()), parts.get(&v.moment).copied());
+        match crate::xmp::write_sidecar(raw, &meta) {
+            Ok(_) => rep.written += 1,
+            Err(e) => rep.errors.push(format!("{e:#}")),
+        }
+    }
+    (p.on_step)(total, total, "Đang ghi XMP");
+    rep
+}
+
 /// Marker left in a copy folder so later scans of the source folder skip it.
 pub const COPY_MARKER: &str = ".sonvu-anh-chon";
 
@@ -305,7 +343,7 @@ pub fn gather_selected(source: &Path, items: &[Item], verdicts: &[Verdict], sub:
     anyhow::ensure!(!sub.is_empty() && !sub.contains("..") && !sub.contains(['/', '\\', ':']), "Tên thư mục không hợp lệ");
     let dir = source.join(sub);
     std::fs::create_dir_all(&dir)?;
-    let _ = std::fs::write(dir.join(COPY_MARKER), "Thư mục ảnh chọn do SonVu Raw Pick chép ra, không phân tích lại.\n");
+    let _ = std::fs::write(dir.join(COPY_MARKER), "Thư mục ảnh chọn do Son Vu Media chép ra, không phân tích lại.\n");
     let mut rep = GatherReport { dir: dir.clone(), ..Default::default() };
     let chosen: Vec<&Item> = items.iter().zip(verdicts).filter(|(it, v)| v.decision == Decision::Selected && !it.path.starts_with(&dir)).map(|(it, _)| it).collect();
     let total = chosen.len();
