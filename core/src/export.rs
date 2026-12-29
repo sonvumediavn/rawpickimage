@@ -620,6 +620,7 @@ mod tests {
             time: None,
             scene: Default::default(),
             key_people: vec![],
+            unsure: false,
         }
     }
 

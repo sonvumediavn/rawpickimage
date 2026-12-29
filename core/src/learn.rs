@@ -34,6 +34,12 @@ pub const MIN_SAMPLES: usize = 20;
 pub const MIN_PAIRS: usize = 15;
 /// Pairs taken from one series at most (a long burst must not drown the others).
 const RANK_PER_SERIES: usize = 12;
+/// Measured features plus the learned look, for [`Profile::rank`].
+pub const N_RANK: usize = N_FEAT + 1;
+/// Series are split into this many folds by name: the look learned on the others is tried on one.
+const RANK_FOLDS: usize = 5;
+/// Held-out pairs needed before their share right is trusted over the training share.
+const MIN_TEST_PAIRS: usize = 8;
 /// Each class needs at least this many examples.
 const MIN_CLASS: usize = 5;
 /// A photo Sơn decided by hand teaches more than one he let the AI decide.
@@ -256,6 +262,13 @@ pub struct Profile {
     pub rank_pairs: usize,
     #[serde(default, with = "nan_one")]
     pub rank_acc: f32,
+    /// Pairs held out to measure [`Profile::rank_acc`] (0: measured on the pairs it learned).
+    #[serde(default)]
+    pub rank_test: usize,
+    /// Direction in CLIP space from the frames Sơn drops to those he keeps in a series (empty
+    /// when the look does not help); weighted by the last entry of `rw`.
+    #[serde(default, with = "nan_vec", skip_serializing_if = "Vec::is_empty")]
+    pub rc: Vec<f32>,
     /// Settings the AI found by checking itself on the shows Sơn taught ([`crate::selftune`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tuned: Option<crate::selftune::Tuned>,
@@ -291,6 +304,10 @@ impl Profile {
             self.train();
         } else {
             self.build_bank();
+            // Learned before the look could help choose within a series.
+            if self.rank_pairs > 0 && self.rw.len() == N_FEAT {
+                self.train_rank();
+            }
         }
     }
 
@@ -580,6 +597,12 @@ impl Profile {
     /// Learn which frame of a series Sơn keeps. Every kept frame is compared with the dropped
     /// frames of the same shot (at least one of the two decided by him): what differs between
     /// them (head up or bowed, eyes, looking at the camera, mouth…) is what he chooses on.
+    ///
+    /// Besides the measured numbers, how the two frames look to CLIP is compared too: the
+    /// direction from dropped to kept frames in CLIP space carries what no rule measures (a
+    /// gesture, a pose, an expression he likes). That direction is learned on the other series
+    /// only (cross-fitted), and it is used only when it orders series it has never seen better
+    /// than the measured numbers alone; [`Profile::rank_acc`] is that held-out share.
     fn train_rank(&mut self) {
         let mut by: HashMap<&str, Vec<&Sample>> = HashMap::new();
         for s in &self.samples {
@@ -587,8 +610,12 @@ impl Profile {
                 by.entry(t.as_str()).or_default().push(s);
             }
         }
-        let mut diffs: Vec<[f32; N_FEAT]> = vec![];
-        for g in by.values() {
+        let mut tags: Vec<&str> = by.keys().copied().collect();
+        tags.sort_unstable();
+        let mut pairs: Vec<RankPair> = vec![];
+        for t in tags {
+            let g = &by[t];
+            let fold = (crc32fast::hash(t.as_bytes()) % RANK_FOLDS as u32) as usize;
             let mut n = 0;
             for k in g.iter().filter(|s| s.keep) {
                 for d in g.iter().filter(|s| !s.keep && (s.manual || k.manual)) {
@@ -602,50 +629,96 @@ impl Profile {
                             x[i] = 0.0;
                         }
                     }
-                    diffs.push(x);
+                    let c = (crate::clip::usable(&k.c) && crate::clip::usable(&d.c)).then(|| {
+                        let mut c = [0f32; crate::clip::DIM];
+                        for (j, v) in c.iter_mut().enumerate() {
+                            *v = (k.c[j] as f32 - d.c[j] as f32) / 127.0;
+                        }
+                        c
+                    });
+                    pairs.push(RankPair { x, c, fold });
                     n += 1;
                 }
             }
         }
-        self.rank_pairs = diffs.len();
-        if diffs.len() < MIN_PAIRS {
+        self.rank_pairs = pairs.len();
+        if pairs.len() < MIN_PAIRS {
             self.rw.clear();
             self.rscale.clear();
+            self.rc.clear();
             self.rank_acc = 0.0;
             return;
         }
-        let m = diffs.len() as f32;
-        let scale: Vec<f32> = (0..N_FEAT).map(|i| (diffs.iter().map(|d| d[i] * d[i]).sum::<f32>() / m).sqrt().max(1e-3)).collect();
-        let x: Vec<[f32; N_FEAT]> = diffs.iter().map(|d| std::array::from_fn(|i| d[i] / scale[i])).collect();
-        // Logistic on differences without a bias: P(kept frame beats dropped) = σ(w·Δ).
-        let mut w = [0f32; N_FEAT];
-        let (lr, l2) = (0.5f32, 0.02f32);
-        for _ in 0..500 {
-            let mut g = [0f32; N_FEAT];
-            for xi in &x {
-                let z: f32 = xi.iter().zip(&w).map(|(a, b)| a * b).sum();
-                let e = 1.0 / (1.0 + (-z).exp()) - 1.0;
-                for k in 0..N_FEAT {
-                    g[k] += e * xi[k];
-                }
+        // CLIP direction for each fold, learned without that fold's series.
+        let clip_pairs = pairs.iter().filter(|p| p.c.is_some()).count();
+        let use_clip = clip_pairs >= MIN_PAIRS;
+        let dirs: Vec<Option<Vec<f32>>> = (0..RANK_FOLDS).map(|f| if use_clip { clip_direction(pairs.iter().filter(|p| p.fold != f)) } else { None }).collect();
+        let crossed: Vec<f32> = pairs.iter().map(|p| match (&p.c, &dirs[p.fold]) {
+            (Some(c), Some(d)) => dot(c, d),
+            _ => 0.0,
+        }).collect();
+        let rows = |clip: bool, keep: &dyn Fn(usize) -> bool| -> Vec<[f32; N_RANK]> {
+            pairs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(i, p)| {
+                    let mut r = [0f32; N_RANK];
+                    r[..N_FEAT].copy_from_slice(&p.x);
+                    if clip {
+                        r[N_FEAT] = crossed[i];
+                    }
+                    r
+                })
+                .collect()
+        };
+        // Held out: series of fold 0 are never seen while training.
+        let test_n = pairs.iter().filter(|p| p.fold == 0).count();
+        let held = |clip: bool| -> Option<f32> {
+            if test_n < MIN_TEST_PAIRS || pairs.len() - test_n < MIN_PAIRS {
+                return None;
             }
-            for k in 0..N_FEAT {
-                w[k] -= lr * (g[k] / m + l2 * w[k]);
-            }
-        }
-        let right = x.iter().filter(|xi| xi.iter().zip(&w).map(|(a, b)| a * b).sum::<f32>() > 0.0).count();
-        self.rank_acc = right as f32 / m;
+            let train = rows(clip, &|i| pairs[i].fold != 0);
+            let test = rows(clip, &|i| pairs[i].fold == 0);
+            let (w, scale) = fit_rank(&train);
+            Some(test.iter().filter(|x| score(x, &w, &scale) > 0.0).count() as f32 / test.len() as f32)
+        };
+        let plain = held(false);
+        let with_clip = if use_clip { held(true) } else { None };
+        let clip = match (plain, with_clip) {
+            (Some(a), Some(b)) => b > a,
+            _ => false,
+        };
+        let all = rows(clip, &|_| true);
+        let (w, scale) = fit_rank(&all);
+        let trained = all.iter().filter(|x| score(x, &w, &scale) > 0.0).count() as f32 / all.len() as f32;
+        // The share it orders right on series it never saw, when there are enough to tell.
+        self.rank_acc = (if clip { with_clip } else { plain }).unwrap_or(trained);
+        self.rank_test = test_n;
         self.rw = w.to_vec();
-        self.rscale = scale;
+        self.rscale = scale.to_vec();
+        self.rc = if clip { clip_direction(pairs.iter()).unwrap_or_default() } else { vec![] };
     }
 
     /// How much Sơn would prefer this frame within its series, in log-odds: only differences
-    /// between frames of one shot mean anything. None until enough series are learned.
-    pub fn rank(&self, f: &[f32; N_FEAT]) -> Option<f32> {
-        if self.rw.len() != N_FEAT || self.rscale.len() != N_FEAT {
+    /// between frames of one shot mean anything. None until enough series are learned. `c` is
+    /// the frame's CLIP vector (empty if unknown).
+    pub fn rank(&self, f: &[f32; N_FEAT], c: &[i8]) -> Option<f32> {
+        let n = self.rw.len();
+        if !(n == N_FEAT || n == N_RANK) || self.rscale.len() != n {
             return None;
         }
-        Some((0..N_FEAT).filter(|&k| f[k].is_finite()).map(|k| f[k] / self.rscale[k] * self.rw[k]).sum())
+        let mut r: f32 = (0..N_FEAT).filter(|&k| f[k].is_finite()).map(|k| f[k] / self.rscale[k] * self.rw[k]).sum();
+        if n == N_RANK && self.rc.len() == crate::clip::DIM && crate::clip::usable(c) {
+            let look: f32 = self.rc.iter().zip(c).map(|(w, &v)| w * v as f32 / 127.0).sum();
+            r += look / self.rscale[N_FEAT] * self.rw[N_FEAT];
+        }
+        Some(r)
+    }
+
+    /// The learned look (CLIP) helps decide which frame of a series Sơn keeps.
+    pub fn rank_uses_look(&self) -> bool {
+        self.rw.len() == N_RANK && !self.rc.is_empty() && self.rw[N_FEAT] != 0.0
     }
 
     /// Choices Sơn made by hand.
@@ -697,7 +770,7 @@ impl Profile {
             .take(4)
             .map(|k| format!("{}: {}", FEATURE_NAMES[k], if self.w[k] > 0.0 { "càng cao càng hay được giữ" } else { "càng cao càng hay bị bỏ" }))
             .collect();
-        if self.rw.len() == N_FEAT {
+        if self.rw.len() >= N_FEAT {
             let mut r: Vec<usize> = (0..N_FEAT).collect();
             r.sort_by(|&a, &b| self.rw[b].abs().total_cmp(&self.rw[a].abs()));
             let top: Vec<String> = r
@@ -705,12 +778,9 @@ impl Profile {
                 .take(3)
                 .map(|k| format!("{} {}", FEATURE_NAMES[k].to_lowercase(), if self.rw[k] > 0.0 { "cao hơn" } else { "thấp hơn" }))
                 .collect();
-            out.push(format!(
-                "Trong một loạt ảnh cùng cảnh ({} cặp giữ/bỏ, đoán đúng {:.0}%), bạn hay chọn tấm có: {}",
-                self.rank_pairs,
-                self.rank_acc * 100.0,
-                top.join(", ")
-            ));
+            let look = if self.rank_uses_look() { ", và dáng, cử chỉ, nét mặt giống những tấm bạn đã giữ" } else { "" };
+            let how = if self.rank_test > 0 { format!("đoán đúng {:.0}% ở những loạt nó chưa học", self.rank_acc * 100.0) } else { format!("đoán đúng {:.0}%", self.rank_acc * 100.0) };
+            out.push(format!("Trong một loạt ảnh cùng cảnh ({} cặp giữ/bỏ, {how}), bạn hay chọn tấm có: {}{look}", self.rank_pairs, top.join(", ")));
         }
         let refs = self.reference_count();
         if refs > 0 {
@@ -721,6 +791,72 @@ impl Profile {
         }
         out
     }
+}
+
+/// Kept minus dropped frame of one series.
+struct RankPair {
+    x: [f32; N_FEAT],
+    c: Option<[f32; crate::clip::DIM]>,
+    fold: usize,
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Mean difference kept − dropped in CLIP space, each dimension divided by how much it varies
+/// (a diagonal discriminant: cheap enough to learn again on every click), unit length.
+fn clip_direction<'a>(pairs: impl Iterator<Item = &'a RankPair>) -> Option<Vec<f32>> {
+    let mut sum = vec![0f64; crate::clip::DIM];
+    let mut sq = vec![0f64; crate::clip::DIM];
+    let mut n = 0usize;
+    for c in pairs.filter_map(|p| p.c.as_ref()) {
+        for j in 0..crate::clip::DIM {
+            sum[j] += c[j] as f64;
+            sq[j] += (c[j] as f64) * (c[j] as f64);
+        }
+        n += 1;
+    }
+    if n < 5 {
+        return None;
+    }
+    let m = n as f64;
+    let mut d: Vec<f32> = (0..crate::clip::DIM).map(|j| (sum[j] / m / (sq[j] / m + 1e-4)) as f32).collect();
+    let len = dot(&d, &d).sqrt();
+    if !(len > 1e-6) {
+        return None;
+    }
+    for v in &mut d {
+        *v /= len;
+    }
+    Some(d)
+}
+
+/// Logistic on differences without a bias: P(kept frame beats dropped) = σ(w·Δ/scale).
+fn fit_rank(x: &[[f32; N_RANK]]) -> ([f32; N_RANK], [f32; N_RANK]) {
+    let m = x.len().max(1) as f32;
+    let scale: [f32; N_RANK] = std::array::from_fn(|i| (x.iter().map(|d| d[i] * d[i]).sum::<f32>() / m).sqrt().max(1e-3));
+    let xs: Vec<[f32; N_RANK]> = x.iter().map(|d| std::array::from_fn(|i| d[i] / scale[i])).collect();
+    let mut w = [0f32; N_RANK];
+    let (lr, l2) = (0.5f32, 0.02f32);
+    for _ in 0..500 {
+        let mut g = [0f32; N_RANK];
+        for xi in &xs {
+            let z: f32 = xi.iter().zip(&w).map(|(a, b)| a * b).sum();
+            let e = 1.0 / (1.0 + (-z).exp()) - 1.0;
+            for k in 0..N_RANK {
+                g[k] += e * xi[k];
+            }
+        }
+        for k in 0..N_RANK {
+            w[k] -= lr * (g[k] / m + l2 * w[k]);
+        }
+    }
+    (w, scale)
+}
+
+fn score(x: &[f32; N_RANK], w: &[f32; N_RANK], scale: &[f32; N_RANK]) -> f32 {
+    (0..N_RANK).map(|k| x[k] / scale[k] * w[k]).sum()
 }
 
 /// One computer's own choices for one profile, in the shared Google Drive folder.
@@ -937,6 +1073,55 @@ pub fn default_dir(base: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+
+    /// Frames of a series that measure the same: only how they look (a pose, a gesture) tells
+    /// the kept one from the dropped ones. The look must be learned, checked on series it never
+    /// saw, and order new frames.
+    #[test]
+    fn learns_the_look_he_keeps_within_a_series() {
+        let dim = crate::clip::DIM;
+        // A random-looking CLIP vector per frame, plus a hidden "gesture" direction he likes.
+        let noise = |seed: u32, j: usize| -> f32 { ((crc32fast::hash(&[seed.to_le_bytes(), (j as u32).to_le_bytes()].concat()) % 2001) as f32 / 1000.0 - 1.0) * 0.5 };
+        let liked = |j: usize| if j % 7 == 0 { 0.6 } else { 0.0 };
+        let vec_of = |seed: u32, like: bool| -> Vec<i8> {
+            let v: Vec<f32> = (0..dim).map(|j| noise(seed, j) + if like { liked(j) } else { 0.0 }).collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter().map(|x| (x / n * 127.0 * 8.0).clamp(-127.0, 127.0) as i8).collect()
+        };
+        let mut p = Profile::new("x");
+        let mut samples = vec![];
+        for n in 0..40u32 {
+            for k in 0..3u32 {
+                let keep = k == n % 3;
+                let c = vec_of(n * 10 + k, keep);
+                samples.push(Sample { name: format!("/show{}/s{n}-{k}.jpg", n % 4), f: NEUTRAL.to_vec(), keep, ai_keep: false, manual: true, e: vec![], c, origin: None, v: None, series: Some(format!("/show{}/s{n}-0.jpg", n % 4)), reference: false });
+            }
+        }
+        p.add(samples);
+        p.train();
+        assert!(p.rank_pairs >= 60, "{}", p.rank_pairs);
+        assert!(p.rank_uses_look(), "the look decides here");
+        assert!(p.rank_test >= MIN_TEST_PAIRS && p.rank_acc > 0.8, "held out {} pairs, {}", p.rank_test, p.rank_acc);
+        // New frames of one shot: the one with the gesture he likes ranks first.
+        let r: Vec<f32> = (0..3).map(|k| p.rank(&NEUTRAL, &vec_of(9000 + k, k == 1)).unwrap()).collect();
+        assert!(r[1] > r[0] && r[1] > r[2], "{r:?}");
+        // Without CLIP the measured numbers still rank (nothing to tell apart here).
+        assert!(p.rank(&NEUTRAL, &[]).is_some());
+        // Looks that mean nothing are not used.
+        let mut q = Profile::new("y");
+        let mut s2 = vec![];
+        for n in 0..40u32 {
+            for k in 0..3u32 {
+                let keep = k == n % 3;
+                let mut f = NEUTRAL.to_vec();
+                f[0] = if keep { 8.0 } else { 6.0 } + (n % 5) as f32 * 0.1;
+                s2.push(Sample { name: format!("/show{}/t{n}-{k}.jpg", n % 4), f, keep, ai_keep: false, manual: true, e: vec![], c: vec_of(n * 10 + k, false), origin: None, v: None, series: Some(format!("/show{}/t{n}-0.jpg", n % 4)), reference: false });
+            }
+        }
+        q.add(s2);
+        q.train();
+        assert!(q.rank_acc > 0.9, "{}", q.rank_acc);
+    }
     #[test]
     fn a_profile_with_unknown_values_reads_back() {
         let dir = tempfile::tempdir().unwrap();

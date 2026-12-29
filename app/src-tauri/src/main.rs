@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use rawpick_core::analyze::{Analyzer, Scores};
-use rawpick_core::cull::{self, Decision, Settings, Summary, Verdict};
+use rawpick_core::cull::{self, Decision, Reason, Settings, Summary, Verdict};
 use rawpick_core::export::{ExportOptions, ExportReport};
 use rawpick_core::ingest::{self, CopyReport};
 use rawpick_core::learn::{self, Store};
@@ -1064,12 +1064,56 @@ fn op_set_decisions(app: &Arc<App>, id: u32, idxs: &[usize], decision: Option<De
                         }
                         app.save_eyes(&book);
                     }
-                    samples.push(learn::Sample::new(key, a, d.keep(), v.ai_decision.keep(), true));
+                    let mut x = learn::Sample::new(key, a, d.keep(), v.ai_decision.keep(), true);
+                    x.series = pipeline::series_tag(&s.items, &s.verdicts, idx);
+                    samples.push(x);
                 }
             }
             None => {
                 s.overrides.remove(&key);
             }
+        }
+    }
+    let mut profile = None;
+    if !samples.is_empty() {
+        let store = app.store();
+        let mut p = store.load(&s.prefs.profile);
+        p.add(samples);
+        p.train();
+        if let Ok(false) = store.save_quick(&p) {
+            app.share_due.lock().unwrap().insert(s.prefs.profile.clone());
+        }
+        profile = Some(app.profile_view(&s.prefs.profile));
+    }
+    app.recull(s);
+    let v = VerdictsView { verdicts: s.verdicts.clone(), summary: cull::summarize(&s.verdicts), profile };
+    app.save_sessions(&map);
+    Ok(v)
+}
+
+/// Sơn went through one group of photos («Duyệt theo nhóm»): `keep` are the frames he keeps, the
+/// other frames of `idxs` go out. Every frame becomes his own choice, tagged as one series when
+/// they are frames of one shot, so the AI learns which frame he prefers and why (look, pose,
+/// expression), also when he simply agreed with it.
+fn op_decide_group(app: &Arc<App>, id: u32, idxs: &[usize], keep: &[usize]) -> Result<VerdictsView, String> {
+    let mut map = app.sessions.lock().unwrap();
+    let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
+    if idxs.iter().any(|&i| i >= s.items.len()) || keep.iter().any(|k| !idxs.contains(k)) {
+        return Err("Sai ảnh".into());
+    }
+    // Frames of one shot share the series' tag; loose photos of one moment teach keep/drop only.
+    let tags: Vec<Option<String>> = idxs.iter().map(|&i| pipeline::series_tag(&s.items, &s.verdicts, i)).collect();
+    let one_shot = tags.first().is_some_and(|t| t.is_some() && tags.iter().all(|x| x == t));
+    let mut samples = vec![];
+    for (n, &idx) in idxs.iter().enumerate() {
+        let kept = keep.contains(&idx);
+        let d = if kept { Decision::Selected } else { Decision::Rejected(if one_shot { Reason::Duplicate } else { Reason::LowScore }) };
+        let key = s.items[idx].path.display().to_string();
+        s.overrides.insert(key.clone(), d);
+        if let (Some(a), Some(v)) = (s.items[idx].analysis.as_ref(), s.verdicts.get(idx)) {
+            let mut x = learn::Sample::new(key, a, kept, v.ai_decision.keep(), true);
+            x.series = tags[n].clone().filter(|_| one_shot);
+            samples.push(x);
         }
     }
     let mut profile = None;
@@ -2627,6 +2671,8 @@ struct Args {
     min_stars: Option<u8>,
     person: Option<u32>,
     idxs: Option<Vec<usize>>,
+    /// With `decide_group`: the frames of the group Sơn keeps.
+    keep: Option<Vec<usize>>,
     /// Folders and single photos to open in a session.
     sources: Option<Vec<String>>,
     /// With `sources`: add them to what the session holds instead of replacing it.
@@ -2689,6 +2735,7 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "analyze" => json(op_analyze(app, need(a.id, "id")?, a.source, a.sources, a.add)?),
         "set_decision" => json(op_set_decision(app, need(a.id, "id")?, need(a.idx, "idx")?, a.decision)?),
         "set_decisions" => json(op_set_decisions(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, a.decision)?),
+        "decide_group" => json(op_decide_group(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, &a.keep.unwrap_or_default())?),
         "set_rating" => json(op_set_rating(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, a.stars, a.label)?),
         "write_xmp" => json(op_write_xmp(app, need(a.id, "id")?)?),
         "train" => json(op_train(app, need(a.id, "id")?)?),

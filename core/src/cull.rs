@@ -206,6 +206,9 @@ pub struct Verdict {
     /// Key people Sơn marked who are in this photo.
     #[serde(default)]
     pub key_people: Vec<u32>,
+    /// Best frame of its series, but the next one is about as good: worth a look by Sơn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 fn r1(v: f32) -> f32 {
@@ -336,7 +339,7 @@ impl Learned {
             .map(|a| match (a, profile) {
                 (Some(a), Some(p)) => {
                     let f = learn::features(a);
-                    (p.predict_with(&f, &a.embed, &a.clip), p.rank(&f))
+                    (p.predict_with(&f, &a.embed, &a.clip), p.rank(&f, &a.clip))
                 }
                 _ => (None, None),
             })
@@ -566,6 +569,7 @@ fn cull_rules(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profil
                     time: None,
                     scene: Default::default(),
                     key_people: vec![],
+                    unsure: false,
                 };
             };
             let (rule, mut notes) = rule_score_in(a, &s.weights, fix, &norm);
@@ -612,6 +616,7 @@ fn cull_rules(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profil
                 time: a.time.map(|t| t + offset),
                 scene: crate::scene::classify(a),
                 key_people,
+                unsure: false,
             }
         })
         .collect();
@@ -915,6 +920,8 @@ const SAME_SHOT: f32 = 0.86;
 const SAME_SHOT_UNTIMED: f32 = 0.94;
 /// Frames this close (seconds) are one press of the shutter, people moving or not.
 const BURST_GAP: f64 = 2.0;
+/// Best and second frame of a series closer than this (score points): «AI chưa chắc».
+const UNSURE_GAP: f32 = 0.3;
 /// Frames this close (seconds) come from one press of the shutter.
 const ONE_PRESS: f64 = 1.0;
 const SAME_SHOT_BURST: f32 = 0.78;
@@ -1100,6 +1107,12 @@ fn dedupe(items: &[Option<&Analysis>], out: &mut [Verdict], order: &[usize], s: 
         let key: HashMap<usize, f32> = g.iter().map(|&i| (i, frame_rank(items[i], &out[i], s, rank[i], rank_gain))).collect();
         ranked.sort_by(|&x, &y| key[&y].total_cmp(&key[&x]).then(x.cmp(&y)));
         let best = ranked[0];
+        // Two usable frames almost level: the AI should not pretend to know which one he wants.
+        if let [a, b, ..] = ranked[..] {
+            if key[&a] >= 100.0 && key[&b] >= 100.0 && key[&a] - key[&b] < UNSURE_GAP {
+                out[best].unsure = true;
+            }
+        }
         // The rules picked another frame of this shot, but Sơn's way of choosing prefers this one.
         if rank[best].is_some() && out[best].decision == Decision::Review && !items[best].is_some_and(|a| flagged(a, s)) && g.iter().any(|&i| out[i].decision == Decision::Selected) {
             out[best].decision = Decision::Selected;
@@ -2302,7 +2315,7 @@ mod tests {
         s.options.story = false;
         let pick = |v: Vec<Verdict>| v.iter().filter(|x| x.decision == Decision::Selected).map(|x| x.idx).collect::<Vec<usize>>();
         assert_ne!(pick(cull(&refs, &s, None)), vec![1], "the rules alone prefer a bowed frame");
-        let r: Vec<f32> = g.iter().map(|a| p.rank(&learn::features(a)).unwrap()).collect();
+        let r: Vec<f32> = g.iter().map(|a| p.rank(&learn::features(a), &a.clip).unwrap()).collect();
         assert!(r[1] > r[0] + 1.0 && r[1] > r[2] + 1.0, "{r:?}");
         let v = cull(&refs, &s, Some(&p));
         assert_eq!(pick(v.clone()), vec![1], "{:?}", v.iter().map(|x| (x.decision, x.score, x.notes.clone())).collect::<Vec<_>>());

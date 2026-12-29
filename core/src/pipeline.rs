@@ -264,10 +264,18 @@ pub fn training_samples(items: &[Item], verdicts: &[Verdict]) -> Vec<Sample> {
             let a = it.analysis.as_ref()?;
             let mut x = Sample::new(it.path.display().to_string(), a, v.decision.keep(), v.ai_decision.keep(), v.overridden);
             // Frames of one shot: which one Sơn kept teaches the AI how he chooses in a burst.
-            x.series = v.series.and_then(|b| items.get(b)).map(|b| b.path.display().to_string());
+            x.series = series_tag(items, verdicts, v.idx);
             Some(x)
         })
         .collect()
+}
+
+/// Name shared by the frames of one series in the learned samples: the path of its first frame
+/// (the best frame changes as Sơn chooses; the first one does not).
+pub fn series_tag(items: &[Item], verdicts: &[Verdict], idx: usize) -> Option<String> {
+    let b = verdicts.get(idx)?.series?;
+    let first = verdicts.iter().filter(|x| x.series == Some(b)).map(|x| x.idx).min()?;
+    items.get(first).map(|it| it.path.display().to_string())
 }
 
 pub fn export_all(_source: &Path, items: &[Item], verdicts: &[Verdict], marks: &HashMap<String, crate::xmp::Mark>, out_dir: &Path, opts: &ExportOptions, p: &Progress) -> Result<ExportReport> {

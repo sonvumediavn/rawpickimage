@@ -180,6 +180,7 @@
           <button data-t="rejected">Bị loại</button>
           <button data-t="stars" title="Ảnh bạn gắn sao (rating 1–5) hoặc khóa bảo vệ trên máy ảnh">★ Gắn sao</button>
         </div>
+        <button class="btn primary" id="btnGroups" title="Đi lần lượt từng nhóm ảnh gần giống nhau, tấm AI thích nhất đã được chọn sẵn: Enter là đồng ý, phím số để đổi tấm (phím B)">Duyệt theo nhóm <kbd>B</kbd></button>
         <div class="tools">
           <label class="chk aisw" title="Tắt: AI vẫn chấm điểm và ghi chú từng ảnh nhưng không chọn sẵn ảnh nào, bạn tự chọn"><input type="checkbox" id="optAiPick"> AI tự chọn</label>
           <label class="chk aisw" id="starWrap" hidden title="Ảnh bạn gắn sao (hoặc khóa bảo vệ) ngay trên máy ảnh">★
@@ -267,6 +268,23 @@
     <button class="btn sm" id="cmpClose" aria-label="Đóng">✕</button>
   </div>
   <div class="cmpgrid" id="cmpGrid"></div>
+</div>
+
+<div class="compare grouprev" id="groupRev" hidden role="dialog" aria-modal="true" aria-label="Duyệt theo nhóm">
+  <div class="cmphead">
+    <b id="grTitle">Duyệt theo nhóm</b>
+    <span class="note" id="grHint"></span>
+    <span class="grhits" id="grHits"></span>
+    <button class="btn sm" id="grClose" aria-label="Đóng">✕</button>
+  </div>
+  <div class="grbig"><img id="grImg" alt="" draggable="false"><div class="grinfo" id="grInfo"></div></div>
+  <div class="grstrip" id="grStrip"></div>
+  <div class="grbar">
+    <button class="btn sm" id="grPrev" title="Nhóm trước (Backspace)">← Nhóm trước</button>
+    <button class="btn sm" id="grNone" title="Không giữ tấm nào của nhóm này (phím X)">Bỏ cả nhóm <kbd>X</kbd></button>
+    <button class="btn primary" id="grOk" title="Giữ đúng các tấm đang chọn, sang nhóm sau (Enter)">Đồng ý, nhóm sau <kbd>Enter</kbd></button>
+    <button class="btn sm" id="grSkip" title="Để nhóm này lại, sang nhóm sau mà không đổi gì (Tab)">Để sau <kbd>Tab</kbd></button>
+  </div>
 </div>
 
 <div class="detail" id="detail" hidden role="dialog" aria-modal="true">

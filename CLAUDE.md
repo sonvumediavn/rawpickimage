@@ -95,6 +95,15 @@ tinh chỉnh độ khắt khe theo lịch sử chọn/xoá.
 
 Hiện trạng: «Chế độ sự kiện trực tiếp» theo dõi thư mục (dùng được cho tethering); học gu (`learn.rs`,
 `selftune.rs`) đã có. Cảnh báo trước khi xuất: thêm 2026-12-12.
+Thêm 2026-12-30 («Duyệt theo nhóm», anh Sơn chọn sau khi thấy sửa AI lâu hơn tự chọn):
+- Nút «Duyệt theo nhóm» (phím B, `openGroups` trong app.js): đi từng nhóm, ảnh lỗi chắc chắn (trừ trùng, điểm thấp, đủ ảnh)
+  không hiện. Nhóm = loạt cùng cảnh (`Verdict.series`) hoặc tối đa 6 ảnh lẻ cùng khoảnh khắc. Enter đồng ý, số 1–9 chọn tấm
+  (loạt) hoặc bật/tắt (ảnh lẻ), Shift+số giữ thêm, X bỏ cả nhóm, Tab để sau. Lệnh `decide_group` ghi mọi tấm của nhóm là
+  lựa chọn tay, gắn nhãn loạt (`pipeline::series_tag` = đường dẫn tấm đầu loạt), nên đồng ý cũng dạy AI.
+- «AI đoán trúng x/y nhóm gần đây»: so tấm AI chọn trước khi anh đổi với tấm anh giữ, chỉ loạt, lưu `localStorage` theo phiên.
+- `Verdict.unsure`: hai tấm dùng được đầu loạt cách nhau < 0,3 điểm → «AI chưa chắc».
+- `learn::train_rank` học thêm hướng CLIP (dáng, cử chỉ, nét mặt) từ tấm bỏ sang tấm giữ trong loạt (phân biệt chéo theo
+  5 phần loạt), chỉ dùng khi xếp đúng hơn trên loạt chưa học; `rank_acc` là tỷ lệ đúng trên loạt giữ lại (`rank_test` cặp).
 
 ## Phase 4: RAW Develop & AI Editing Engine
 

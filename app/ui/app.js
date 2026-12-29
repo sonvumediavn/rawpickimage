@@ -1198,7 +1198,7 @@ function wireResults() {
   };
   // Grid keys: Ctrl+A ticks every photo on screen (not the page text), P/X/U act on the ticked ones.
   document.addEventListener("keydown", (e) => {
-    if (!$("detail").hidden || !$("compare").hidden || $("results").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden]), .busy:not([hidden])")) return;
+    if (!$("detail").hidden || !$("compare").hidden || !$("groupRev").hidden || $("results").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden]), .busy:not([hidden])")) return;
     if (!$("chat").hidden && $("chat").contains(e.target)) return;
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === "a") { e.preventDefault(); tickAll(true); return; }
@@ -2681,6 +2681,7 @@ function wireGpu() {
   wireDetail();
   wireZoom();
   wirePro();
+  wireGroups();
   wireChat();
   wireWeb();
   wireGpu();
@@ -2995,4 +2996,194 @@ function wirePro() {
     e.stopPropagation();
     renderCompareInfo();
   }, true);
+}
+
+// ---------------------------------------------------------------- group review («Duyệt theo nhóm»)
+
+/**
+ * Sơn goes through the show one group at a time: frames of one shot (a burst, a group photo
+ * taken again), or a few loose photos of one moment. Photos with a clear fault stay in «Bị loại»
+ * and are not shown. The AI's picks are already ticked: Enter agrees, a number picks another
+ * frame. Every group he goes through teaches the AI how he chooses (decide_group), and the
+ * share of groups where its pick was already his is shown («AI đoán trúng»).
+ */
+const gr = { groups: [], at: 0, keep: new Set(), focus: 0, hist: [] };
+/** Faults the AI is sure of: not worth his time. Duplicates, low scores, «enough» are shown. */
+const GR_SOFT = new Set(["duplicate", "low-score", "enough", "not-starred"]);
+const GR_LOOSE = 6;
+
+function grIsFault(v) {
+  return !v.overridden && v.decision.kind === "rejected" && !GR_SOFT.has(v.decision.reason);
+}
+
+function grBuild() {
+  const vs = st.verdicts.filter((v) => st.session.photos[v.idx] && !st.session.photos[v.idx].error);
+  const byTime = [...vs].sort((a, b) => (a.time ?? 0) - (b.time ?? 0) || a.idx - b.idx);
+  const series = new Map();
+  for (const v of byTime) if (v.series != null) { if (!series.has(v.series)) series.set(v.series, []); series.get(v.series).push(v.idx); }
+  const groups = [];
+  const seen = new Set();
+  let loose = null;
+  const flush = () => { if (loose && loose.idxs.length) groups.push(loose); loose = null; };
+  for (const v of byTime) {
+    if (seen.has(v.idx)) continue;
+    const members = v.series != null && series.get(v.series).length > 1 ? series.get(v.series) : null;
+    if (members) {
+      flush();
+      members.forEach((i) => seen.add(i));
+      const idxs = members.filter((i) => !grIsFault(st.verdicts[i]));
+      if (idxs.length) groups.push({ shot: true, idxs, key: `s${Math.min(...members)}` });
+      continue;
+    }
+    seen.add(v.idx);
+    if (grIsFault(v)) continue;
+    if (!loose || loose.moment !== v.moment || loose.idxs.length >= GR_LOOSE) { flush(); loose = { shot: false, idxs: [], moment: v.moment, key: "" }; }
+    loose.idxs.push(v.idx);
+    loose.key = `l${loose.idxs[0]}`;
+  }
+  flush();
+  return groups;
+}
+
+function grDone(g) {
+  return g.idxs.every((i) => st.verdicts[i].overridden);
+}
+
+function grHitsKey() { return `grHits:${st.sid}`; }
+function grHitsLoad() { try { return JSON.parse(localStorage.getItem(grHitsKey()) || "{}"); } catch (e) { return {}; } }
+function grHitsSave(h) { try { localStorage.setItem(grHitsKey(), JSON.stringify(h)); } catch (e) { /* storage off */ } }
+
+function openGroups() {
+  if (!st.session || !st.verdicts.length) return toast("Mở một show đã phân tích xong trước.");
+  gr.groups = grBuild();
+  if (!gr.groups.length) return toast("Không còn nhóm nào để duyệt: mọi ảnh đều bị loại vì lỗi rõ ràng.");
+  const first = gr.groups.findIndex((g) => !grDone(g));
+  gr.hist = [];
+  $("groupRev").hidden = false;
+  grShow(first >= 0 ? first : 0);
+}
+
+function closeGroups() {
+  $("groupRev").hidden = true;
+  $("grStrip").innerHTML = "";
+  renderGrid();
+}
+
+function grShow(at) {
+  gr.at = Math.max(0, Math.min(at, gr.groups.length - 1));
+  const g = gr.groups[gr.at];
+  gr.keep = new Set(g.idxs.filter((i) => st.verdicts[i].decision.kind === "selected"));
+  // The AI's own pick, before Sơn changes anything (what «đoán trúng» is measured on).
+  g.ai = new Set(g.idxs.filter((i) => st.verdicts[i].ai_decision.kind === "selected"));
+  const best = g.idxs.findIndex((i) => gr.keep.has(i));
+  gr.focus = best >= 0 ? best : 0;
+  $("grStrip").innerHTML = g.idxs.map((i, k) => {
+    const p = st.session.photos[i], v = st.verdicts[i];
+    return `<div class="grtile" data-k="${k}"><img alt="" src="${p.thumb ? fileSrc(p.thumb) : ""}" draggable="false"><span class="n">${k < 9 ? k + 1 : ""}</span>${g.ai.has(i) ? `<span class="ai" title="AI chọn tấm này">AI</span>` : ""}<span class="sc">${v.score.toFixed(1)}</span></div>`;
+  }).join("");
+  [...$("grStrip").children].forEach((t) => {
+    const k = +t.dataset.k;
+    t.onclick = (e) => { grPick(k, e.shiftKey || e.ctrlKey || e.metaKey); };
+    t.onmouseenter = () => { gr.focus = k; grRender(); };
+  });
+  // The next groups' frames, so Enter shows the next one at once.
+  for (const n of [1, 2]) for (const i of (gr.groups[gr.at + n] || { idxs: [] }).idxs.slice(0, 4)) bigPreview(i, false);
+  grRender();
+}
+
+function grRender() {
+  const g = gr.groups[gr.at];
+  const done = gr.groups.filter(grDone).length;
+  const unsure = g.idxs.some((i) => st.verdicts[i].unsure);
+  $("grTitle").innerHTML = `Nhóm ${gr.at + 1}/${gr.groups.length} · ${g.shot ? `loạt ${g.idxs.length} tấm cùng cảnh` : `${g.idxs.length} ảnh cùng khoảnh khắc`}${unsure ? ` · <span class="unsure" title="Hai tấm đầu nhóm gần bằng điểm nhau: AI không chắc bạn thích tấm nào">AI chưa chắc</span>` : ""} <span class="note">(đã duyệt ${done})</span>`;
+  $("grHint").textContent = g.shot
+    ? "Enter: đồng ý. Phím số: chọn tấm đó thay. Shift+số: giữ thêm tấm. X: bỏ cả nhóm."
+    : "Enter: đồng ý. Phím số: bật/tắt giữ tấm đó. X: bỏ cả nhóm.";
+  const h = Object.values(grHitsLoad()).slice(-40);
+  $("grHits").textContent = h.length >= 5 ? `AI đoán trúng tấm bạn chọn ở ${h.filter(Boolean).length}/${h.length} nhóm gần đây` : "";
+  [...$("grStrip").children].forEach((t, k) => {
+    t.classList.toggle("keep", gr.keep.has(g.idxs[k]));
+    t.classList.toggle("focus", k === gr.focus);
+  });
+  const i = g.idxs[gr.focus], v = st.verdicts[i], p = st.session.photos[i];
+  const img = $("grImg");
+  if (p.thumb && img.dataset.i !== String(i)) img.src = fileSrc(p.thumb);
+  img.dataset.i = String(i);
+  bigPreview(i, true).then((url) => { if (img.dataset.i === String(i)) img.src = url; }).catch(() => {});
+  $("grInfo").innerHTML = `<b>${esc(p.name || "")}</b> · ${v.score.toFixed(1)} điểm${gr.keep.has(i) ? " · <b>giữ</b>" : ""}${v.notes.length ? "<br>" + v.notes.slice(0, 3).map(esc).join("<br>") : ""}`;
+}
+
+function grPick(k, add) {
+  const g = gr.groups[gr.at], i = g.idxs[k];
+  if (i == null) return;
+  gr.focus = k;
+  if (g.shot && !add) gr.keep = new Set([i]);
+  else if (gr.keep.has(i)) gr.keep.delete(i);
+  else gr.keep.add(i);
+  grRender();
+}
+
+async function grCommit() {
+  const g = gr.groups[gr.at];
+  const keep = [...gr.keep];
+  // Hit = the AI had already ticked exactly what he keeps (frames of one shot only: loose
+  // photos are not a choice between frames).
+  if (g.shot && !grDone(g)) {
+    const h = grHitsLoad();
+    delete h[g.key];
+    h[g.key] = keep.length === g.ai.size && keep.every((i) => g.ai.has(i));
+    grHitsSave(h);
+  }
+  try {
+    applyVerdicts(await invoke("decide_group", { id: st.sid, idxs: g.idxs, keep }));
+  } catch (e) {
+    return toast(esc(String(e)));
+  }
+  grNext();
+}
+
+function grNext() {
+  gr.hist.push(gr.at);
+  // Groups are rebuilt from the new verdicts only when he opens the review again, so the
+  // order he is walking stays the same.
+  const next = gr.groups.findIndex((g, n) => n > gr.at && !grDone(g));
+  if (next < 0 && gr.at + 1 >= gr.groups.length) {
+    closeGroups();
+    return toast(`Đã duyệt hết ${gr.groups.length} nhóm. Ảnh đã chọn nằm ở tab «Đã chọn».`);
+  }
+  grShow(next >= 0 ? next : gr.at + 1);
+}
+
+function wireGroups() {
+  $("btnGroups").onclick = openGroups;
+  $("grClose").onclick = closeGroups;
+  $("grOk").onclick = grCommit;
+  $("grNone").onclick = () => { gr.keep.clear(); grCommit(); };
+  $("grSkip").onclick = () => grShow(gr.at + 1);
+  $("grPrev").onclick = () => grShow(gr.hist.length ? gr.hist.pop() : gr.at - 1);
+  document.addEventListener("keydown", (e) => {
+    if ($("groupRev").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden])")) return;
+    if (!$("compare").hidden) return;
+    const k = e.key.toLowerCase();
+    const g = gr.groups[gr.at];
+    if (k === "escape") closeGroups();
+    else if (k === "enter" || k === " ") grCommit();
+    else if (k === "x") { gr.keep.clear(); grCommit(); }
+    else if (k === "tab") grShow(gr.at + 1);
+    else if (k === "backspace") $("grPrev").click();
+    else if (k === "arrowright") { gr.focus = Math.min(gr.focus + 1, g.idxs.length - 1); grRender(); }
+    else if (k === "arrowleft") { gr.focus = Math.max(gr.focus - 1, 0); grRender(); }
+    else if (k === "p") grPick(gr.focus, true);
+    else if (k === "c") openCompare(g.idxs.slice(Math.max(0, gr.focus - 1), Math.max(0, gr.focus - 1) + 4));
+    else if (/^digit[1-9]$/.test(e.code)) grPick(+e.code.slice(5) - 1, e.shiftKey);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key.toLowerCase() !== "b" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!$("groupRev").hidden || !$("detail").hidden || !$("compare").hidden || $("results").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden]), .busy:not([hidden])")) return;
+    e.preventDefault();
+    openGroups();
+  });
 }
