@@ -55,17 +55,22 @@ pub fn decode_full(path: &Path) -> Result<RgbImage> {
     Ok(p.rgb)
 }
 
-/// Encode a picture.
-pub fn encode(img: &RgbImage, fmt: Format, quality: u8) -> Result<Vec<u8>> {
-    let mut out = vec![];
-    match fmt {
-        Format::Keep => bail!("không có định dạng để chuyển"),
-        Format::Jpeg => return crate::metrics::encode_jpeg(img, quality.clamp(30, 100)),
-        Format::Png => img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?,
-        Format::Tiff => img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Tiff)?,
-        Format::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut out).encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)?,
+/// Encode a picture, with the EXIF `tags` (when given) and the sRGB profile.
+pub fn encode(img: &RgbImage, fmt: Format, quality: u8, tags: Option<&crate::exif::RawIfds>) -> Result<Vec<u8>> {
+    encode_px(crate::meta::Pixels::Rgb(img), fmt, quality, tags)
+}
+
+/// The same for RGB or RGBA pixels (a JPEG has no transparency: ask for another format).
+pub fn encode_px(px: crate::meta::Pixels, fmt: Format, quality: u8, tags: Option<&crate::exif::RawIfds>) -> Result<Vec<u8>> {
+    use crate::meta::{self, Pixels};
+    match (fmt, px) {
+        (Format::Keep, _) => bail!("không có định dạng để chuyển"),
+        (Format::Jpeg, Pixels::Rgb(img)) => meta::jpeg(img, quality.clamp(30, 100), tags),
+        (Format::Jpeg, Pixels::Rgba(_)) => bail!("JPG không giữ được nền trong suốt"),
+        (Format::Png, px) => meta::png(px, tags),
+        (Format::Tiff, px) => meta::tiff(px, tags),
+        (Format::Webp, px) => meta::webp(px, tags),
     }
-    Ok(out)
 }
 
 /// Cut a crop (fractions of the upright picture: x, y, width, height) out of `img`.
@@ -105,7 +110,9 @@ pub fn convert_file(src: &Path, folder: &Path, fmt: Format, quality: u8, crop: O
     if let Some(r) = crop {
         img = apply_crop(&img, r);
     }
-    let bytes = encode(&img, fmt, quality)?;
+    // The camera's EXIF (when it was taken, camera, lens…) goes with it.
+    let tags = crate::meta::exported(src, img.width(), img.height());
+    let bytes = encode(&img, fmt, quality, tags.as_ref())?;
     let dst = free_path(folder, &stem, fmt.ext(), used);
     let tmp = dst.with_extension(format!("{}.tmp", fmt.ext()));
     std::fs::write(&tmp, &bytes).with_context(|| format!("ghi {}", dst.display()))?;

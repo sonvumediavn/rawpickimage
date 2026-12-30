@@ -142,7 +142,7 @@ fn main() -> anyhow::Result<()> {
             }
             if !dry_run {
                 let out = out.unwrap_or_else(|| export::default_out_dir(&dir));
-                let rep = pipeline::export_all(&dir, &items, &verdicts, &out, &ExportOptions::default(), &p)?;
+                let rep = pipeline::export_all(&dir, &items, &verdicts, &Default::default(), &out, &ExportOptions::default(), &p)?;
                 eprintln!();
                 eprintln!("Đã xuất vào {} ({} file, {} lỗi)", rep.out_dir.display(), rep.copied, rep.errors.len());
             }

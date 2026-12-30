@@ -89,7 +89,7 @@ pub fn decode_yunet(heads: &[Head], size: usize, thr: f32) -> Vec<RawFace> {
 
 #[cfg(feature = "faces")]
 pub struct FaceDetector {
-    model: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    model: std::sync::Arc<crate::infer::Net>,
     size: usize,
 }
 
@@ -98,13 +98,8 @@ impl FaceDetector {
     pub const INPUT: usize = 640;
 
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        use tract_onnx::prelude::*;
         let s = Self::INPUT;
-        let model = tract_onnx::onnx()
-            .model_for_path(path)?
-            .with_input_fact(0, f32::fact([1, 3, s, s]).into())?
-            .into_optimized()?
-            .into_runnable()?;
+        let model = std::sync::Arc::new(crate::infer::Net::load(path, &[1, 3, s, s], crate::infer::Use::Shared)?);
         Ok(Self { model, size: s })
     }
 
@@ -125,7 +120,7 @@ impl FaceDetector {
             }
         })
         .into();
-        let outs = self.model.run(tvec!(input.into()))?;
+        let outs = self.model.run(tvec!(input))?;
         let views: Vec<(usize, Vec<f32>)> = outs
             .iter()
             .filter_map(|t| {

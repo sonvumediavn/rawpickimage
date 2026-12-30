@@ -122,7 +122,9 @@ pub fn post(shots: &[Shot], dir: &Path, opts: &PostOptions, progress: &(dyn Fn(u
             }
             let r = (|| -> Result<u64> {
                 let img = prepare(src, s.crop, opts)?;
-                let bytes = crate::metrics::encode_jpeg(&img, opts.quality.clamp(60, 100))?;
+                // The sRGB profile, no EXIF: a public post should not tell where it was taken
+                // or the camera's serial number (Facebook drops EXIF anyway).
+                let bytes = crate::meta::jpeg(&img, opts.quality.clamp(60, 100), None)?;
                 let tmp = dst.with_extension("jpg.tmp");
                 std::fs::write(&tmp, &bytes).with_context(|| format!("ghi {}", dst.display()))?;
                 std::fs::rename(&tmp, dst)?;

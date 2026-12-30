@@ -3,7 +3,7 @@
 //! and from anywhere through a Cloudflare tunnel. Photos never leave the computer; the browser
 //! only gets thumbnails and previews. Every request except the login page needs the password.
 
-use crate::{dispatch, App};
+use crate::{dispatch, dispatch_bin, App};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,6 +20,7 @@ const STYLE: &str = include_str!("../../ui/style.css");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const WEB_JS: &str = include_str!("../../ui/web.js");
 const RETOUCH_JS: &str = include_str!("../../ui/retouch.js");
+const GPU_JS: &str = include_str!("../../ui/gpu.js");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -639,6 +640,7 @@ fn handle(app: &Arc<App>, mut req: Request) {
             "/style.css" => Some((STYLE.to_string(), "text/css; charset=utf-8")),
             "/app.js" => Some((APP_JS.to_string(), "text/javascript; charset=utf-8")),
             "/retouch.js" => Some((RETOUCH_JS.to_string(), "text/javascript; charset=utf-8")),
+            "/gpu.js" => Some((GPU_JS.to_string(), "text/javascript; charset=utf-8")),
             "/web.js" => Some((WEB_JS.to_string(), "text/javascript; charset=utf-8")),
             _ => None,
         };
@@ -709,6 +711,21 @@ fn handle(app: &Arc<App>, mut req: Request) {
         }
         (Method::Get, "/api/events") => events(app, req),
         (Method::Get, "/file") => file(app, req, &url),
+        (Method::Post, p) if p.starts_with("/api/bin/") => {
+            let cmd = p.trim_start_matches("/api/bin/").to_string();
+            let mut body = Vec::new();
+            if req.as_reader().take(1 << 20).read_to_end(&mut body).is_err() {
+                return send_err(req, 400, "Không đọc được yêu cầu");
+            }
+            let args: serde_json::Value = if body.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null) };
+            match dispatch_bin(app, &cmd, args) {
+                Ok(bytes) => {
+                    let r = Response::from_data(bytes).with_header(hdr("Content-Type", "application/octet-stream"));
+                    let _ = req.respond(security_headers(r));
+                }
+                Err(e) => send_err(req, 400, &e),
+            }
+        }
         (Method::Post, p) if p.starts_with("/api/") => {
             let cmd = p.trim_start_matches("/api/").to_string();
             // The web page can't change its own access (that stays in the window).

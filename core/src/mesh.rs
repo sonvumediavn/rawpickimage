@@ -41,7 +41,7 @@ pub struct Shape {
 
 #[cfg(feature = "faces")]
 pub struct MeshModel {
-    mesh: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    mesh: std::sync::Arc<crate::infer::Net>,
     blend: std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
 }
 
@@ -49,7 +49,7 @@ pub struct MeshModel {
 impl MeshModel {
     pub fn load(dir: &std::path::Path) -> anyhow::Result<Self> {
         use tract_onnx::prelude::*;
-        let mesh = tract_onnx::onnx().model_for_path(dir.join(MODEL))?.with_input_fact(0, f32::fact([1, SIDE, SIDE, 3]).into())?.into_optimized()?.into_runnable()?;
+        let mesh = std::sync::Arc::new(crate::infer::Net::load(&dir.join(MODEL), &[1, SIDE, SIDE, 3], crate::infer::Use::Shared)?);
         let blend = tract_onnx::onnx().model_for_path(dir.join(BLEND))?.with_input_fact(0, f32::fact([1, 146, 2]).into())?.into_optimized()?.into_runnable()?;
         Ok(Self { mesh, blend })
     }
@@ -83,7 +83,7 @@ impl MeshModel {
             (top * (1.0 - ay) + bot * ay) / 255.0
         })
         .into();
-        let out = self.mesh.run(tvec!(input.into())).ok()?;
+        let out = self.mesh.run(tvec!(input)).ok()?;
         let face: f32 = out.get(1).and_then(|t| t.to_plain_array_view::<f32>().ok()).and_then(|s| s.iter().next().copied()).unwrap_or(0.0);
         if 1.0 / (1.0 + (-face).exp()) < 0.5 {
             return None;

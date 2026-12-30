@@ -1,6 +1,7 @@
 //! Colour looks as 3D lookup tables (.cube): learned from pairs of photos (the original and the
 //! same photo edited in another app, e.g. MagiMir or Evoto), read from and written to .cube
-//! files (Lightroom, Photoshop, Resolve), applied with trilinear interpolation.
+//! files (Lightroom, Photoshop, Resolve), applied with tetrahedral interpolation (as those apps
+//! apply them).
 //!
 //! Learning: both photos of a pair are brought to the same small size, every pixel says "this
 //! colour became that colour", and the offsets are averaged into the grid (trilinear splat).
@@ -50,7 +51,10 @@ impl Lut {
         Lut { n, d }
     }
 
-    /// The colour `c` (0–1 each) becomes.
+    /// The colour `c` (0–1 each) becomes: tetrahedral interpolation, as Resolve, Photoshop and
+    /// Lightroom apply a .cube. A grey is mixed only from the grid's greys (the cube's diagonal),
+    /// so a look that keeps greys neutral keeps them neutral between grid points too, which
+    /// trilinear interpolation (all eight corners) does not.
     pub fn at(&self, c: [f32; 3]) -> [f32; 3] {
         let n = self.n;
         let k = (n - 1) as f32;
@@ -62,21 +66,29 @@ impl Lut {
             i0[a] = i;
             f[a] = x - i as f32;
         }
-        let idx = |r: usize, g: usize, b: usize| (b * n + g) * n + r;
-        let mut o = [0f32; 3];
-        for (dr, wr) in [(0usize, 1.0 - f[0]), (1, f[0])] {
-            for (dg, wg) in [(0usize, 1.0 - f[1]), (1, f[1])] {
-                for (db, wb) in [(0usize, 1.0 - f[2]), (1, f[2])] {
-                    let w = wr * wg * wb;
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let v = self.d[idx(i0[0] + dr, i0[1] + dg, i0[2] + db)];
-                    o[0] += v[0] * w;
-                    o[1] += v[1] * w;
-                    o[2] += v[2] * w;
-                }
+        let at = |dr: usize, dg: usize, db: usize| self.d[((i0[2] + db) * n + i0[1] + dg) * n + i0[0] + dr];
+        let (fr, fg, fb) = (f[0], f[1], f[2]);
+        // The cell is cut into six tetrahedra along its diagonal; the order of the fractions
+        // says which one holds the colour, and the weights of its four corners.
+        let (c1, c2, w) = if fr > fg {
+            if fg > fb {
+                (at(1, 0, 0), at(1, 1, 0), [1.0 - fr, fr - fg, fg - fb, fb])
+            } else if fr > fb {
+                (at(1, 0, 0), at(1, 0, 1), [1.0 - fr, fr - fb, fb - fg, fg])
+            } else {
+                (at(0, 0, 1), at(1, 0, 1), [1.0 - fb, fb - fr, fr - fg, fg])
             }
+        } else if fb > fg {
+            (at(0, 0, 1), at(0, 1, 1), [1.0 - fb, fb - fg, fg - fr, fr])
+        } else if fb > fr {
+            (at(0, 1, 0), at(0, 1, 1), [1.0 - fg, fg - fb, fb - fr, fr])
+        } else {
+            (at(0, 1, 0), at(1, 1, 0), [1.0 - fg, fg - fr, fr - fb, fb])
+        };
+        let (c0, c3) = (at(0, 0, 0), at(1, 1, 1));
+        let mut o = [0f32; 3];
+        for ch in 0..3 {
+            o[ch] = c0[ch] * w[0] + c1[ch] * w[1] + c2[ch] * w[2] + c3[ch] * w[3];
         }
         o
     }
@@ -130,7 +142,7 @@ impl Lut {
 
     /// As a .cube file.
     pub fn to_cube(&self, title: &str) -> String {
-        let mut s = format!("TITLE \"{}\"\n# SonVu Raw Pick\nLUT_3D_SIZE {}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'"), self.n);
+        let mut s = format!("TITLE \"{}\"\n# Son Vu Media\nLUT_3D_SIZE {}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'"), self.n);
         for v in &self.d {
             s.push_str(&format!("{:.6} {:.6} {:.6}\n", v[0], v[1], v[2]));
         }
@@ -943,6 +955,34 @@ mod tests {
         assert!(f.add(&a, &crate::metrics::resize(&a, 600, 600), None).is_err());
         let other = RgbImage::from_fn(800, 600, |x, y| image::Rgb([((x * 7 + y * 3) % 256) as u8, ((x * x + y) % 256) as u8, ((y * 5) % 256) as u8]));
         assert!(f.add(&a, &other, None).is_err());
+    }
+
+    #[test]
+    fn greys_are_mixed_from_greys_only() {
+        // Pure red and cyan pulled towards grey, the greys themselves left alone: a grey stays
+        // exactly what the diagonal says (trilinear lifts it to 0.5375 with the corners' help).
+        let mut l = Lut::identity(2);
+        l.d[1] = [1.0, 0.3, 0.3];
+        l.d[6] = [0.3, 1.0, 1.0];
+        let g = l.at([0.5, 0.5, 0.5]);
+        assert!(g.iter().all(|v| (v - 0.5).abs() < 1e-6), "{g:?}");
+        // Grid points come back exactly, and an identity table changes nothing in between.
+        assert_eq!(l.at([1.0, 0.0, 0.0]), [1.0, 0.3, 0.3]);
+        let id = Lut::identity(17);
+        for c in [[0.13, 0.71, 0.42], [0.9, 0.2, 0.55], [0.33, 0.33, 0.8], [0.6, 0.6, 0.6]] {
+            let o = id.at(c);
+            assert!((0..3).all(|i| (o[i] - c[i]).abs() < 1e-5), "{c:?} -> {o:?}");
+        }
+        // Linear looks are reproduced (any of the six cases).
+        let mut warm = Lut::identity(9);
+        for v in warm.d.iter_mut() {
+            *v = [v[0] * 0.8 + 0.1, v[1] * 0.9, v[2] * 0.7 + 0.05 * v[0]];
+        }
+        for c in [[0.1, 0.5, 0.9], [0.9, 0.5, 0.1], [0.5, 0.9, 0.1], [0.5, 0.1, 0.9], [0.1, 0.9, 0.5], [0.9, 0.1, 0.5]] {
+            let o = warm.at(c);
+            let want = [c[0] * 0.8 + 0.1, c[1] * 0.9, c[2] * 0.7 + 0.05 * c[0]];
+            assert!((0..3).all(|i| (o[i] - want[i]).abs() < 1e-5), "{c:?} -> {o:?}");
+        }
     }
 
     #[test]

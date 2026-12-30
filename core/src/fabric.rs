@@ -91,14 +91,24 @@ fn side(f: &RawFace) -> f32 {
 /// `FaceParser::parse_body`), the biggest face first. `amount` 0–1. `person`, the person mask
 /// at the picture's size, keeps the work off the background when given.
 pub fn iron(img: &mut RgbImage, parts: &[(&RawFace, &Parse)], person: Option<&Plane>, amount: f32) {
-    let k = amount.clamp(0.0, 1.0);
-    if k <= 0.0 || parts.is_empty() || img.width() < 16 || img.height() < 16 {
+    let each: Vec<(&RawFace, &Parse, f32)> = parts.iter().map(|(f, p)| (*f, *p, amount)).collect();
+    iron_each(img, &each, person);
+}
+
+/// [`iron`] with an amount for each person's clothes (the people marked in an album get their
+/// own). Clothes a bigger face's map covers are that person's, ironed as much as theirs say.
+pub fn iron_each(img: &mut RgbImage, parts: &[(&RawFace, &Parse, f32)], person: Option<&Plane>) {
+    if !parts.iter().any(|p| p.2 > 0.0) || img.width() < 16 || img.height() < 16 {
         return;
     }
     let person = person.filter(|p| p.w == img.width() as usize && p.h == img.height() as usize);
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.sort_by(|a, b| side(parts[*b].0).partial_cmp(&side(parts[*a].0)).unwrap_or(std::cmp::Ordering::Equal));
     for (n, &i) in order.iter().enumerate() {
+        let k = parts[i].2.clamp(0.0, 1.0);
+        if k <= 0.0 {
+            continue;
+        }
         // What a bigger face's map already covered is done.
         let done: Vec<&Parse> = order[..n].iter().map(|&j| parts[j].1).collect();
         one(img, parts[i].0, parts[i].1, &done, person, k);

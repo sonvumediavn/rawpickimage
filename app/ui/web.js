@@ -1,4 +1,4 @@
-// Web version: the same page as the desktop window, talking to SonVu Raw Pick on the computer
+// Web version: the same page as the desktop window, talking to Son Vu Media on the computer
 // over HTTP. Loaded only by the web version (the app inserts it before app.js), never by the window.
 (() => {
   "use strict";
@@ -41,6 +41,24 @@
     return data;
   }
 
+  /** A command that answers with bytes (the GPU preview's pixels): an ArrayBuffer. */
+  async function apiBin(cmd, args) {
+    if (demo) throw "Không có trong bản xem thử";
+    await whenReady;
+    const r = await fetch("/api/bin/" + cmd, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-RP": "1" },
+      body: JSON.stringify(args || {}),
+    });
+    if (!r.ok) {
+      let msg = "Lỗi " + r.status;
+      try { msg = (await r.json()).error || msg; } catch { /* not JSON */ }
+      throw msg;
+    }
+    return await r.arrayBuffer();
+  }
+
   function connectEvents() {
     if (demo) return;
     const es = new EventSource("/api/events");
@@ -59,7 +77,7 @@
     const input = el("input", { type: "password", autocomplete: "current-password", placeholder: "Mật khẩu hoặc mã PIN", "aria-label": "Mật khẩu" });
     const go = el("button", { class: "btn primary", type: "submit" }, "Vào");
     const form = el("form", { class: "box login" },
-      el("h3", {}, "SONVU RAW PICK"),
+      el("h3", {}, "SON VU MEDIA"),
       el("p", { class: "note" }, "Nhập mật khẩu bản web (xem trong ứng dụng trên máy tính, mục Bản web)."),
       input, go, err);
     form.onsubmit = async (e) => {
@@ -134,7 +152,7 @@
     // In a browser only folders can be picked (no single photos).
     web: true,
     core: {
-      invoke: (cmd, args) => (cmd === "call" ? api(args.cmd, args.args) : api(cmd, args)),
+      invoke: (cmd, args) => (cmd === "call" ? api(args.cmd, args.args) : cmd === "bin" ? apiBin(args.cmd, args.args) : api(cmd, args)),
       convertFileSrc: (p) => (demo ? p : "/file?p=" + encodeURIComponent(p)),
     },
     event: {
@@ -157,7 +175,7 @@
   const drop = document.getElementById("drop");
   if (drop) {
     drop.querySelector("strong").textContent = "Bấm để chọn thư mục ảnh";
-    drop.querySelector("small").textContent = "thư mục trên máy tính chạy SonVu Raw Pick · thêm thư mục khác vào phiên bằng «+ Thư mục…» · RAW và JPEG";
+    drop.querySelector("small").textContent = "thư mục trên máy tính chạy Son Vu Media · thêm thư mục khác vào phiên bằng «+ Thư mục…» · RAW và JPEG";
   }
   for (const id of ["btnPickPhotos", "btnPickMainPhotos"]) {
     const b = document.getElementById(id);
@@ -177,6 +195,6 @@
           connectEvents();
         } else showLogin();
       })
-      .catch(() => showLogin("Không kết nối được máy tính. Kiểm tra máy đã bật và đang mở SonVu Raw Pick."));
+      .catch(() => showLogin("Không kết nối được máy tính. Kiểm tra máy đã bật và đang mở Son Vu Media."));
   }
 })();
