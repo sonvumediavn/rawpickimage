@@ -111,6 +111,15 @@ Thêm 2026-12-30 (anh Sơn: «có những cái AI nhìn ko đẹp nhưng nó l�
   «Có thể là khoảnh khắc»; ghi chú «Có thể là khoảnh khắc: …».
 - Phím M / nút «♥ Khoảnh khắc» trong «Duyệt theo nhóm»: giữ tấm vì cảm xúc. `Sample.moment`: không vào bộ học giữ/bỏ, xếp hạng
   trong loạt hay ngân hàng so hình (không dạy rằng ảnh mờ là đẹp), chỉ dùng cho `Profile::moment_like`.
+Thêm 2026-12-30 (lấy ý tưởng từ app MIT khác, tài liệu https://claude.ai/artifact/94brAcHJgdh2pHZn6Va8zD):
+- «Mặt từng người» trong «Duyệt theo nhóm» (như «Choose the frame» của cullmate): loạt ≥ 2 tấm có mặt chính đủ lớn thì bên phải
+  ảnh lớn có mỗi tấm một hàng, mỗi người một ô (tối đa 8, người của tấm có nhiều mặt chính nhất, tấm khác lấy mặt gần chỗ đó nhất
+  trong 0,6 bề rộng mặt). Viền đỏ nhắm mắt, vàng miệng xấu/quay đi/cúi; bấm hàng là chọn tấm. Cắt từ ảnh xem trước (12 tấm đầu).
+- «Kiểm tra ảnh bị bỏ» (phím K, nút; tự mở một lần khi duyệt hết nhóm; như «Spot check» của photo-picker): 12 ảnh bị loại vì lỗi rõ
+  (không hiện trong lúc duyệt), trộn các lý do. Tấm giữ: `set_decisions` chọn (sửa luôn luật mắt), giữ vì khoảnh khắc: `decide_group`;
+  tấm còn lại: `set_decisions` đúng quyết định cũ (thành lựa chọn tay, không hiện lại). Tỷ lệ bỏ nhầm lưu `localStorage` `grSpot:<phiên>`.
+- Không đưa vào: OCEC (mắt mở/nhắm của PINTO, MIT) chỉ đúng 47/56 mắt thật khi cắt theo điểm mắt YuNet; VSDLM trùng `talking()`;
+  HSC học từ FER2013 (ảnh lấy từ web).
 
 ## Phase 4: RAW Develop & AI Editing Engine
 

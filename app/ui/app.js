@@ -3059,9 +3059,10 @@ function grHitsSave(h) { try { localStorage.setItem(grHitsKey(), JSON.stringify(
 function openGroups() {
   if (!st.session || !st.verdicts.length) return toast("Mở một show đã phân tích xong trước.");
   gr.groups = grBuild();
-  if (!gr.groups.length) return toast("Không còn nhóm nào để duyệt: mọi ảnh đều bị loại vì lỗi rõ ràng.");
+  if (!gr.groups.length) { toast("Không còn nhóm nào để duyệt: mọi ảnh đều bị loại vì lỗi rõ ràng."); return openSpot(); }
   const first = gr.groups.findIndex((g) => !grDone(g));
   gr.hist = [];
+  gr.spotted = false;
   $("groupRev").hidden = false;
   grShow(first >= 0 ? first : 0);
 }
@@ -3083,33 +3084,132 @@ function grShow(at) {
   gr.focus = best >= 0 ? best : 0;
   $("grStrip").innerHTML = g.idxs.map((i, k) => {
     const p = st.session.photos[i], v = st.verdicts[i];
-    return `<div class="grtile" data-k="${k}"><img alt="" src="${p.thumb ? fileSrc(p.thumb) : ""}" draggable="false"><span class="n">${k < 9 ? k + 1 : ""}</span>${g.ai.has(i) ? `<span class="ai" title="AI chọn tấm này">AI</span>` : ""}${v.maybe_moment ? `<span class="mm" title="${esc(v.notes.find((n) => n.startsWith("Có thể là khoảnh khắc")) || "")}">Khoảnh khắc?</span>` : ""}<span class="mk" hidden>♥ Khoảnh khắc</span><span class="sc">${v.score.toFixed(1)}</span></div>`;
+    return `<div class="grtile" data-k="${k}"><img alt="" src="${p.thumb ? fileSrc(p.thumb) : ""}" draggable="false"><span class="n">${k < 9 ? k + 1 : ""}</span>${g.ai.has(i) ? `<span class="ai" title="AI chọn tấm này">AI</span>` : ""}${g.spot ? `<span class="ai" title="Lý do AI bỏ">${esc(REASONS[v.decision.reason] || "")}</span>` : ""}${v.maybe_moment ? `<span class="mm" title="${esc(v.notes.find((n) => n.startsWith("Có thể là khoảnh khắc")) || "")}">Khoảnh khắc?</span>` : ""}<span class="mk" hidden>♥ Khoảnh khắc</span><span class="sc">${v.score.toFixed(1)}</span></div>`;
   }).join("");
   [...$("grStrip").children].forEach((t) => {
     const k = +t.dataset.k;
     t.onclick = (e) => { grPick(k, e.shiftKey || e.ctrlKey || e.metaKey); };
     t.onmouseenter = () => { gr.focus = k; grRender(); };
   });
+  grFacesBuild(g);
   // The next groups' frames, so Enter shows the next one at once.
   for (const n of [1, 2]) for (const i of (gr.groups[gr.at + n] || { idxs: [] }).idxs.slice(0, 4)) bigPreview(i, false);
   grRender();
+}
+
+/**
+ * Each person's face, frame by frame (as in cullmate's «Choose the frame»): in a group photo or
+ * a burst of a couple, who blinked or spoke in which frame is seen at a glance, without
+ * zooming into every frame. People are the main faces of the frame that shows the most of
+ * them; the same person in another frame is the face nearest to the same place (frames of one
+ * shot are framed alike).
+ */
+const GR_FACES = 8;
+function grPeopleOf(g) {
+  const usable = (f) => f.main && !f.small;
+  let ref = null;
+  for (const i of g.idxs) {
+    const n = (st.session.photos[i].faces || []).filter(usable).length;
+    if (n && (!ref || n > ref.n)) ref = { i, n };
+  }
+  if (!ref) return [];
+  const people = st.session.photos[ref.i].faces.filter(usable).sort((a, b) => a.bbox[0] - b.bbox[0]).slice(0, GR_FACES);
+  return people.map((r) => g.idxs.map((i) => {
+    let best = null, bd = 0.6;
+    for (const f of st.session.photos[i].faces || []) {
+      if (f.small) continue;
+      const dx = (f.bbox[0] + f.bbox[2] / 2 - r.bbox[0] - r.bbox[2] / 2) / r.bbox[2];
+      const dy = (f.bbox[1] + f.bbox[3] / 2 - r.bbox[1] - r.bbox[3] / 2) / r.bbox[3];
+      const d = Math.hypot(dx, dy);
+      if (d < bd) { bd = d; best = f; }
+    }
+    return best;
+  }));
+}
+
+function grFaceTip(f) {
+  if (!f) return "Không thấy người này trong tấm này";
+  const t = [f.closed ? "nhắm mắt" : "", f.mouth ? "khẩu hình xấu" : "", f.turned ? "quay đi" : "", f.down ? "cúi đầu" : "", f.expr || ""].filter(Boolean);
+  return t.length ? t.join(", ") : "ổn";
+}
+
+function grFacesBuild(g) {
+  const box = $("grFaces");
+  const people = g.shot && g.idxs.length > 1 ? grPeopleOf(g) : [];
+  g.people = people;
+  box.hidden = !people.length;
+  if (!people.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="grfhead"><b>Mặt từng người (${people.length})</b><br>viền đỏ: nhắm mắt; vàng: miệng xấu, quay đi, cúi</div>` + g.idxs.map((i, k) => {
+    const cells = people.map((row) => {
+      const f = row[k];
+      if (!f) return `<span class="miss" title="${grFaceTip(f)}"></span>`;
+      const cls = f.closed ? "bad" : f.mouth || f.turned || f.down ? "warn" : "";
+      return `<canvas width="120" height="120" class="${cls}" title="${esc(grFaceTip(f))}"></canvas>`;
+    }).join("");
+    const shut = people.filter((row) => row[k] && row[k].closed).length;
+    return `<div class="grfrow" data-k="${k}"><span class="n">${k < 9 ? k + 1 : ""}</span><span class="cnt">${shut ? `${shut} nhắm` : ""}</span>${cells}</div>`;
+  }).join("");
+  [...box.querySelectorAll(".grfrow")].forEach((r) => {
+    const k = +r.dataset.k;
+    r.onclick = (e) => grPick(k, e.shiftKey || e.ctrlKey || e.metaKey);
+    r.onmouseenter = () => { gr.focus = k; grRender(); };
+  });
+  const draw = (k, src) => {
+    const img = new Image();
+    img.onload = () => {
+      if (gr.groups[gr.at] !== g) return;
+      const row = box.querySelector(`.grfrow[data-k="${k}"]`);
+      if (!row) return;
+      const W = img.naturalWidth, H = img.naturalHeight;
+      const cv = [...row.querySelectorAll("canvas")];
+      let c = 0;
+      people.forEach((p) => {
+        const f = p[k];
+        if (!f) return;
+        const el = cv[c++];
+        const [x, y, w, h] = f.bbox;
+        const side = Math.min(Math.max(w * W, h * H) * 1.35, W, H), cx = (x + w / 2) * W, cy = (y + h / 2) * H;
+        const sx = clamp(cx - side / 2, 0, W - side), sy = clamp(cy - side / 2, 0, H - side);
+        el.getContext("2d").drawImage(img, sx, sy, side, side, 0, 0, el.width, el.height);
+      });
+    };
+    img.src = src;
+  };
+  g.idxs.forEach((i, k) => {
+    const p = st.session.photos[i];
+    if (p.thumb) draw(k, fileSrc(p.thumb));
+    // Faces in a group photo are small in the thumbnail: the large preview, for the first frames.
+    if (k < 12) bigPreview(i, false).then((url) => draw(k, url)).catch(() => {});
+  });
 }
 
 function grRender() {
   const g = gr.groups[gr.at];
   const done = gr.groups.filter(grDone).length;
   const unsure = g.idxs.some((i) => st.verdicts[i].unsure);
+  if (g.spot) {
+    const h = grSpotLoad();
+    $("grTitle").innerHTML = `Kiểm tra ảnh bị bỏ · ${g.idxs.length} ảnh AI loại vì lỗi mà bạn không được thấy khi duyệt${h.seen ? ` <span class="note">(đến giờ AI bỏ nhầm ${h.wrong}/${h.seen} ảnh đã kiểm)</span>` : ""}`;
+    $("grHint").textContent = "Phím số: giữ tấm AI bỏ nhầm. M: giữ vì khoảnh khắc. Enter: xong, các tấm còn lại đúng là nên bỏ. K: thêm ảnh khác.";
+    $("grHits").textContent = "";
+  } else
   $("grTitle").innerHTML = `Nhóm ${gr.at + 1}/${gr.groups.length} · ${g.shot ? `loạt ${g.idxs.length} tấm cùng cảnh` : `${g.idxs.length} ảnh cùng khoảnh khắc`}${unsure ? ` · <span class="unsure" title="Hai tấm đầu nhóm gần bằng điểm nhau: AI không chắc bạn thích tấm nào">AI chưa chắc</span>` : ""} <span class="note">(đã duyệt ${done})</span>`;
-  $("grHint").textContent = g.shot
+  if (!g.spot) $("grHint").textContent = g.shot
     ? "Enter: đồng ý. Phím số: chọn tấm đó thay. Shift+số: giữ thêm tấm. M: giữ vì khoảnh khắc. X: bỏ cả nhóm."
     : "Enter: đồng ý. Phím số: bật/tắt giữ tấm đó. M: giữ vì khoảnh khắc. X: bỏ cả nhóm.";
   const h = Object.values(grHitsLoad()).slice(-40);
-  $("grHits").textContent = h.length >= 5 ? `AI đoán trúng tấm bạn chọn ở ${h.filter(Boolean).length}/${h.length} nhóm gần đây` : "";
+  if (!g.spot) $("grHits").textContent = h.length >= 5 ? `AI đoán trúng tấm bạn chọn ở ${h.filter(Boolean).length}/${h.length} nhóm gần đây` : "";
   [...$("grStrip").children].forEach((t, k) => {
     t.classList.toggle("keep", gr.keep.has(g.idxs[k]));
     t.classList.toggle("focus", k === gr.focus);
     t.querySelector(".mk").hidden = !gr.moments.has(g.idxs[k]);
   });
+  for (const r of $("grFaces").querySelectorAll(".grfrow")) {
+    const k = +r.dataset.k;
+    r.classList.toggle("keep", gr.keep.has(g.idxs[k]));
+    r.classList.toggle("focus", k === gr.focus);
+    if (k === gr.focus) r.scrollIntoView({ block: "nearest" });
+  }
   const i = g.idxs[gr.focus], v = st.verdicts[i], p = st.session.photos[i];
   const img = $("grImg");
   if (p.thumb && img.dataset.i !== String(i)) img.src = fileSrc(p.thumb);
@@ -3141,6 +3241,7 @@ function grMoment() {
 async function grCommit() {
   const g = gr.groups[gr.at];
   const keep = [...gr.keep];
+  if (g.spot) return grSpotCommit(g, keep);
   // Hit = the AI had already ticked exactly what he keeps (frames of one shot only: loose
   // photos are not a choice between frames).
   if (g.shot && !grDone(g)) {
@@ -3163,10 +3264,89 @@ function grNext() {
   // order he is walking stays the same.
   const next = gr.groups.findIndex((g, n) => n > gr.at && !grDone(g));
   if (next < 0 && gr.at + 1 >= gr.groups.length) {
+    const groups = gr.groups.filter((g) => !g.spot).length;
+    // Once at the end, a look at what the AI threw away unseen (once per opening).
+    if (!gr.spotted && grSpotPick().length) {
+      toast(`Đã duyệt hết ${groups} nhóm. Xem nhanh vài ảnh AI đã bỏ vì lỗi, để bắt tấm bỏ nhầm (Esc để thôi).`);
+      return openSpot();
+    }
     closeGroups();
-    return toast(`Đã duyệt hết ${gr.groups.length} nhóm. Ảnh đã chọn nằm ở tab «Đã chọn».`);
+    return toast(groups ? `Đã duyệt hết ${groups} nhóm. Ảnh đã chọn nằm ở tab «Đã chọn».` : "Đã kiểm xong. Tấm bạn giữ nằm ở tab «Đã chọn».");
   }
   grShow(next >= 0 ? next : gr.at + 1);
+}
+
+/**
+ * «Kiểm tra ảnh bị bỏ» (photo-picker's «Spot check»): photos rejected for a clear fault never
+ * reach the group review, so a wrong reject would never be seen or taught. A few of them, a
+ * mix of reasons, are shown now and then: the ones Sơn keeps are taught as picks (and correct
+ * the eye rule, like any pick), the rest as confirmed rejects, so they are not shown again.
+ */
+const GR_SPOT = 12;
+function grSpotKey() { return `grSpot:${st.sid}`; }
+function grSpotLoad() { try { return { seen: 0, wrong: 0, ...JSON.parse(localStorage.getItem(grSpotKey()) || "{}") }; } catch (e) { return { seen: 0, wrong: 0 }; } }
+function grSpotSave(h) { try { localStorage.setItem(grSpotKey(), JSON.stringify(h)); } catch (e) { /* storage off */ } }
+
+function grSpotPick() {
+  const shown = new Set(gr.groups.filter((g) => g.spot && !grDone(g)).flatMap((g) => g.idxs));
+  const by = new Map();
+  for (const v of st.verdicts) {
+    const p = st.session.photos[v.idx];
+    if (!p || p.error || !grIsFault(v) || v.decision.reason === "broken" || shown.has(v.idx)) continue;
+    if (!by.has(v.decision.reason)) by.set(v.decision.reason, []);
+    by.get(v.decision.reason).push(v.idx);
+  }
+  const lists = [...by.values()];
+  for (const l of lists) for (let a = l.length - 1; a > 0; a--) { const b = Math.floor(Math.random() * (a + 1)); [l[a], l[b]] = [l[b], l[a]]; }
+  const out = [];
+  while (out.length < GR_SPOT && lists.some((l) => l.length)) for (const l of lists) if (l.length && out.length < GR_SPOT) out.push(l.pop());
+  return out.sort((a, b) => (st.verdicts[a].time ?? 0) - (st.verdicts[b].time ?? 0) || a - b);
+}
+
+function openSpot() {
+  if (!st.session || !st.verdicts.length) return toast("Mở một show đã phân tích xong trước.");
+  const idxs = grSpotPick();
+  if (!idxs.length) return toast("Không còn ảnh nào AI bỏ vì lỗi mà bạn chưa kiểm.");
+  const g = { spot: true, shot: false, idxs, key: "spot" };
+  gr.spotted = true;
+  if ($("groupRev").hidden) {
+    gr.groups = [g];
+    gr.hist = [];
+    $("groupRev").hidden = false;
+    return grShow(0);
+  }
+  gr.groups.splice(gr.at + 1, 0, g);
+  gr.hist.push(gr.at);
+  grShow(gr.at + 1);
+}
+
+async function grSpotCommit(g, keep) {
+  const id = st.sid;
+  try {
+    let r = null;
+    // Kept as a pick (also tells the eye rule these eyes were open), or for its feeling.
+    const moments = keep.filter((i) => gr.moments.has(i)), picks = keep.filter((i) => !gr.moments.has(i));
+    if (picks.length) r = await invoke("set_decisions", { id, idxs: picks, decision: { kind: "selected" } });
+    if (moments.length) r = await invoke("decide_group", { id, idxs: moments, keep: moments, moments });
+    // The rest: the AI was right. Same decision, now his (taught, and not shown again).
+    const by = new Map();
+    for (const i of g.idxs) {
+      if (gr.keep.has(i)) continue;
+      const d = st.verdicts[i].decision, k = JSON.stringify(d);
+      if (!by.has(k)) by.set(k, { d, idxs: [] });
+      by.get(k).idxs.push(i);
+    }
+    for (const b of by.values()) r = await invoke("set_decisions", { id, idxs: b.idxs, decision: b.d });
+    if (r) applyVerdicts(r);
+  } catch (e) {
+    return toast(esc(String(e)));
+  }
+  const h = grSpotLoad();
+  h.seen += g.idxs.length;
+  h.wrong += keep.length;
+  grSpotSave(h);
+  if (keep.length) toast(`Đã giữ ${keep.length} tấm AI bỏ nhầm. AI học từ những tấm này.`);
+  grNext();
 }
 
 function wireGroups() {
@@ -3176,6 +3356,7 @@ function wireGroups() {
   $("grNone").onclick = () => { gr.keep.clear(); grCommit(); };
   $("grMoment").onclick = grMoment;
   $("grSkip").onclick = () => grShow(gr.at + 1);
+  $("grSpot").onclick = openSpot;
   $("grPrev").onclick = () => grShow(gr.hist.length ? gr.hist.pop() : gr.at - 1);
   document.addEventListener("keydown", (e) => {
     if ($("groupRev").hidden || e.target.matches("input,select,textarea") || document.querySelector(".modal:not([hidden])")) return;
@@ -3191,8 +3372,9 @@ function wireGroups() {
     else if (k === "arrowleft") { gr.focus = Math.max(gr.focus - 1, 0); grRender(); }
     else if (k === "p") grPick(gr.focus, true);
     else if (k === "m") grMoment();
+    else if (k === "k") openSpot();
     else if (k === "c") openCompare(g.idxs.slice(Math.max(0, gr.focus - 1), Math.max(0, gr.focus - 1) + 4));
-    else if (/^digit[1-9]$/.test(e.code)) grPick(+e.code.slice(5) - 1, e.shiftKey);
+    else if (/^Digit[1-9]$/.test(e.code)) grPick(+e.code.slice(5) - 1, e.shiftKey);
     else return;
     e.preventDefault();
     e.stopPropagation();

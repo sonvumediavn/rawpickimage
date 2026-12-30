@@ -532,6 +532,19 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .grtile.keep .n { background: var(--pencil); color: #fff; }
 .grtile .ai { position: absolute; right: 4px; top: 4px; font-size: 11px; background: rgba(0,0,0,.75); border-radius: 4px; padding: 2px 5px; }
 .grtile .sc { position: absolute; right: 4px; bottom: 4px; font-size: 11px; background: rgba(0,0,0,.75); border-radius: 4px; padding: 2px 5px; }
+.grmain { flex: 1; min-height: 0; display: flex; }
+.grmain .grbig { min-width: 0; }
+.grfaces { flex: none; max-width: 46%; overflow: auto; background: #141417; padding: 6px 8px; font-size: 12px; }
+.grfaces .grfhead { color: var(--mid); margin-bottom: 4px; max-width: 300px; line-height: 1.35; }
+.grfrow { display: flex; align-items: center; gap: 4px; padding: 3px; border-radius: 6px; cursor: pointer; border: 2px solid transparent; }
+.grfrow.focus { border-color: var(--mid); }
+.grfrow.keep { background: var(--pencil-soft); box-shadow: inset 3px 0 0 var(--pencil); }
+.grfrow .n { width: 18px; text-align: center; font-weight: 600; }
+.grfrow .cnt { min-width: 52px; font-size: 11px; color: #f07a7a; }
+.grfrow canvas { width: 60px; height: 60px; border-radius: 4px; border: 2px solid #2a2a30; background: #000; }
+.grfrow canvas.bad { border-color: #e04848; }
+.grfrow canvas.warn { border-color: #f3c04a; }
+.grfrow .miss { width: 60px; height: 60px; border-radius: 4px; border: 2px dashed #2a2a30; box-sizing: border-box; }
 .grbar { display: flex; gap: 8px; justify-content: center; padding: 8px; flex: none; }
 .unsure { color: #f3c04a; }
 .grtile .mm { position: absolute; left: 4px; bottom: 4px; font-size: 11px; background: rgba(243,192,74,.9); color: #000; border-radius: 4px; padding: 2px 5px; }
