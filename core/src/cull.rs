@@ -209,6 +209,10 @@ pub struct Verdict {
     /// Best frame of its series, but the next one is about as good: worth a look by Sơn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsure: bool,
+    /// Rejected for a fault, yet maybe a moment (laughter, a handshake, a hug, or it looks like
+    /// the moments Sơn kept): shown to him instead of hidden.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maybe_moment: bool,
 }
 
 fn r1(v: f32) -> f32 {
@@ -327,6 +331,8 @@ pub struct Learned {
     pub keep: Vec<Option<f32>>,
     /// How he would rank it within a series.
     pub rank: Vec<Option<f32>>,
+    /// How much it looks like the moments he kept ([`Profile::moment_like`]).
+    pub moment: Vec<Option<f32>>,
 }
 
 impl Learned {
@@ -345,13 +351,52 @@ impl Learned {
             })
             .collect();
         let (keep, rank) = pairs.into_iter().unzip();
-        Self { keep, rank }
+        Self { keep, rank, moment: vec![] }
+    }
+
+    /// With how much each photo looks like Sơn's moments (learned from a few, so no need for a
+    /// ready profile).
+    pub fn with_moments(mut self, items: &[Option<&Analysis>], profile: Option<&Profile>) -> Self {
+        self.moment = match profile.filter(|p| p.moment_count() >= 2) {
+            Some(p) => items.iter().map(|a| a.and_then(|a| p.moment_like(&a.clip))).collect(),
+            None => vec![],
+        };
+        self
     }
 }
 
 pub fn cull(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profile>) -> Vec<Verdict> {
     let on = profile.filter(|p| s.options.use_learned && (p.ready() || p.rank_pairs > 0));
-    cull_with(items, s, profile, &Learned::new(items, on))
+    cull_with(items, s, profile, &Learned::new(items, on).with_moments(items, profile.filter(|_| s.options.use_learned)))
+}
+
+/// A photo this alike (CLIP) to the moments Sơn kept counts as maybe one.
+const MOMENT_LIKE: f32 = 0.86;
+/// A main face smiling this much.
+const MOMENT_SMILE: f32 = 0.7;
+
+/// Why a photo rejected for a fault may still be a moment worth Sơn's eye, if it may: the fault
+/// is one a moment survives (eyes shut in laughter, blur of movement, odd light or framing) and
+/// something in it carries feeling.
+fn maybe_moment(a: &Analysis, r: Reason, like: Option<f32>) -> Option<&'static str> {
+    if !matches!(r, Reason::ClosedEyes | Reason::Blurry | Reason::Overexposed | Reason::Underexposed | Reason::Tilted | Reason::Composition | Reason::Noise) {
+        return None;
+    }
+    if like.is_some_and(|l| l >= MOMENT_LIKE) {
+        return Some("giống những khoảnh khắc bạn đã giữ");
+    }
+    if a.people.hands_meet {
+        return Some("bắt tay, trao quà");
+    }
+    match crate::scene::classify(a) {
+        crate::scene::Scene::Moment => return Some("cười, reo hò, xúc động"),
+        crate::scene::Scene::Interaction => return Some("mọi người đang hướng về nhau"),
+        _ => {}
+    }
+    if a.people.faces.iter().any(|f| f.main && f.happy().is_some_and(|h| h >= MOMENT_SMILE)) {
+        return Some("nhân vật chính đang cười");
+    }
+    None
 }
 
 /// Studio portrait: a frame this soft (best region) is rejected, under [`STUDIO_SOFT`] reviewed.
@@ -570,6 +615,7 @@ fn cull_rules(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profil
                     scene: Default::default(),
                     key_people: vec![],
                     unsure: false,
+                    maybe_moment: false,
                 };
             };
             let (rule, mut notes) = rule_score_in(a, &s.weights, fix, &norm);
@@ -617,6 +663,7 @@ fn cull_rules(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profil
                 scene: crate::scene::classify(a),
                 key_people,
                 unsure: false,
+                maybe_moment: false,
             }
         })
         .collect();
@@ -669,6 +716,12 @@ fn cull_rules(items: &[Option<&Analysis>], s: &Settings, profile: Option<&Profil
             }
             _ => false,
         };
+        if let (Decision::Rejected(r), Some(a)) = (v.decision, items[v.idx]) {
+            if let Some(why) = maybe_moment(a, r, learned.moment.get(v.idx).copied().flatten()) {
+                v.maybe_moment = true;
+                v.notes.push(format!("Có thể là khoảnh khắc: {why}"));
+            }
+        }
         v.ai_decision = v.decision;
         // AI picking off: keep its opinion for display, leave the choice to Sơn.
         if !o.ai_pick && !mine && v.decision != Decision::Rejected(Reason::Broken) {
@@ -1618,6 +1671,46 @@ mod tests {
         a.exposure.mean = 118.0;
         a.signature = Signature { bits, colors: vec![100; 192], aspect: 1.5 };
         a
+    }
+
+    #[test]
+    fn a_faulty_photo_with_feeling_is_shown_as_maybe_a_moment() {
+        let good = photo("a", 0.0, [9.0, 9.0, 8.0, 8.0, 9.0], 1);
+        let mut eyes = photo("c", 200.0, [9.0, 9.0, 8.0, 8.0, 9.0], 3);
+        eyes.people.closed_eyes = true;
+        eyes.scores.people = Some(3.0);
+        let mut hand = eyes.clone();
+        hand.name = "h".into();
+        hand.time = Some(400.0);
+        hand.people.hands_meet = true;
+        let items = vec![Some(&good), Some(&eyes), Some(&hand)];
+        let v = cull(&items, &classic(), None);
+        assert_eq!(v[1].decision, Decision::Rejected(Reason::ClosedEyes));
+        assert!(!v[1].maybe_moment && !v[0].maybe_moment);
+        assert_eq!(v[2].decision, Decision::Rejected(Reason::ClosedEyes));
+        assert!(v[2].maybe_moment, "{:?}", v[2].notes);
+        assert!(v[2].notes.iter().any(|n| n.starts_with("Có thể là khoảnh khắc")));
+        // Looks like the moments Sơn kept: shown too, with the reason.
+        let dim = crate::clip::DIM;
+        let mut p = Profile::new("x");
+        let vec_of = |k: usize| -> Vec<i8> { (0..dim).map(|j| if j % 5 == k { 60 } else { 0 }).collect() };
+        let mut m = Vec::new();
+        for n in 0..2 {
+            let mut x = learn::Sample::new(format!("/m/{n}.jpg"), &good, true, false, true);
+            x.c = vec_of(0);
+            x.moment = true;
+            m.push(x);
+        }
+        p.add(m);
+        p.train();
+        let mut like = eyes.clone();
+        like.clip = vec_of(0);
+        let items = vec![Some(&good), Some(&eyes), Some(&like)];
+        let v = cull(&items, &classic(), Some(&p));
+        assert!(!v[1].maybe_moment);
+        assert!(v[2].notes.iter().any(|n| n.contains("giống những khoảnh khắc")), "{:?}", v[2].notes);
+        // Moments never teach what a good photo is.
+        assert!(!p.ready() && p.moment_count() == 2);
     }
 
     #[test]

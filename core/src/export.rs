@@ -621,6 +621,7 @@ mod tests {
             scene: Default::default(),
             key_people: vec![],
             unsure: false,
+            maybe_moment: false,
         }
     }
 

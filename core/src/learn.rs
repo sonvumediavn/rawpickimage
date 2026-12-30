@@ -200,11 +200,15 @@ pub struct Sample {
     /// ("photos like this get published"), never as a keep/drop decision of Sơn's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference: bool,
+    /// Sơn kept it for the moment (a feeling, a story), not because it is a good photo: never
+    /// teaches what a good photo is, only what his moments look like ([`Profile::moment_like`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moment: bool,
 }
 
 impl Sample {
     pub fn new(name: String, a: &Analysis, keep: bool, ai_keep: bool, manual: bool) -> Self {
-        Self { name, f: features(a).to_vec(), keep, ai_keep, manual, e: a.embed.clone(), c: a.clip.clone(), origin: None, v: None, series: None, reference: false }
+        Self { name, f: features(a).to_vec(), keep, ai_keep, manual, e: a.embed.clone(), c: a.clip.clone(), origin: None, v: None, series: None, reference: false, moment: false }
     }
 
     /// A published photo ([`Sample::reference`]).
@@ -322,7 +326,7 @@ impl Profile {
     }
 
     fn build_bank(&mut self) {
-        let with: Vec<&Sample> = self.samples.iter().filter(|s| visual::usable(&s.e) || crate::clip::usable(&s.c)).collect();
+        let with: Vec<&Sample> = self.samples.iter().filter(|s| !s.moment && (visual::usable(&s.e) || crate::clip::usable(&s.c))).collect();
         // Every show keeps its share; inside a show, kept photos first, then the newest.
         let pick = fair_pick(&with, BANK_MAX, |s| s.show(), |i, s| (!s.keep as u8, std::cmp::Reverse(i)));
         self.bank = pick.into_iter().map(|i| with[i]).map(|s| BankEntry { e: s.e.clone(), c: s.c.clone(), keep: s.keep, show: s.show() }).collect();
@@ -448,7 +452,15 @@ impl Profile {
             self.samples = his;
             refs
         };
+        // Moments he kept for their feeling would teach that a soft or dark photo is good.
+        let moments: Vec<Sample> = {
+            let all = std::mem::take(&mut self.samples);
+            let (m, his): (Vec<Sample>, Vec<Sample>) = all.into_iter().partition(|s| s.moment);
+            self.samples = his;
+            m
+        };
         let ok = self.train_decisions();
+        self.samples.extend(moments);
         self.samples.extend(refs);
         if ok {
             self.fp = self.fingerprint();
@@ -719,6 +731,25 @@ impl Profile {
     /// The learned look (CLIP) helps decide which frame of a series Sơn keeps.
     pub fn rank_uses_look(&self) -> bool {
         self.rw.len() == N_RANK && !self.rc.is_empty() && self.rw[N_FEAT] != 0.0
+    }
+
+    /// Photos Sơn kept for the moment.
+    pub fn moment_count(&self) -> usize {
+        self.samples.iter().filter(|s| s.moment).count()
+    }
+
+    /// How much this photo looks like the moments Sơn kept (CLIP, −1…1: the mean of the two
+    /// closest). None without a CLIP vector or before two moments are learned.
+    pub fn moment_like(&self, c: &[i8]) -> Option<f32> {
+        if !crate::clip::usable(c) {
+            return None;
+        }
+        let mut sims: Vec<f32> = self.samples.iter().filter(|s| s.moment && crate::clip::usable(&s.c)).map(|s| crate::clip::similarity(c, &s.c)).collect();
+        if sims.len() < 2 {
+            return None;
+        }
+        sims.sort_by(|a, b| b.total_cmp(a));
+        Some((sims[0] + sims[1]) / 2.0)
     }
 
     /// Choices Sơn made by hand.
@@ -1094,7 +1125,7 @@ mod tests {
             for k in 0..3u32 {
                 let keep = k == n % 3;
                 let c = vec_of(n * 10 + k, keep);
-                samples.push(Sample { name: format!("/show{}/s{n}-{k}.jpg", n % 4), f: NEUTRAL.to_vec(), keep, ai_keep: false, manual: true, e: vec![], c, origin: None, v: None, series: Some(format!("/show{}/s{n}-0.jpg", n % 4)), reference: false });
+                samples.push(Sample { name: format!("/show{}/s{n}-{k}.jpg", n % 4), f: NEUTRAL.to_vec(), keep, ai_keep: false, manual: true, e: vec![], c, origin: None, v: None, series: Some(format!("/show{}/s{n}-0.jpg", n % 4)), reference: false, moment: false });
             }
         }
         p.add(samples);
@@ -1115,7 +1146,7 @@ mod tests {
                 let keep = k == n % 3;
                 let mut f = NEUTRAL.to_vec();
                 f[0] = if keep { 8.0 } else { 6.0 } + (n % 5) as f32 * 0.1;
-                s2.push(Sample { name: format!("/show{}/t{n}-{k}.jpg", n % 4), f, keep, ai_keep: false, manual: true, e: vec![], c: vec_of(n * 10 + k, false), origin: None, v: None, series: Some(format!("/show{}/t{n}-0.jpg", n % 4)), reference: false });
+                s2.push(Sample { name: format!("/show{}/t{n}-{k}.jpg", n % 4), f, keep, ai_keep: false, manual: true, e: vec![], c: vec_of(n * 10 + k, false), origin: None, v: None, series: Some(format!("/show{}/t{n}-0.jpg", n % 4)), reference: false, moment: false });
             }
         }
         q.add(s2);
@@ -1129,7 +1160,7 @@ mod tests {
         let mut p = Profile::new("Sự kiện chung");
         let mut f = vec![5.0; N_FEAT];
         f[3] = f32::NAN;
-        p.samples.push(Sample { name: "/a/1.jpg".into(), f, keep: true, ai_keep: true, manual: true, e: vec![], c: vec![], origin: None, v: Some([0.8, f32::NAN, f32::NAN, f32::NAN]), series: Some("/a/1.jpg".into()), reference: false });
+        p.samples.push(Sample { name: "/a/1.jpg".into(), f, keep: true, ai_keep: true, manual: true, e: vec![], c: vec![], origin: None, v: Some([0.8, f32::NAN, f32::NAN, f32::NAN]), series: Some("/a/1.jpg".into()), reference: false, moment: false });
         p.b = f32::NAN;
         store.save(&p).unwrap();
         let q = store.load("Sự kiện chung");
@@ -1152,7 +1183,7 @@ mod tests {
             let mut f = vec![6.0; N_FEAT];
             f[1] = sharp;
             f[3] = ((i * 7) % 10) as f32; // irrelevant
-            s.push(Sample { name: format!("a{i}"), f, keep: sharp >= 6.0, ai_keep: true, manual: false, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false });
+            s.push(Sample { name: format!("a{i}"), f, keep: sharp >= 6.0, ai_keep: true, manual: false, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false, moment: false });
         }
         p.add(s);
         assert!(p.train());
@@ -1168,7 +1199,7 @@ mod tests {
     #[test]
     fn stays_silent_without_enough_data() {
         let mut p = Profile::new("ít");
-        p.add(vec![Sample { name: "x".into(), f: vec![5.0; N_FEAT], keep: true, ai_keep: false, manual: false, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false }]);
+        p.add(vec![Sample { name: "x".into(), f: vec![5.0; N_FEAT], keep: true, ai_keep: false, manual: false, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false, moment: false }]);
         assert!(!p.train());
         assert!(p.predict(&[5.0; N_FEAT], &[]).is_none());
         assert_eq!(p.agreement(), Some(0.0));
@@ -1183,10 +1214,10 @@ mod tests {
             let mut f = NEUTRAL.to_vec();
             let open = i % 2 == 0;
             f[11] = if open { 4.0 } else { 0.5 };
-            s.push(Sample { name: format!("m{i}"), f, keep: !open, ai_keep: true, manual: true, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false });
+            s.push(Sample { name: format!("m{i}"), f, keep: !open, ai_keep: true, manual: true, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false, moment: false });
         }
         // Plus one sample saved by the old 11-feature version.
-        s.push(Sample { name: "old".into(), f: vec![5.0; 11], keep: true, ai_keep: true, manual: false, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false });
+        s.push(Sample { name: "old".into(), f: vec![5.0; 11], keep: true, ai_keep: true, manual: false, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false, moment: false });
         p.add(s);
         p.upgrade();
         assert!(p.ready() && p.samples.iter().all(|x| x.f.len() == N_FEAT));
@@ -1219,7 +1250,7 @@ mod tests {
         for i in 0..60u32 {
             let keep = i % 2 == 0;
             let e = vec_like(if keep { 1 } else { 2 }, i);
-            s.push(Sample { name: format!("/show{}/p{i}.jpg", i % 6), f: NEUTRAL.to_vec(), keep, ai_keep: true, manual: true, e, c: vec![], origin: None, v: None, series: None, reference: false });
+            s.push(Sample { name: format!("/show{}/p{i}.jpg", i % 6), f: NEUTRAL.to_vec(), keep, ai_keep: true, manual: true, e, c: vec![], origin: None, v: None, series: None, reference: false, moment: false });
         }
         p.add(s);
         assert!(p.train());
@@ -1236,7 +1267,7 @@ mod tests {
         for show in 0..10u32 {
             for i in 0..1200u32 {
                 let keep = i % 6 == 0;
-                s.push(Sample { name: format!("/show{show}/p{i}.jpg"), f: NEUTRAL.to_vec(), keep, ai_keep: true, manual: true, e: full(vec_like(if keep { 1 } else { 2 }, i)), c: vec![], origin: None, v: None, series: None, reference: false });
+                s.push(Sample { name: format!("/show{show}/p{i}.jpg"), f: NEUTRAL.to_vec(), keep, ai_keep: true, manual: true, e: full(vec_like(if keep { 1 } else { 2 }, i)), c: vec![], origin: None, v: None, series: None, reference: false, moment: false });
             }
         }
         p.add(s);
@@ -1249,7 +1280,7 @@ mod tests {
         assert!(p.train());
         eprintln!("train {} samples: {:?}", p.samples.len(), t.elapsed());
         // One more click: only the new photo is compared.
-        p.add(vec![Sample { name: "/show0/new.jpg".into(), f: NEUTRAL.to_vec(), keep: true, ai_keep: false, manual: true, e: full(vec_like(1, 5)), c: vec![], origin: None, v: None, series: None, reference: false }]);
+        p.add(vec![Sample { name: "/show0/new.jpg".into(), f: NEUTRAL.to_vec(), keep: true, ai_keep: false, manual: true, e: full(vec_like(1, 5)), c: vec![], origin: None, v: None, series: None, reference: false, moment: false }]);
         let t = std::time::Instant::now();
         assert!(p.train());
         eprintln!("one more click: {:?}", t.elapsed());
@@ -1272,7 +1303,7 @@ mod tests {
         let sh = |m: &str| Some(Shared { dir: drive.clone(), machine: m.to_string(), label: m.to_string() });
         let win = Store::new(d.path().join("win")).with_shared(sh("win00001"));
         let mac = Store::new(d.path().join("mac")).with_shared(sh("mac00001"));
-        let mk = |n: &str, keep: bool| Sample { name: n.into(), f: NEUTRAL.to_vec(), keep, ai_keep: keep, manual: true, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false };
+        let mk = |n: &str, keep: bool| Sample { name: n.into(), f: NEUTRAL.to_vec(), keep, ai_keep: keep, manual: true, e: vec![], c: vec![], origin: None, v: None, series: None, reference: false, moment: false };
         let mut p = win.load("cưới");
         p.add((0..12).map(|i| mk(&format!("w{i}"), i % 2 == 0)).collect());
         win.save(&p).unwrap();

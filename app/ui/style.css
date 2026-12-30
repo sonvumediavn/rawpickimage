@@ -294,7 +294,7 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .frow b { font-family: var(--f-mono); font-weight: 500; color: var(--muted); font-size: 12px; }
 .frow small { color: var(--dim); font-size: 11px; margin-left: 4px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; background: var(--dim); vertical-align: 1px; }
-.dot.selected { background: var(--pencil); } .dot.review { background: var(--mid); } .dot.rejected { background: var(--lo); } .dot.stars { background: #f5c542; } .dot.all { background: var(--fg); }
+.dot.selected { background: var(--pencil); } .dot.review { background: var(--mid); } .dot.rejected { background: var(--lo); } .dot.stars { background: #f5c542; } .dot.all { background: var(--fg); } .dot.moment { background: #d9467a; }
 .side .faces { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
 .side .faces .note { grid-column: 1 / -1; margin: 0; }
 .kface { border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 4px; cursor: pointer; display: grid; grid-template-columns: 1fr auto; gap: 2px 4px; text-align: left; color: var(--fg); }
@@ -534,3 +534,5 @@ aside.side { position: sticky; top: 0; max-height: calc(100vh - 40px); border: 1
 .grtile .sc { position: absolute; right: 4px; bottom: 4px; font-size: 11px; background: rgba(0,0,0,.75); border-radius: 4px; padding: 2px 5px; }
 .grbar { display: flex; gap: 8px; justify-content: center; padding: 8px; flex: none; }
 .unsure { color: #f3c04a; }
+.grtile .mm { position: absolute; left: 4px; bottom: 4px; font-size: 11px; background: rgba(243,192,74,.9); color: #000; border-radius: 4px; padding: 2px 5px; }
+.grtile .mk { position: absolute; left: 4px; bottom: 4px; font-size: 11px; background: #d9467a; color: #fff; border-radius: 4px; padding: 2px 5px; }

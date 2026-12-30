@@ -104,6 +104,13 @@ Thêm 2026-12-30 («Duyệt theo nhóm», anh Sơn chọn sau khi thấy sửa A
 - `Verdict.unsure`: hai tấm dùng được đầu loạt cách nhau < 0,3 điểm → «AI chưa chắc».
 - `learn::train_rank` học thêm hướng CLIP (dáng, cử chỉ, nét mặt) từ tấm bỏ sang tấm giữ trong loạt (phân biệt chéo theo
   5 phần loạt), chỉ dùng khi xếp đúng hơn trên loạt chưa học; `rank_acc` là tỷ lệ đúng trên loạt giữ lại (`rank_test` cặp).
+Thêm 2026-12-30 (anh Sơn: «có những cái AI nhìn ko đẹp nhưng nó lại là khoảnh khắc đẹp»):
+- `Verdict.maybe_moment`: ảnh bị loại vì lỗi khoảnh khắc chịu được (nhắm mắt, mờ, sáng tối, nghiêng, bố cục, nhiễu) mà có cảm xúc
+  (`cull::maybe_moment`: giống khoảnh khắc anh đã giữ, CLIP ≥ 0,86 trung bình 2 tấm gần nhất; bắt tay/trao quà; cảnh Khoảnh khắc
+  hoặc Tương tác; nhân vật chính cười ≥ 0,7) thì vẫn hiện trong «Duyệt theo nhóm» (nhãn «Khoảnh khắc?») và mục bên phải
+  «Có thể là khoảnh khắc»; ghi chú «Có thể là khoảnh khắc: …».
+- Phím M / nút «♥ Khoảnh khắc» trong «Duyệt theo nhóm»: giữ tấm vì cảm xúc. `Sample.moment`: không vào bộ học giữ/bỏ, xếp hạng
+  trong loạt hay ngân hàng so hình (không dạy rằng ảnh mờ là đẹp), chỉ dùng cho `Profile::moment_like`.
 
 ## Phase 4: RAW Develop & AI Editing Engine
 

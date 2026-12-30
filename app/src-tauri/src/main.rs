@@ -1095,10 +1095,10 @@ fn op_set_decisions(app: &Arc<App>, id: u32, idxs: &[usize], decision: Option<De
 /// other frames of `idxs` go out. Every frame becomes his own choice, tagged as one series when
 /// they are frames of one shot, so the AI learns which frame he prefers and why (look, pose,
 /// expression), also when he simply agreed with it.
-fn op_decide_group(app: &Arc<App>, id: u32, idxs: &[usize], keep: &[usize]) -> Result<VerdictsView, String> {
+fn op_decide_group(app: &Arc<App>, id: u32, idxs: &[usize], keep: &[usize], moments: &[usize]) -> Result<VerdictsView, String> {
     let mut map = app.sessions.lock().unwrap();
     let s = map.get_mut(&id).ok_or("Phiên đã đóng")?;
-    if idxs.iter().any(|&i| i >= s.items.len()) || keep.iter().any(|k| !idxs.contains(k)) {
+    if idxs.iter().any(|&i| i >= s.items.len()) || keep.iter().any(|k| !idxs.contains(k)) || moments.iter().any(|m| !keep.contains(m)) {
         return Err("Sai ảnh".into());
     }
     // Frames of one shot share the series' tag; loose photos of one moment teach keep/drop only.
@@ -1113,6 +1113,7 @@ fn op_decide_group(app: &Arc<App>, id: u32, idxs: &[usize], keep: &[usize]) -> R
         if let (Some(a), Some(v)) = (s.items[idx].analysis.as_ref(), s.verdicts.get(idx)) {
             let mut x = learn::Sample::new(key, a, kept, v.ai_decision.keep(), true);
             x.series = tags[n].clone().filter(|_| one_shot);
+            x.moment = moments.contains(&idx);
             samples.push(x);
         }
     }
@@ -2673,6 +2674,8 @@ struct Args {
     idxs: Option<Vec<usize>>,
     /// With `decide_group`: the frames of the group Sơn keeps.
     keep: Option<Vec<usize>>,
+    /// With `decide_group`: kept frames Sơn kept for the moment (feeling), not as good photos.
+    moments: Option<Vec<usize>>,
     /// Folders and single photos to open in a session.
     sources: Option<Vec<String>>,
     /// With `sources`: add them to what the session holds instead of replacing it.
@@ -2735,7 +2738,7 @@ fn dispatch(app: &Arc<App>, cmd: &str, args: serde_json::Value) -> Result<serde_
         "analyze" => json(op_analyze(app, need(a.id, "id")?, a.source, a.sources, a.add)?),
         "set_decision" => json(op_set_decision(app, need(a.id, "id")?, need(a.idx, "idx")?, a.decision)?),
         "set_decisions" => json(op_set_decisions(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, a.decision)?),
-        "decide_group" => json(op_decide_group(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, &a.keep.unwrap_or_default())?),
+        "decide_group" => json(op_decide_group(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, &a.keep.unwrap_or_default(), &a.moments.unwrap_or_default())?),
         "set_rating" => json(op_set_rating(app, need(a.id, "id")?, &need(a.idxs, "idxs")?, a.stars, a.label)?),
         "write_xmp" => json(op_write_xmp(app, need(a.id, "id")?)?),
         "train" => json(op_train(app, need(a.id, "id")?)?),

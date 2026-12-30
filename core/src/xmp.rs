@@ -589,7 +589,7 @@ mod tests {
     #[test]
     fn meta_from_verdict() {
         use crate::cull::{Decision, Reason, Verdict};
-        let mut v = Verdict { idx: 0, score: 8.7, rule_score: 8.7, learned: None, decision: Decision::Selected, ai_decision: Decision::Selected, overridden: false, notes: vec![], fixes: vec![], series: None, moment: 2, time: Some(52_320.0), scene: Default::default(), key_people: vec![], unsure: false };
+        let mut v = Verdict { idx: 0, score: 8.7, rule_score: 8.7, learned: None, decision: Decision::Selected, ai_decision: Decision::Selected, overridden: false, notes: vec![], fixes: vec![], series: None, moment: 2, time: Some(52_320.0), scene: Default::default(), key_people: vec![], unsure: false, maybe_moment: false };
         let a = crate::analyze::Analysis::default();
         let m = meta_for(&v, Some(&a), Some(&Mark { stars: 4, label: Some("Green".into()) }), Some(52_000.0));
         assert_eq!(m.rating, Some(4));

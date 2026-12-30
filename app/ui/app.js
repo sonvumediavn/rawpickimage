@@ -885,6 +885,7 @@ function computeView() {
   const P = st.session.photos;
   let idx = st.verdicts.map((v) => v.idx);
   if (st.tab === "stars") idx = idx.filter((i) => isStarred(P[i]));
+  else if (st.tab === "moment") idx = idx.filter((i) => st.verdicts[i].maybe_moment);
   else if (st.tab !== "all") idx = idx.filter((i) => st.verdicts[i].decision.kind === st.tab);
   if (st.reason) idx = idx.filter((i) => decLabel(st.verdicts[i].decision).endsWith(st.reason));
   if (st.scene) idx = idx.filter((i) => st.verdicts[i].scene === st.scene);
@@ -1054,6 +1055,7 @@ function renderSide() {
     ["review", aiOff() ? "Chưa chọn" : "Cần xem lại", count((v) => v.decision.kind === "review")],
     ["rejected", "Bị loại", count((v) => v.decision.kind === "rejected")],
     ["stars", "★ Gắn sao", P.filter((p) => p.stars > 0 || p.protected).length],
+    ["moment", "Có thể là khoảnh khắc", count((v) => v.maybe_moment)],
   ];
   $("fQuick").innerHTML = quick.map(([t, l, n]) => row(`data-tab="${t}"`, `<i class="dot ${t}"></i>${l}`, n, st.tab === t)).join("");
   $("fGrade").innerHTML = GRADES.map(([k, l, f, hint]) => row(`data-grade="${k}"`, l, count((v) => f(v.score)), st.grade === k, hint)).join("");
@@ -3007,13 +3009,14 @@ function wirePro() {
  * frame. Every group he goes through teaches the AI how he chooses (decide_group), and the
  * share of groups where its pick was already his is shown («AI đoán trúng»).
  */
-const gr = { groups: [], at: 0, keep: new Set(), focus: 0, hist: [] };
+const gr = { groups: [], at: 0, keep: new Set(), moments: new Set(), focus: 0, hist: [] };
 /** Faults the AI is sure of: not worth his time. Duplicates, low scores, «enough» are shown. */
 const GR_SOFT = new Set(["duplicate", "low-score", "enough", "not-starred"]);
 const GR_LOOSE = 6;
 
 function grIsFault(v) {
-  return !v.overridden && v.decision.kind === "rejected" && !GR_SOFT.has(v.decision.reason);
+  // A fault with feeling in it (laughter, a handshake…) is shown: the moment may matter more.
+  return !v.overridden && v.decision.kind === "rejected" && !GR_SOFT.has(v.decision.reason) && !v.maybe_moment;
 }
 
 function grBuild() {
@@ -3073,13 +3076,14 @@ function grShow(at) {
   gr.at = Math.max(0, Math.min(at, gr.groups.length - 1));
   const g = gr.groups[gr.at];
   gr.keep = new Set(g.idxs.filter((i) => st.verdicts[i].decision.kind === "selected"));
+  gr.moments = new Set();
   // The AI's own pick, before Sơn changes anything (what «đoán trúng» is measured on).
   g.ai = new Set(g.idxs.filter((i) => st.verdicts[i].ai_decision.kind === "selected"));
   const best = g.idxs.findIndex((i) => gr.keep.has(i));
   gr.focus = best >= 0 ? best : 0;
   $("grStrip").innerHTML = g.idxs.map((i, k) => {
     const p = st.session.photos[i], v = st.verdicts[i];
-    return `<div class="grtile" data-k="${k}"><img alt="" src="${p.thumb ? fileSrc(p.thumb) : ""}" draggable="false"><span class="n">${k < 9 ? k + 1 : ""}</span>${g.ai.has(i) ? `<span class="ai" title="AI chọn tấm này">AI</span>` : ""}<span class="sc">${v.score.toFixed(1)}</span></div>`;
+    return `<div class="grtile" data-k="${k}"><img alt="" src="${p.thumb ? fileSrc(p.thumb) : ""}" draggable="false"><span class="n">${k < 9 ? k + 1 : ""}</span>${g.ai.has(i) ? `<span class="ai" title="AI chọn tấm này">AI</span>` : ""}${v.maybe_moment ? `<span class="mm" title="${esc(v.notes.find((n) => n.startsWith("Có thể là khoảnh khắc")) || "")}">Khoảnh khắc?</span>` : ""}<span class="mk" hidden>♥ Khoảnh khắc</span><span class="sc">${v.score.toFixed(1)}</span></div>`;
   }).join("");
   [...$("grStrip").children].forEach((t) => {
     const k = +t.dataset.k;
@@ -3097,20 +3101,21 @@ function grRender() {
   const unsure = g.idxs.some((i) => st.verdicts[i].unsure);
   $("grTitle").innerHTML = `Nhóm ${gr.at + 1}/${gr.groups.length} · ${g.shot ? `loạt ${g.idxs.length} tấm cùng cảnh` : `${g.idxs.length} ảnh cùng khoảnh khắc`}${unsure ? ` · <span class="unsure" title="Hai tấm đầu nhóm gần bằng điểm nhau: AI không chắc bạn thích tấm nào">AI chưa chắc</span>` : ""} <span class="note">(đã duyệt ${done})</span>`;
   $("grHint").textContent = g.shot
-    ? "Enter: đồng ý. Phím số: chọn tấm đó thay. Shift+số: giữ thêm tấm. X: bỏ cả nhóm."
-    : "Enter: đồng ý. Phím số: bật/tắt giữ tấm đó. X: bỏ cả nhóm.";
+    ? "Enter: đồng ý. Phím số: chọn tấm đó thay. Shift+số: giữ thêm tấm. M: giữ vì khoảnh khắc. X: bỏ cả nhóm."
+    : "Enter: đồng ý. Phím số: bật/tắt giữ tấm đó. M: giữ vì khoảnh khắc. X: bỏ cả nhóm.";
   const h = Object.values(grHitsLoad()).slice(-40);
   $("grHits").textContent = h.length >= 5 ? `AI đoán trúng tấm bạn chọn ở ${h.filter(Boolean).length}/${h.length} nhóm gần đây` : "";
   [...$("grStrip").children].forEach((t, k) => {
     t.classList.toggle("keep", gr.keep.has(g.idxs[k]));
     t.classList.toggle("focus", k === gr.focus);
+    t.querySelector(".mk").hidden = !gr.moments.has(g.idxs[k]);
   });
   const i = g.idxs[gr.focus], v = st.verdicts[i], p = st.session.photos[i];
   const img = $("grImg");
   if (p.thumb && img.dataset.i !== String(i)) img.src = fileSrc(p.thumb);
   img.dataset.i = String(i);
   bigPreview(i, true).then((url) => { if (img.dataset.i === String(i)) img.src = url; }).catch(() => {});
-  $("grInfo").innerHTML = `<b>${esc(p.name || "")}</b> · ${v.score.toFixed(1)} điểm${gr.keep.has(i) ? " · <b>giữ</b>" : ""}${v.notes.length ? "<br>" + v.notes.slice(0, 3).map(esc).join("<br>") : ""}`;
+  $("grInfo").innerHTML = `<b>${esc(p.name || "")}</b> · ${v.score.toFixed(1)} điểm${gr.moments.has(i) ? " · <b>giữ vì khoảnh khắc</b>" : gr.keep.has(i) ? " · <b>giữ</b>" : ""}${v.notes.length ? "<br>" + v.notes.slice(0, 3).map(esc).join("<br>") : ""}`;
 }
 
 function grPick(k, add) {
@@ -3120,6 +3125,16 @@ function grPick(k, add) {
   if (g.shot && !add) gr.keep = new Set([i]);
   else if (gr.keep.has(i)) gr.keep.delete(i);
   else gr.keep.add(i);
+  for (const m of [...gr.moments]) if (!gr.keep.has(m)) gr.moments.delete(m);
+  grRender();
+}
+
+/** «Khoảnh khắc»: keep the focused frame for its feeling (taught apart from good photos). */
+function grMoment() {
+  const i = gr.groups[gr.at].idxs[gr.focus];
+  if (i == null) return;
+  if (gr.moments.has(i)) gr.moments.delete(i);
+  else { gr.moments.add(i); gr.keep.add(i); }
   grRender();
 }
 
@@ -3135,7 +3150,7 @@ async function grCommit() {
     grHitsSave(h);
   }
   try {
-    applyVerdicts(await invoke("decide_group", { id: st.sid, idxs: g.idxs, keep }));
+    applyVerdicts(await invoke("decide_group", { id: st.sid, idxs: g.idxs, keep, moments: [...gr.moments].filter((i) => gr.keep.has(i)) }));
   } catch (e) {
     return toast(esc(String(e)));
   }
@@ -3159,6 +3174,7 @@ function wireGroups() {
   $("grClose").onclick = closeGroups;
   $("grOk").onclick = grCommit;
   $("grNone").onclick = () => { gr.keep.clear(); grCommit(); };
+  $("grMoment").onclick = grMoment;
   $("grSkip").onclick = () => grShow(gr.at + 1);
   $("grPrev").onclick = () => grShow(gr.hist.length ? gr.hist.pop() : gr.at - 1);
   document.addEventListener("keydown", (e) => {
@@ -3168,12 +3184,13 @@ function wireGroups() {
     const g = gr.groups[gr.at];
     if (k === "escape") closeGroups();
     else if (k === "enter" || k === " ") grCommit();
-    else if (k === "x") { gr.keep.clear(); grCommit(); }
+    else if (k === "x") { gr.keep.clear(); gr.moments.clear(); grCommit(); }
     else if (k === "tab") grShow(gr.at + 1);
     else if (k === "backspace") $("grPrev").click();
     else if (k === "arrowright") { gr.focus = Math.min(gr.focus + 1, g.idxs.length - 1); grRender(); }
     else if (k === "arrowleft") { gr.focus = Math.max(gr.focus - 1, 0); grRender(); }
     else if (k === "p") grPick(gr.focus, true);
+    else if (k === "m") grMoment();
     else if (k === "c") openCompare(g.idxs.slice(Math.max(0, gr.focus - 1), Math.max(0, gr.focus - 1) + 4));
     else if (/^digit[1-9]$/.test(e.code)) grPick(+e.code.slice(5) - 1, e.shiftKey);
     else return;
